@@ -17,7 +17,7 @@
 
 <p align="center">
   <img src=".github/badges/android.svg" alt="Android Version" />
-  <a href="https://www.virustotal.com/gui/file/5a22e475ffc40e8ef09436b1f73bc8f679f62d6fe4f7c601924e963b43e5a4ea" target="_blank" rel="noopener noreferrer"><img src=".github/badges/virustotal.svg" alt="VirusTotal: 0/67 Clean" /></a>
+  <a href="https://www.virustotal.com/gui/file/dd6ad6b8d19503d3780e1460c002de1b1e33952807518b322198ff990be7abbc" target="_blank" rel="noopener noreferrer"><img src=".github/badges/virustotal.svg" alt="VirusTotal: 0/67 Clean" /></a>
   <img src=".github/badges/privacy.svg" alt="Privacy" />
   <img src=".github/badges/trackers.svg" alt="Trackers" />
   <img src=".github/badges/encryption.svg" alt="Encryption" />
@@ -52,9 +52,9 @@
 
 | Параметр | Значение |
 | :--- | :--- |
-| **Результат сканирования** | **[0 / 67 угроз — 100% Чисто (Clean)](https://www.virustotal.com/gui/file/5a22e475ffc40e8ef09436b1f73bc8f679f62d6fe4f7c601924e963b43e5a4ea)** |
-| **Хэш релиза (SHA-256)** | `5a22e475ffc40e8ef09436b1f73bc8f679f62d6fe4f7c601924e963b43e5a4ea` |
-| **Официальный отчет** | [Открыть отчет на VirusTotal ↗](https://www.virustotal.com/gui/file/5a22e475ffc40e8ef09436b1f73bc8f679f62d6fe4f7c601924e963b43e5a4ea) |
+| **Результат сканирования** | **[0 / 65 угроз — 100% Чисто (Clean)](https://www.virustotal.com/gui/file/dd6ad6b8d19503d3780e1460c002de1b1e33952807518b322198ff990be7abbc)** |
+| **Хэш релиза (SHA-256)** | `dd6ad6b8d19503d3780e1460c002de1b1e33952807518b322198ff990be7abbc` |
+| **Официальный отчет** | [Открыть отчет на VirusTotal ↗](https://www.virustotal.com/gui/file/dd6ad6b8d19503d3780e1460c002de1b1e33952807518b322198ff990be7abbc) |
 
 > 💡 **Как проверить самостоятельно:** Вы можете загрузить APK на [VirusTotal.com](https://www.virustotal.com) или скопировать SHA-256 и проверить файл в один клик.
 
@@ -77,7 +77,11 @@
 
 ---
 
-## ⚡ Особенности версии 2.8.2 (Сборка 75)
+## ⚡ Особенности версии 2.8.2 (Сборка 76)
+
+- **Приоритет прямых зарубежных узлов на Wi-Fi:** в Wi-Fi гонке (`AutoSwitchEngine.selectWifiServerFast`) прямые серверы подписки и `/24`-диверсифицированные узлы идут вперёд смешанных релеев (убирая забивание топ-6 локальными TCP-ловушками), а `ConfigDiscoveryEngine.balanceGeoDiversity` строго держит реально проверенные `HTTP 204` узлы выше Socket-пингов.
+
+### Предыдущие улучшения (Сборка 75)
 
 - **Молниеносное подключение по Wi-Fi:** убран фиктивный пинг `45 мс` у непроверенных узлов (`VpnServer.isPingMeasured()`), добавлено отдельное сохранение рабочих Wi-Fi серверов (`getStickyOrBestWifiServer()`), параллельная Wi-Fi гонка (`AutoSwitchEngine.selectWifiServerFast()`), параллельный бенчмарк в `ConfigDiscoveryEngine` и быстрый Wi-Fi Watchdog (`2600 мс`, `35 мс` опрос без задержки на Telegram API).
 - **Нет ложно-зелёной кнопки после режима ожидания:** `MainActivity` в `onStart()`/`onResume()` и `GoblinVpnService` сверяют состояние с реальным системным туннелем (`TRANSPORT_VPN` + активное ядро `CoreController`), исправлены утечки состояния в `onDestroy()` / `workerThread` / `START_STICKY`, а при разблокировке экрана запускается мгновенная wake-проба с автовосстановлением.

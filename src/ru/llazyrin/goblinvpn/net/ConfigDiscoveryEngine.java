@@ -258,9 +258,13 @@ public class ConfigDiscoveryEngine {
         try {
             isCellular = WhitelistPoolManager.isRunningOnCellular(context);
         } catch (Throwable ignored) {}
+        Set<String> verifiedOutboundKeys = new HashSet<>();
+        for (VpnServer vs : verifiedOutbound) {
+            if (vs != null) verifiedOutboundKeys.add(vs.getServerKey());
+        }
         int maxPerCountry = isCellular ? 12 : MAX_PER_COUNTRY;
         notifyProgress(callback, "Гео-балансировка стран мира…", 90);
-        List<VpnServer> balancedList = balanceGeoDiversity(aliveOnly, TARGET_SERVER_COUNT, maxPerCountry);
+        List<VpnServer> balancedList = balanceGeoDiversity(aliveOnly, TARGET_SERVER_COUNT, maxPerCountry, verifiedOutboundKeys);
 
         // Гарантируем достаточное количество серверов в пуле при наличии источников
         if (balancedList.size() < MIN_SERVER_COUNT) {
@@ -402,6 +406,10 @@ public class ConfigDiscoveryEngine {
      * 4. Гарантирует разнообразие от 8 до 12 локаций.
      */
     public static List<VpnServer> balanceGeoDiversity(List<VpnServer> aliveCandidates, int targetCount, int maxPerCountry) {
+        return balanceGeoDiversity(aliveCandidates, targetCount, maxPerCountry, null);
+    }
+
+    public static List<VpnServer> balanceGeoDiversity(List<VpnServer> aliveCandidates, int targetCount, int maxPerCountry, final Set<String> verifiedKeys) {
         if (aliveCandidates == null || aliveCandidates.isEmpty()) return new ArrayList<>();
 
         // 1. Оставляем только живые узлы
@@ -415,10 +423,17 @@ public class ConfigDiscoveryEngine {
         // 2. Строгая дедупликация по IP
         List<VpnServer> uniqueServers = deduplicateByUniqueIp(alive);
 
-        // 3. Сортировка по задержке (минимальный пинг — выше)
+        // 3. Сортировка: сперва реально подтверждённые HTTP 204/egress узлы, затем остальные по задержке
         Collections.sort(uniqueServers, new Comparator<VpnServer>() {
             @Override
             public int compare(VpnServer a, VpnServer b) {
+                if (verifiedKeys != null && !verifiedKeys.isEmpty()) {
+                    boolean aVer = verifiedKeys.contains(a.getServerKey());
+                    boolean bVer = verifiedKeys.contains(b.getServerKey());
+                    if (aVer != bVer) {
+                        return aVer ? -1 : 1;
+                    }
+                }
                 return Integer.compare(a.getPingMs(), b.getPingMs());
             }
         });

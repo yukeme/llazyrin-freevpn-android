@@ -503,18 +503,18 @@ public class AutoSwitchEngine {
             }
         } catch (Throwable ignored) {}
 
-        // 3. Community top Wi-Fi nodes
+        // 3. Direct subscription / bundled Wi-Fi candidateServers ahead of mixed community relays
+        if (candidateServers != null) {
+            for (VpnServer cs : candidateServers) addUniqueWifiCandidate(cs, allRaw, seen);
+        }
+
+        // 4. Community top nodes
         try {
             List<VpnServer> comm = CommunityPoolManager.getInstance(appContext).getTopCommunityServers();
             if (comm != null) {
                 for (VpnServer cs : comm) addUniqueWifiCandidate(cs, allRaw, seen);
             }
         } catch (Throwable ignored) {}
-
-        // 4. Subscription / bundled Wi-Fi candidateServers
-        if (candidateServers != null) {
-            for (VpnServer cs : candidateServers) addUniqueWifiCandidate(cs, allRaw, seen);
-        }
 
         // 5. Mobile bypass pool only as trailing fallback (never ahead of Wi-Fi nodes)
         if (includeMobileFallbackTail || allRaw.size() < 24) {
@@ -527,16 +527,21 @@ public class AutoSwitchEngine {
         }
 
         List<VpnServer> preferred = new ArrayList<>(allRaw.size());
+        List<VpnServer> demoted = new ArrayList<>();
         List<VpnServer> penalizedTail = new ArrayList<>();
         for (VpnServer s : allRaw) {
-            if (!isServerInCooldown(s.getServerKey()) && !ServerPenaltyManager.getInstance(appContext).isPenalized(s.getServerKey())) {
-                preferred.add(s);
-            } else {
+            if (isServerInCooldown(s.getServerKey()) || ServerPenaltyManager.getInstance(appContext).isPenalized(s.getServerKey())) {
                 penalizedTail.add(s);
+            } else if (isCloudflareTrap(s) || isDemotedCellularProtocol(s)) {
+                demoted.add(s);
+            } else {
+                preferred.add(s);
             }
         }
-        preferred.addAll(penalizedTail);
-        return preferred;
+        List<VpnServer> diversified = roundRobinBySubnet24(preferred);
+        diversified.addAll(roundRobinBySubnet24(demoted));
+        diversified.addAll(roundRobinBySubnet24(penalizedTail));
+        return diversified;
     }
 
     /**
@@ -570,9 +575,24 @@ public class AutoSwitchEngine {
 
                     List<VpnServer> alive = Collections.emptyList();
                     if (!tcpAlive.isEmpty()) {
-                        int benchLimit = Math.min(tcpAlive.size(), 6);
-                        List<VpnServer> top6 = new ArrayList<>(tcpAlive.subList(0, benchLimit));
-                        alive = ServerPinger.benchmarkBatchSync(top6, WIFI_WAVE_TIMEOUT_MS, true);
+                        // Mix direct foreign nodes with fastest local/community relays so <90ms RU bridges never crowd out direct EU Reality nodes
+                        List<VpnServer> foreignAlive = new ArrayList<>();
+                        List<VpnServer> otherAlive = new ArrayList<>();
+                        for (VpnServer s : tcpAlive) {
+                            if (s != null && s.isForeign() && !isCloudflareTrap(s)) {
+                                foreignAlive.add(s);
+                            } else if (s != null) {
+                                otherAlive.add(s);
+                            }
+                        }
+                        List<VpnServer> topRace = new ArrayList<>(8);
+                        int fIdx = 0, oIdx = 0;
+                        while (topRace.size() < 8 && (fIdx < foreignAlive.size() || oIdx < otherAlive.size())) {
+                            if (fIdx < foreignAlive.size()) topRace.add(foreignAlive.get(fIdx++));
+                            if (topRace.size() < 8 && fIdx < foreignAlive.size()) topRace.add(foreignAlive.get(fIdx++));
+                            if (topRace.size() < 8 && oIdx < otherAlive.size()) topRace.add(otherAlive.get(oIdx++));
+                        }
+                        alive = ServerPinger.benchmarkBatchSync(topRace, WIFI_WAVE_TIMEOUT_MS, true);
                     }
 
                     if (!alive.isEmpty()) {

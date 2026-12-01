@@ -17,7 +17,7 @@
 
 <p align="center">
   <img src=".github/badges/android.svg" alt="Android Version" />
-  <a href="https://www.virustotal.com/gui/file/6238fcdd82769d065ed89a42956d0d04be3f621fafe6ebc2d02a9652884bff98" target="_blank" rel="noopener noreferrer"><img src=".github/badges/virustotal.svg" alt="VirusTotal: 0/66 Clean" /></a>
+  <a href="https://www.virustotal.com/gui/file/0aca2f03484ca19670e25ed09b94994754d2258050d98ec11719a6bfd8132cff" target="_blank" rel="noopener noreferrer"><img src=".github/badges/virustotal.svg" alt="VirusTotal: 0/67 Clean" /></a>
   <img src=".github/badges/privacy.svg" alt="Privacy" />
   <img src=".github/badges/trackers.svg" alt="Trackers" />
   <img src=".github/badges/encryption.svg" alt="Encryption" />
@@ -52,9 +52,9 @@
 
 | Параметр | Значение |
 | :--- | :--- |
-| **Результат сканирования** | **[0 / 66 угроз — 100% Чисто (Clean)](https://www.virustotal.com/gui/file/6238fcdd82769d065ed89a42956d0d04be3f621fafe6ebc2d02a9652884bff98)** |
-| **Хэш релиза (SHA-256)** | `6238fcdd82769d065ed89a42956d0d04be3f621fafe6ebc2d02a9652884bff98` |
-| **Официальный отчет** | [Открыть отчет на VirusTotal ↗](https://www.virustotal.com/gui/file/6238fcdd82769d065ed89a42956d0d04be3f621fafe6ebc2d02a9652884bff98) |
+| **Результат сканирования** | **[0 / 67 угроз — 100% Чисто (Clean)](https://www.virustotal.com/gui/file/0aca2f03484ca19670e25ed09b94994754d2258050d98ec11719a6bfd8132cff)** |
+| **Хэш релиза (SHA-256)** | `0aca2f03484ca19670e25ed09b94994754d2258050d98ec11719a6bfd8132cff` |
+| **Официальный отчет** | [Открыть отчет на VirusTotal ↗](https://www.virustotal.com/gui/file/0aca2f03484ca19670e25ed09b94994754d2258050d98ec11719a6bfd8132cff) |
 
 > 💡 **Как проверить самостоятельно:** Вы можете загрузить APK на [VirusTotal.com](https://www.virustotal.com) или скопировать SHA-256 и проверить файл в один клик.
 
@@ -77,7 +77,14 @@
 
 ---
 
-## ⚡ Особенности версии 2.8.2 (Сборка 77)
+## ⚡ Особенности версии 2.8.2 (Сборка 78)
+
+- **Параллельная гонка проверок и умный отбор по SNI (`ServerPinger`, `AutoSwitchEngine`):**
+  - В `ServerPinger.measureRealProxyDelay` пробы `connectivitycheck.gstatic.com/generate_204` и `cp.cloudflare.com/generate_204` теперь запускаются параллельно, снижая потери при блокировке одного из шлюзов, а таймаут волны `CELLULAR_WAVE_TIMEOUT_MS` увеличен с `3600` до `4500 мс`.
+  - Дедупликация и трекинг сбоев в `AutoSwitchEngine` переведены на полный ключ конфига `getConfigIdentityKey()` (`host:port:proto:trans:sec:sni`), чтобы нерабочий SNI не блокировал рабочий вариант на том же IP:порту; в хвостовые волны после Reality автоматически включаются TCP-доступные резервы Tier-3 (`ws/xhttp`), а слепой Watchdog-перебор ограничен `<= 2` узлами.
+  - В `WhitelistPoolManager` и `assets/mobile_whitelist_configs.txt` добавлены источники `igareck/Vless-Reality-White-Lists-Rus-Mobile.txt` и `zieng2/vless_lite.txt`, а встроенный список заменён на свежие Xray-проверенные российские белые узлы.
+
+### Предыдущие улучшения (Сборка 77)
 
 - **Исправление зависания и зацикливания автоподбора на сотовой сети:**
   - **DNS и MTU ядра Xray (`XrayConfigGenerator`, `GoblinVpnService`):** локальный DNS-бэкенд переведён на `["localhost", "tcp://1.1.1.1", "1.1.1.1", "8.8.8.8"]` (`queryStrategy="UseIPv4"`), стратегия маршрутизации установлена в `"AsIs"`, а фактический `lastEstablishedMtu` (`1380`) пробрасывается из TUN-интерфейса в конфиг Xray. Вызовы Watchdog ограничены 2500 мс, `WakeLock` обновляется перед запуском Xray, а на сотовой сети туннель привязывается к активному `Network` с `TRANSPORT_CELLULAR`.

@@ -638,24 +638,31 @@ public class ServerPinger {
         long probeWaitMs = Math.max(800L, overallBudgetMs - elapsedPreflightMs);
 
         // 1. Lightweight HTTP 204 egress probes via encrypted Xray outbound
+        // Race HTTP_204_GSTATIC and HTTP_204_CLOUDFLARE concurrently when sub-probe pool has headroom
+        // so one blocked/slow probe target never eats the entire wave budget sequentially.
         try {
             final String configJson = XrayConfigGenerator.generateBenchmarkConfig(server);
             if (configJson != null && !configJson.trim().isEmpty()) {
                 if (cancelFlag != null && cancelFlag.get()) {
                     return -1;
                 }
-                long primaryWaitMs = Math.max(1800L, (probeWaitMs * 72L) / 100L);
-                if (primaryWaitMs > probeWaitMs) primaryWaitMs = probeWaitMs;
-                int primaryDelay = runSingleLibv2rayProbe(configJson, HTTP_204_GSTATIC, server.getHost(), primaryWaitMs, cancelFlag);
-                int res = primaryDelay;
-                if (res <= 0) {
-                    if (cancelFlag != null && cancelFlag.get()) {
-                        return primaryDelay > 0 ? primaryDelay : -1;
-                    }
-                    long elapsedNowMs = (System.nanoTime() / 1_000_000L) - startMs;
-                    long remainingMs = overallBudgetMs - elapsedNowMs;
-                    if (remainingMs >= 500L) {
-                        res = runSingleLibv2rayProbe(configJson, HTTP_204_CLOUDFLARE, server.getHost(), remainingMs, cancelFlag);
+                int res;
+                if (probeWaitMs >= 1600L && activeSubProbes.get() <= (MAX_CONCURRENT_SUB_PROBES - 6)) {
+                    res = runDualLibv2rayRace(configJson, server.getHost(), probeWaitMs, cancelFlag);
+                } else {
+                    long primaryWaitMs = Math.max(1800L, (probeWaitMs * 72L) / 100L);
+                    if (primaryWaitMs > probeWaitMs) primaryWaitMs = probeWaitMs;
+                    int primaryDelay = runSingleLibv2rayProbe(configJson, HTTP_204_GSTATIC, server.getHost(), primaryWaitMs, cancelFlag);
+                    res = primaryDelay;
+                    if (res <= 0) {
+                        if (cancelFlag != null && cancelFlag.get()) {
+                            return primaryDelay > 0 ? primaryDelay : -1;
+                        }
+                        long elapsedNowMs = (System.nanoTime() / 1_000_000L) - startMs;
+                        long remainingMs = overallBudgetMs - elapsedNowMs;
+                        if (remainingMs >= 500L) {
+                            res = runSingleLibv2rayProbe(configJson, HTTP_204_CLOUDFLARE, server.getHost(), remainingMs, cancelFlag);
+                        }
                     }
                 }
 
@@ -700,6 +707,83 @@ public class ServerPinger {
             WhitelistPoolManager.recordServerPing(server.getServerKey(), directPing);
         }
         return directPing;
+    }
+
+    private static int runDualLibv2rayRace(final String configJson, final String host, long waitMs, final AtomicBoolean cancelFlag) {
+        if (cancelFlag != null && cancelFlag.get()) {
+            return -1;
+        }
+        final AtomicInteger winnerPing = new AtomicInteger(-1);
+        final CountDownLatch firstSuccessOrAllDone = new CountDownLatch(1);
+        final AtomicInteger remaining = new AtomicInteger(2);
+        final String[] urls = new String[] { HTTP_204_GSTATIC, HTTP_204_CLOUDFLARE };
+        int submitted = 0;
+
+        for (final String url : urls) {
+            if (activeSubProbes.get() >= MAX_CONCURRENT_SUB_PROBES) {
+                if (remaining.decrementAndGet() == 0) {
+                    firstSuccessOrAllDone.countDown();
+                }
+                continue;
+            }
+            activeSubProbes.incrementAndGet();
+            try {
+                probeSubPool.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            if (winnerPing.get() > 0 || (cancelFlag != null && cancelFlag.get())) {
+                                return;
+                            }
+                            long delay = Libv2ray.measureOutboundDelay(configJson, url);
+                            if (delay > 0) {
+                                int clamped = clampRealisticPing(delay, host);
+                                if (winnerPing.compareAndSet(-1, clamped)) {
+                                    firstSuccessOrAllDone.countDown();
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            activeSubProbes.decrementAndGet();
+                            if (remaining.decrementAndGet() == 0) {
+                                firstSuccessOrAllDone.countDown();
+                            }
+                        }
+                    }
+                });
+                submitted++;
+            } catch (Throwable rejected) {
+                activeSubProbes.decrementAndGet();
+                if (remaining.decrementAndGet() == 0) {
+                    firstSuccessOrAllDone.countDown();
+                }
+            }
+        }
+
+        if (submitted == 0) {
+            return -1;
+        }
+
+        long deadlineMs = SystemClock.elapsedRealtime() + Math.max(400L, waitMs);
+        while (SystemClock.elapsedRealtime() < deadlineMs) {
+            if (winnerPing.get() > 0) {
+                return winnerPing.get();
+            }
+            if (cancelFlag != null && cancelFlag.get()) {
+                return winnerPing.get();
+            }
+            long remMs = Math.min(120L, deadlineMs - SystemClock.elapsedRealtime());
+            if (remMs <= 0L) break;
+            try {
+                if (firstSuccessOrAllDone.await(remMs, TimeUnit.MILLISECONDS)) {
+                    break;
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return winnerPing.get();
     }
 
     private static int runSingleLibv2rayProbe(final String configJson, final String targetUrl, final String host, long waitMs, final AtomicBoolean cancelFlag) {

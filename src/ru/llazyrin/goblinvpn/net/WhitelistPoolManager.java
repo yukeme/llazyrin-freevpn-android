@@ -60,6 +60,8 @@ public class WhitelistPoolManager {
     public static final String WHITELIST_URL = "https://raw.githubusercontent.com/d010b/custom_geoip/refs/heads/main/whitelist_url.txt";
     public static final String WHITELIST_MIRROR_URL = "https://llazyrin.online/cellular_whitelist.txt";
     public static final String ZIENG2_VLESS_URL = "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt";
+    public static final String ZIENG2_LITE_URL = "https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt";
+    public static final String IGARECK_MOBILE_URL = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt";
     public static final String CACHE_FILE_NAME = "cellular_whitelist.txt";
     public static final String ASSET_WHITELIST_FILE = "cellular_whitelist.txt";
 
@@ -930,14 +932,20 @@ public class WhitelistPoolManager {
                         }
                     }
 
-                    // 3. Прямой источник с GitHub (zieng2 vless_universal.txt) с фильтрацией по whitelist CIDR или качественному Reality SNI
-                    if (rawConfigs.size() < 200) {
+                    // 3. Прямые источники с GitHub (zieng2 vless_universal, igareck Mobile Whitelist, zieng2 lite)
+                    String[] githubMobileFeeds = new String[] {
+                            ZIENG2_VLESS_URL,
+                            IGARECK_MOBILE_URL,
+                            ZIENG2_LITE_URL
+                    };
+                    for (String feedUrl : githubMobileFeeds) {
+                        if (rawConfigs.size() >= 220) break;
                         try {
-                            URL url = new URL(ZIENG2_VLESS_URL);
+                            URL url = new URL(feedUrl);
                             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                             conn.setRequestMethod("GET");
-                            conn.setConnectTimeout(8000);
-                            conn.setReadTimeout(8000);
+                            conn.setConnectTimeout(6500);
+                            conn.setReadTimeout(6500);
                             conn.setRequestProperty("User-Agent", "llazyrinVPN/2.8.2 (Android Anti-Jamming)");
                             int code = conn.getResponseCode();
                             if (code == 200) {
@@ -950,9 +958,10 @@ public class WhitelistPoolManager {
                                         if (cand != null && cand.getHost() != null && !isBlockedMobileSni(cand.getSni())) {
                                             boolean eligible = isWhitelistedForMobile(cand.getHost())
                                                     || (!isDisfavoredCellularPattern(cand) && cand.isReality()
-                                                    && getSniMobileScore(cand.getSni(), cand.getPort()) >= 80);
+                                                    && getSniMobileScore(cand.getSni(), cand.getPort()) >= 75);
                                             if (eligible && !rawConfigs.contains(line)) {
                                                 rawConfigs.add(line);
+                                                if (rawConfigs.size() >= 220) break;
                                             }
                                         }
                                     }
@@ -960,7 +969,7 @@ public class WhitelistPoolManager {
                             }
                             conn.disconnect();
                         } catch (Throwable t) {
-                            Log.w(TAG, "Zieng2 direct vless fetch failed: " + t.getMessage());
+                            Log.w(TAG, "GitHub mobile feed fetch failed (" + feedUrl + "): " + t.getMessage());
                         }
                     }
 
@@ -1093,7 +1102,7 @@ public class WhitelistPoolManager {
                         && !MainActivity.isKnownDeadHost(cn.getHost()) && !isBlockedMobileSni(cn.getSni())) {
                     boolean eligible = isWhitelistedForMobile(cn.getHost())
                             || (!isDisfavoredCellularPattern(cn) && cn.isReality()
-                            && getSniMobileScore(cn.getSni(), cn.getPort()) >= 80);
+                            && getSniMobileScore(cn.getSni(), cn.getPort()) >= 75);
                     if (eligible) {
                         int cachedPing = getCachedPing(cn.getServerKey());
                         if (cachedPing > 0) {
@@ -1126,7 +1135,7 @@ public class WhitelistPoolManager {
                     && !MainActivity.isKnownDeadHost(an.getHost()) && !isBlockedMobileSni(an.getSni())) {
                 boolean eligible = isWhitelistedForMobile(an.getHost())
                         || (!isDisfavoredCellularPattern(an) && an.isReality()
-                        && getSniMobileScore(an.getSni(), an.getPort()) >= 80);
+                        && getSniMobileScore(an.getSni(), an.getPort()) >= 75);
                 if (eligible) {
                     int cachedPing = getCachedPing(an.getServerKey());
                     if (cachedPing > 0) {

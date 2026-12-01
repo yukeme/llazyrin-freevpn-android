@@ -17,7 +17,7 @@
 
 <p align="center">
   <img src=".github/badges/android.svg" alt="Android Version" />
-  <a href="https://www.virustotal.com/gui/file/69cc453d8b164e968d8406e9a809e8be9b384bbaaa91d96b0b596d8dbfd63ec4" target="_blank" rel="noopener noreferrer"><img src=".github/badges/virustotal.svg" alt="VirusTotal: 0/67 Clean" /></a>
+  <a href="https://www.virustotal.com/gui/file/2ed761b2c9b79cd7b38298bce79c7652fd77ad7ba7f007bb8162d0b3ef46dada" target="_blank" rel="noopener noreferrer"><img src=".github/badges/virustotal.svg" alt="VirusTotal: 0/67 Clean" /></a>
   <img src=".github/badges/privacy.svg" alt="Privacy" />
   <img src=".github/badges/trackers.svg" alt="Trackers" />
   <img src=".github/badges/encryption.svg" alt="Encryption" />
@@ -52,9 +52,9 @@
 
 | Параметр | Значение |
 | :--- | :--- |
-| **Результат сканирования** | **[0 / 67 угроз — 100% Чисто (Clean)](https://www.virustotal.com/gui/file/69cc453d8b164e968d8406e9a809e8be9b384bbaaa91d96b0b596d8dbfd63ec4)** |
-| **Хэш релиза (SHA-256)** | `69cc453d8b164e968d8406e9a809e8be9b384bbaaa91d96b0b596d8dbfd63ec4` |
-| **Официальный отчет** | [Открыть отчет на VirusTotal ↗](https://www.virustotal.com/gui/file/69cc453d8b164e968d8406e9a809e8be9b384bbaaa91d96b0b596d8dbfd63ec4) |
+| **Результат сканирования** | **[0 / 65 угроз — 100% Чисто (Clean)](https://www.virustotal.com/gui/file/2ed761b2c9b79cd7b38298bce79c7652fd77ad7ba7f007bb8162d0b3ef46dada)** |
+| **Хэш релиза (SHA-256)** | `2ed761b2c9b79cd7b38298bce79c7652fd77ad7ba7f007bb8162d0b3ef46dada` |
+| **Официальный отчет** | [Открыть отчет на VirusTotal ↗](https://www.virustotal.com/gui/file/2ed761b2c9b79cd7b38298bce79c7652fd77ad7ba7f007bb8162d0b3ef46dada) |
 
 > 💡 **Как проверить самостоятельно:** Вы можете загрузить APK на [VirusTotal.com](https://www.virustotal.com) или скопировать SHA-256 и проверить файл в один клик.
 
@@ -77,7 +77,13 @@
 
 ---
 
-## ⚡ Особенности версии 2.8.2 (Сборка 73)
+## ⚡ Особенности версии 2.8.2 (Сборка 74)
+
+- **Ускорение холодного подбора на мобильных сетях (проверено вживую на МТС LTE):** время холодного подбора рабочего узла сокращено с `2863 мс` до **`1978 мс`** (`-30.9%`), а этап 2-ступенчатого префильтра (`Stage 1 TCP` + `Stage 2 TLS`) ускорен на **`51.8%`** (`1968 мс → 949 мс`).
+- **Умный ранний выход префильтров с сохранением надёжности на слабом сигнале:** `preflightTcpBatch` (~`400 мс`) и `preflightTlsBatch` (~`487 мс`) выходят досрочно при достаточном числе уникальных `/24` подсетей, а на плохом сигнале продолжают ждать полные `800 / 1100 мс`.
+- **Отмена хвостовых проб и LTE-порог Волны 1:** после победы волны `benchmarkBatchSync` мгновенно отменяет лишние фоновые пробы `Cloudflare` (`0` вместо `2` хвостовых проб до `+4.6 с`) и сокращает grace-окно до `100 мс` при двух рабочих ответах `<= 450 мс`.
+
+### Предыдущие улучшения (Сборка 73)
 
 - **Эмпирический преранжировщик для мобильных сетей (`WhitelistPoolManager` + `VpnServer`):** по результатам живых замеров 822 конфигов через МТС LTE выявлено, что `95.3%` быстрых TCP-пинг-ответов являются ложными ловушками DPI, а `Cloudflare`/`WS`/`XHTTP`/`plain-TLS` дали `0%` прохода. Новый скоринг выводит вперёд `VLESS + Reality` (`tcp`/`grpc`), узлы в CIDR `cellular_whitelist.txt` (`86×` прирост) и `.ru`/проверенные SNI, а круговая диверсификация по `/24` подсетям не даёт клонам забивать первые волны.
 - **Двухэтапный 40-поточный префильтр `TCP -> TLS ClientHello+SNI` (`ServerPinger` + `AutoSwitchEngine`):** Stage 1 проверяет до 90 диверсифицированных нод по TCP (`800 мс`) без голодания потоков, Stage 2 проверяет до 36 уникальных узлов по TLS ClientHello+SNI (`1100 мс`, `80%` точности попадания и `98.7%` отсева TCP-ловушек) ещё до запуска ядра `Libv2ray`, оставляя в резерве raw-IP/доверенные Reality узлы.

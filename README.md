@@ -17,7 +17,7 @@
 
 <p align="center">
   <img src=".github/badges/android.svg" alt="Android Version" />
-  <a href="https://www.virustotal.com/gui/file/2ed761b2c9b79cd7b38298bce79c7652fd77ad7ba7f007bb8162d0b3ef46dada" target="_blank" rel="noopener noreferrer"><img src=".github/badges/virustotal.svg" alt="VirusTotal: 0/67 Clean" /></a>
+  <a href="https://www.virustotal.com/gui/file/5a22e475ffc40e8ef09436b1f73bc8f679f62d6fe4f7c601924e963b43e5a4ea" target="_blank" rel="noopener noreferrer"><img src=".github/badges/virustotal.svg" alt="VirusTotal: 0/67 Clean" /></a>
   <img src=".github/badges/privacy.svg" alt="Privacy" />
   <img src=".github/badges/trackers.svg" alt="Trackers" />
   <img src=".github/badges/encryption.svg" alt="Encryption" />
@@ -52,9 +52,9 @@
 
 | Параметр | Значение |
 | :--- | :--- |
-| **Результат сканирования** | **[0 / 65 угроз — 100% Чисто (Clean)](https://www.virustotal.com/gui/file/2ed761b2c9b79cd7b38298bce79c7652fd77ad7ba7f007bb8162d0b3ef46dada)** |
-| **Хэш релиза (SHA-256)** | `2ed761b2c9b79cd7b38298bce79c7652fd77ad7ba7f007bb8162d0b3ef46dada` |
-| **Официальный отчет** | [Открыть отчет на VirusTotal ↗](https://www.virustotal.com/gui/file/2ed761b2c9b79cd7b38298bce79c7652fd77ad7ba7f007bb8162d0b3ef46dada) |
+| **Результат сканирования** | **[0 / 67 угроз — 100% Чисто (Clean)](https://www.virustotal.com/gui/file/5a22e475ffc40e8ef09436b1f73bc8f679f62d6fe4f7c601924e963b43e5a4ea)** |
+| **Хэш релиза (SHA-256)** | `5a22e475ffc40e8ef09436b1f73bc8f679f62d6fe4f7c601924e963b43e5a4ea` |
+| **Официальный отчет** | [Открыть отчет на VirusTotal ↗](https://www.virustotal.com/gui/file/5a22e475ffc40e8ef09436b1f73bc8f679f62d6fe4f7c601924e963b43e5a4ea) |
 
 > 💡 **Как проверить самостоятельно:** Вы можете загрузить APK на [VirusTotal.com](https://www.virustotal.com) или скопировать SHA-256 и проверить файл в один клик.
 
@@ -77,7 +77,13 @@
 
 ---
 
-## ⚡ Особенности версии 2.8.2 (Сборка 74)
+## ⚡ Особенности версии 2.8.2 (Сборка 75)
+
+- **Молниеносное подключение по Wi-Fi:** убран фиктивный пинг `45 мс` у непроверенных узлов (`VpnServer.isPingMeasured()`), добавлено отдельное сохранение рабочих Wi-Fi серверов (`getStickyOrBestWifiServer()`), параллельная Wi-Fi гонка (`AutoSwitchEngine.selectWifiServerFast()`), параллельный бенчмарк в `ConfigDiscoveryEngine` и быстрый Wi-Fi Watchdog (`2600 мс`, `35 мс` опрос без задержки на Telegram API).
+- **Нет ложно-зелёной кнопки после режима ожидания:** `MainActivity` в `onStart()`/`onResume()` и `GoblinVpnService` сверяют состояние с реальным системным туннелем (`TRANSPORT_VPN` + активное ядро `CoreController`), исправлены утечки состояния в `onDestroy()` / `workerThread` / `START_STICKY`, а при разблокировке экрана запускается мгновенная wake-проба с автовосстановлением.
+- **Живой ambient-фон в меню «Настройки»:** звёздное поле `StarfieldView` переводится в экономичный спокойный режим (~`18 FPS`, без метеоров и тяжёлого GPU-блюра) за полупрозрачными стеклянными карточками `bg_settings_glass_card.xml`.
+
+### Предыдущие улучшения (Сборка 74)
 
 - **Ускорение холодного подбора на мобильных сетях (проверено вживую на МТС LTE):** время холодного подбора рабочего узла сокращено с `2863 мс` до **`1978 мс`** (`-30.9%`), а этап 2-ступенчатого префильтра (`Stage 1 TCP` + `Stage 2 TLS`) ускорен на **`51.8%`** (`1968 мс → 949 мс`).
 - **Умный ранний выход префильтров с сохранением надёжности на слабом сигнале:** `preflightTcpBatch` (~`400 мс`) и `preflightTlsBatch` (~`487 мс`) выходят досрочно при достаточном числе уникальных `/24` подсетей, а на плохом сигнале продолжают ждать полные `800 / 1100 мс`.

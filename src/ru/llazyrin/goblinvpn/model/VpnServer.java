@@ -10,6 +10,7 @@ public class VpnServer implements Serializable {
     private String country;
     private String remark;
     private int pingMs;
+    private boolean pingMeasured = false;
     private boolean isAlive;
     private String sni;
     private String security;
@@ -100,7 +101,17 @@ public class VpnServer implements Serializable {
     public void setRemark(String remark) { this.remark = remark; }
 
     public int getPingMs() { return pingMs; }
-    public void setPingMs(int pingMs) { this.pingMs = pingMs; }
+    public void setPingMs(int pingMs) {
+        this.pingMs = pingMs;
+        if (pingMs > 0 && pingMs < 9999) {
+            this.pingMeasured = true;
+        } else {
+            this.pingMeasured = false;
+        }
+    }
+
+    public boolean isPingMeasured() { return pingMeasured; }
+    public void setPingMeasured(boolean measured) { this.pingMeasured = measured; }
 
     public boolean isAlive() { return isAlive; }
     public void setAlive(boolean alive) { isAlive = alive; }

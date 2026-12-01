@@ -41,6 +41,10 @@ public class MobileProvenConfigStorage {
     private static final String STASH_FILE_NAME = ".mobile_proven.stash";
     private static final String STICKY_PREFS_NAME = "goblin_mobile_sticky";
     private static final String KEY_STICKY_CELLULAR_KEY = "sticky_cellular_server_key";
+    private static final String WIFI_PREFS_NAME = "goblin_wifi_proven";
+    private static final String KEY_WIFI_ENTRIES = "wifi_proven_entries_json";
+    private static final String KEY_STICKY_WIFI_KEY = "sticky_wifi_server_key";
+    private static final int MAX_WIFI_ENTRIES = 10;
     private static final long MAX_AGE_MS = 7L * 24L * 3600L * 1000L; // 7 суток
 
     private static volatile MobileProvenConfigStorage instance = null;
@@ -48,6 +52,8 @@ public class MobileProvenConfigStorage {
     private final Context appContext;
     private final List<ProvenEntry> entries = new CopyOnWriteArrayList<>();
     private boolean isLoaded = false;
+    private final List<ProvenEntry> wifiEntries = new CopyOnWriteArrayList<>();
+    private boolean isWifiLoaded = false;
 
     public static class ProvenEntry {
         public String serverKey;
@@ -152,6 +158,29 @@ public class MobileProvenConfigStorage {
             return s;
         }
 
+        public VpnServer toWifiVpnServer() {
+            VpnServer s;
+            if (rawUri != null && !rawUri.isEmpty()) {
+                s = VpnSubscriptionClient.parseVlessLine(rawUri);
+                if (s == null) {
+                    s = new VpnServer(rawUri, host, port, flag, country, remark, lastLatencyMs, sni, security);
+                }
+            } else {
+                s = new VpnServer("", host, port, flag, country, remark, lastLatencyMs, sni, security);
+            }
+            s.setAlive(true);
+            if (lastLatencyMs > 0 && lastLatencyMs < 9999) {
+                s.setPingMs(lastLatencyMs);
+            } else {
+                s.setPingMs(45);
+                s.setPingMeasured(false);
+            }
+            if (remark != null && !remark.trim().isEmpty()) {
+                s.setRemark(remark);
+            }
+            return s;
+        }
+
         public double calculateScore() {
             long ageHours = (System.currentTimeMillis() - lastSuccessMs) / (3600L * 1000L);
             return (successCount * 300.0) - (consecutiveFailures * 120.0) - (lastLatencyMs * 0.3) - (ageHours * 5.0);
@@ -172,6 +201,7 @@ public class MobileProvenConfigStorage {
     private MobileProvenConfigStorage(Context context) {
         this.appContext = context;
         loadFromStash();
+        loadWifiFromPrefs();
     }
 
     /**
@@ -475,6 +505,295 @@ public class MobileProvenConfigStorage {
         try {
             appContext.getSharedPreferences(STICKY_PREFS_NAME, Context.MODE_PRIVATE)
                     .edit().remove(KEY_STICKY_CELLULAR_KEY).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    // =========================================================================
+    // Isolated Wi-Fi Proven & Sticky Config Storage (SharedPreferences: goblin_wifi_proven)
+    // =========================================================================
+
+    private synchronized void loadWifiFromPrefs() {
+        if (isWifiLoaded) return;
+        isWifiLoaded = true;
+        wifiEntries.clear();
+
+        try {
+            String json = appContext.getSharedPreferences(WIFI_PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(KEY_WIFI_ENTRIES, null);
+            if (json == null || !json.startsWith("[")) {
+                return;
+            }
+            JSONArray arr = new JSONArray(json);
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                ProvenEntry entry = ProvenEntry.fromJson(obj);
+                if (entry != null && entry.serverKey != null && !entry.serverKey.isEmpty()
+                        && entry.host != null && !entry.host.isEmpty()) {
+                    if (now - entry.lastSuccessMs <= MAX_AGE_MS) {
+                        wifiEntries.add(entry);
+                    }
+                }
+            }
+            AppLogger.i(TAG, "Loaded " + wifiEntries.size() + " Wi-Fi-proven nodes from " + WIFI_PREFS_NAME);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to read Wi-Fi proven prefs: " + e.getMessage());
+        }
+    }
+
+    private synchronized void persistWifiToPrefs() {
+        try {
+            List<ProvenEntry> snapshot = new ArrayList<>();
+            for (ProvenEntry e : wifiEntries) {
+                if (e != null && e.serverKey != null && !e.serverKey.isEmpty()) {
+                    snapshot.add(e);
+                }
+            }
+            Collections.sort(snapshot, new Comparator<ProvenEntry>() {
+                @Override
+                public int compare(ProvenEntry a, ProvenEntry b) {
+                    return Double.compare(b.calculateScore(), a.calculateScore());
+                }
+            });
+
+            JSONArray arr = new JSONArray();
+            int count = 0;
+            for (ProvenEntry e : snapshot) {
+                JSONObject obj = e.toJson();
+                if (obj != null) {
+                    arr.put(obj);
+                    count++;
+                    if (count >= MAX_WIFI_ENTRIES) break;
+                }
+            }
+
+            if (wifiEntries.size() > MAX_WIFI_ENTRIES) {
+                wifiEntries.clear();
+                for (int i = 0; i < Math.min(snapshot.size(), MAX_WIFI_ENTRIES); i++) {
+                    wifiEntries.add(snapshot.get(i));
+                }
+            }
+
+            appContext.getSharedPreferences(WIFI_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_WIFI_ENTRIES, arr.toString())
+                    .apply();
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to persist Wi-Fi proven prefs: " + e.getMessage(), e);
+        }
+    }
+
+    public synchronized void recordWifiSuccess(VpnServer server, int latencyMs) {
+        if (server == null || server.getHost() == null || server.getHost().isEmpty()) {
+            return;
+        }
+        loadWifiFromPrefs();
+        String key = server.getServerKey();
+        if (key == null || key.isEmpty()) return;
+
+        ProvenEntry found = null;
+        for (ProvenEntry e : wifiEntries) {
+            if (e != null && key.equalsIgnoreCase(e.serverKey)) {
+                found = e;
+                break;
+            }
+        }
+
+        long now = System.currentTimeMillis();
+        if (found != null) {
+            found.successCount++;
+            found.consecutiveFailures = 0;
+            found.lastFailureMs = 0L;
+            found.lastSuccessMs = now;
+            if (latencyMs > 0) {
+                found.lastLatencyMs = latencyMs;
+            }
+            if (server.getRawUri() != null && !server.getRawUri().isEmpty()) {
+                found.rawUri = server.getRawUri();
+            }
+            if (server.getFlag() != null && !server.getFlag().isEmpty()) {
+                found.flag = server.getFlag();
+            }
+            if (server.getCountry() != null && !server.getCountry().isEmpty()) {
+                found.country = server.getCountry();
+            }
+            if (server.getRemark() != null && !server.getRemark().isEmpty()) {
+                found.remark = server.getRemark();
+            }
+            if (server.getSni() != null && !server.getSni().isEmpty()) {
+                found.sni = server.getSni();
+            }
+            if (server.getSecurity() != null && !server.getSecurity().isEmpty()) {
+                found.security = server.getSecurity();
+            }
+        } else {
+            found = new ProvenEntry();
+            found.serverKey = key;
+            found.rawUri = server.getRawUri();
+            found.host = server.getHost();
+            found.port = server.getPort();
+            found.flag = server.getFlag();
+            found.country = server.getCountry();
+            found.remark = server.getRemark();
+            found.sni = server.getSni();
+            found.security = server.getSecurity();
+            found.lastSuccessMs = now;
+            found.lastFailureMs = 0L;
+            found.successCount = 1;
+            found.consecutiveFailures = 0;
+            found.lastLatencyMs = latencyMs > 0 ? latencyMs
+                    : ((server.isPingMeasured() && server.getPingMs() > 0 && server.getPingMs() < 9999) ? server.getPingMs() : 50);
+            wifiEntries.add(found);
+        }
+
+        AppLogger.i(TAG, "✅ [WifiProven] Stored sticky working Wi-Fi node: " + found.remark
+                + " [" + found.serverKey + "] (successCount=" + found.successCount
+                + ", RTT=" + found.lastLatencyMs + "ms)");
+
+        setWifiStickyServerKey(key);
+        persistWifiToPrefs();
+    }
+
+    public synchronized void recordWifiFailure(String serverKey) {
+        if (serverKey == null || serverKey.isEmpty()) return;
+
+        loadWifiFromPrefs();
+        long now = System.currentTimeMillis();
+        boolean foundEntry = false;
+        for (ProvenEntry e : wifiEntries) {
+            if (e != null && serverKey.equalsIgnoreCase(e.serverKey)) {
+                foundEntry = true;
+                e.decayFailuresIfNeeded(now);
+                e.consecutiveFailures++;
+                e.lastFailureMs = now;
+                int maxFails = e.getMaxConsecutiveFailures();
+                AppLogger.w(TAG, "⚠️ [WifiProven] Node failed on Wi-Fi: " + e.serverKey
+                        + " (fail #" + e.consecutiveFailures + "/" + maxFails + ", successCount=" + e.successCount + ")");
+                // Preserve sticky across a single transient blip; clear after >= 2 consecutive failures or known dead host
+                if ((e.consecutiveFailures >= 2 || MainActivity.isKnownDeadHost(e.host))
+                        && serverKey.equalsIgnoreCase(getWifiStickyServerKey())) {
+                    clearWifiSticky();
+                }
+                persistWifiToPrefs();
+                break;
+            }
+        }
+        if (!foundEntry && serverKey.equalsIgnoreCase(getWifiStickyServerKey())) {
+            clearWifiSticky();
+        }
+    }
+
+    public synchronized VpnServer getStickyOrBestWifiServer() {
+        loadWifiFromPrefs();
+        String stickyKey = getWifiStickyServerKey();
+        long now = System.currentTimeMillis();
+        if (stickyKey != null && !stickyKey.isEmpty()) {
+            for (ProvenEntry e : wifiEntries) {
+                if (e != null && stickyKey.equalsIgnoreCase(e.serverKey)
+                        && e.host != null && !e.host.isEmpty()
+                        && !MainActivity.isKnownDeadHost(e.host)
+                        && (now - e.lastSuccessMs <= MAX_AGE_MS)) {
+                    e.decayFailuresIfNeeded(now);
+                    boolean failedRecently = (e.lastFailureMs > 0 && (now - e.lastFailureMs) < 120_000L);
+                    if (e.consecutiveFailures < 2 && !failedRecently) {
+                        AppLogger.i(TAG, "⚡ [StickyWifi] Restoring sticky Wi-Fi node: " + e.serverKey);
+                        return e.toWifiVpnServer();
+                    }
+                    break;
+                }
+            }
+        }
+
+        ProvenEntry best = null;
+        double bestScore = Double.NEGATIVE_INFINITY;
+        for (ProvenEntry e : wifiEntries) {
+            if (e == null || e.host == null || e.host.isEmpty()) continue;
+            if (MainActivity.isKnownDeadHost(e.host)) continue;
+            if (now - e.lastSuccessMs > MAX_AGE_MS) continue;
+            e.decayFailuresIfNeeded(now);
+            boolean failedRecently = (e.lastFailureMs > 0 && (now - e.lastFailureMs) < 120_000L);
+            if (e.consecutiveFailures == 0 && !failedRecently) {
+                double score = e.calculateScore();
+                if (best == null || score > bestScore) {
+                    best = e;
+                    bestScore = score;
+                }
+            }
+        }
+        if (best != null) {
+            AppLogger.i(TAG, "⚡ [StickyWifi] Selected best proven Wi-Fi node: " + best.serverKey);
+            return best.toWifiVpnServer();
+        }
+        return null;
+    }
+
+    public synchronized List<VpnServer> getProvenWifiServers() {
+        loadWifiFromPrefs();
+        if (wifiEntries.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        long now = System.currentTimeMillis();
+        List<ProvenEntry> valid = new ArrayList<>();
+        List<ProvenEntry> coolingDown = new ArrayList<>();
+
+        for (ProvenEntry e : wifiEntries) {
+            if (e == null || e.host == null || e.host.isEmpty()) continue;
+            if (MainActivity.isKnownDeadHost(e.host)) continue;
+            if (now - e.lastSuccessMs > MAX_AGE_MS) continue;
+
+            e.decayFailuresIfNeeded(now);
+            boolean failedRecently = (e.lastFailureMs > 0 && (now - e.lastFailureMs) < 120_000L);
+
+            if (e.consecutiveFailures < e.getMaxConsecutiveFailures()) {
+                if (e.consecutiveFailures == 0 && !failedRecently) {
+                    valid.add(e);
+                } else {
+                    coolingDown.add(e);
+                }
+            }
+        }
+
+        List<ProvenEntry> target = !valid.isEmpty() ? valid : coolingDown;
+        if (target.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        Collections.sort(target, new Comparator<ProvenEntry>() {
+            @Override
+            public int compare(ProvenEntry a, ProvenEntry b) {
+                return Double.compare(b.calculateScore(), a.calculateScore());
+            }
+        });
+
+        List<VpnServer> result = new ArrayList<>(target.size());
+        for (ProvenEntry pe : target) {
+            result.add(pe.toWifiVpnServer());
+        }
+        return result;
+    }
+
+    private String getWifiStickyServerKey() {
+        try {
+            return appContext.getSharedPreferences(WIFI_PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(KEY_STICKY_WIFI_KEY, null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void setWifiStickyServerKey(String serverKey) {
+        if (serverKey == null || serverKey.isEmpty()) return;
+        try {
+            appContext.getSharedPreferences(WIFI_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit().putString(KEY_STICKY_WIFI_KEY, serverKey).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    public synchronized void clearWifiSticky() {
+        try {
+            appContext.getSharedPreferences(WIFI_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit().remove(KEY_STICKY_WIFI_KEY).apply();
         } catch (Throwable ignored) {}
     }
 

@@ -3,9 +3,6 @@ package ru.llazyrin.goblinvpn.net;
 import android.util.Base64;
 import android.util.Log;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
-
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
@@ -43,9 +40,10 @@ import ru.llazyrin.goblinvpn.security.GoblinSecurityVault;
  */
 public class VpnSubscriptionClient {
     private static final String TAG = "VpnSubClient";
+    private static final int FETCH_TIMEOUT_MS = 2800;
 
-    // Primary subscription URL (Official High-Speed Verified Server Feed)
-    public static final String PRIMARY_SUB_URL = "https://llazyrin.online/api/app/servers?raw=1";
+    // Primary subscription URL
+    public static final String PRIMARY_SUB_URL = "https://vpn.llazyrin.ru/sub";
 
     // Rich pool of open-source subscription URLs
     public static final String[] OPEN_SOURCE_SUBSCRIPTION_URLS = new String[] {
@@ -150,12 +148,12 @@ public class VpnSubscriptionClient {
 
         // 1. First fetch from primary subscription URL (https://vpn.llazyrin.ru/sub)
         Log.i(TAG, "Fetching from primary sub URL: " + PRIMARY_SUB_URL);
-        String primaryBody = downloadSubscription(PRIMARY_SUB_URL, 5000);
+        String primaryBody = downloadSubscription(PRIMARY_SUB_URL, FETCH_TIMEOUT_MS);
         if (primaryBody == null || primaryBody.trim().isEmpty()) {
             String vaultPrimary = getPrimaryUrl();
             if (vaultPrimary != null && !vaultPrimary.equals(PRIMARY_SUB_URL)) {
                 Log.w(TAG, "Trying vault primary sub URL: " + vaultPrimary);
-                primaryBody = downloadSubscription(vaultPrimary, 5000);
+                primaryBody = downloadSubscription(vaultPrimary, FETCH_TIMEOUT_MS);
             }
         }
 
@@ -165,28 +163,48 @@ public class VpnSubscriptionClient {
             Log.i(TAG, "Primary endpoint yielded " + primaryServers.size() + " Reality configs");
         }
 
-        // Try vault mirrors if primary endpoint was completely empty
+        // Try vault mirrors in parallel if primary endpoint was completely empty
         if (collectedServers.isEmpty()) {
-            for (String mirrorUrl : GoblinSecurityVault.getMirrorEndpoints()) {
-                Log.w(TAG, "Trying mirror sub URL: " + mirrorUrl);
-                String mirrorBody = downloadSubscription(mirrorUrl, 5000);
-                if (mirrorBody != null && !mirrorBody.trim().isEmpty()) {
-                    List<VpnServer> mirrorServers = parseSubscriptionContent(mirrorBody);
-                    collectedServers.addAll(mirrorServers);
-                    if (!collectedServers.isEmpty()) break;
+            String[] mirrors = GoblinSecurityVault.getMirrorEndpoints();
+            if (mirrors != null && mirrors.length > 0) {
+                final String[] mirrorBodies = new String[mirrors.length];
+                final CountDownLatch latch = new CountDownLatch(mirrors.length);
+                ExecutorService mirrorPool = Executors.newFixedThreadPool(mirrors.length);
+                for (int i = 0; i < mirrors.length; i++) {
+                    final int idx = i;
+                    final String mirrorUrl = mirrors[i];
+                    mirrorPool.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                Log.w(TAG, "Trying mirror sub URL: " + mirrorUrl);
+                                mirrorBodies[idx] = downloadSubscription(mirrorUrl, FETCH_TIMEOUT_MS);
+                            } finally {
+                                latch.countDown();
+                            }
+                        }
+                    });
+                }
+                try {
+                    latch.await(FETCH_TIMEOUT_MS + 400L, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    mirrorPool.shutdownNow();
+                }
+                for (String mirrorBody : mirrorBodies) {
+                    if (mirrorBody != null && !mirrorBody.trim().isEmpty()) {
+                        List<VpnServer> mirrorServers = parseSubscriptionContent(mirrorBody);
+                        collectedServers.addAll(mirrorServers);
+                        if (!collectedServers.isEmpty()) break;
+                    }
                 }
             }
         }
 
-        // 2. Open-source crawlers disabled per user-agreed policy (preventing dead/blocked nodes)
+        // 2. Fallback to builtin vault emergency seeds if all remote sources returned empty
         if (collectedServers.isEmpty()) {
             Log.w(TAG, "Primary and mirror endpoints empty, using builtin fallback servers");
-            return getBuiltinFallbackServers();
-        }
-
-        // 3. Fallback to builtin vault emergency seeds if all remote sources returned empty
-        if (collectedServers.isEmpty()) {
-            Log.w(TAG, "All remote subscription sources failed, using builtin fallback servers");
             return getBuiltinFallbackServers();
         }
 
@@ -218,60 +236,6 @@ public class VpnSubscriptionClient {
         if (body == null || body.trim().isEmpty()) return list;
 
         body = body.trim();
-
-        // 0. Handle direct JSON response from /api/app/servers or /api/app/mobile-configs
-        if (body.startsWith("{") || body.startsWith("[")) {
-            try {
-                if (body.startsWith("{")) {
-                    JSONObject obj = new JSONObject(body);
-                    if (obj.has("configs")) {
-                        JSONArray arr = obj.getJSONArray("configs");
-                        for (int i = 0; i < arr.length(); i++) {
-                            String uri = arr.getString(i);
-                            if (isRealityConfig(uri)) {
-                                VpnServer s = parseVlessLine(uri);
-                                if (s != null) list.add(s);
-                            }
-                        }
-                    }
-                    if (obj.has("servers")) {
-                        JSONArray arr = obj.getJSONArray("servers");
-                        for (int i = 0; i < arr.length(); i++) {
-                            JSONObject sobj = arr.getJSONObject(i);
-                            String rawUri = sobj.optString("raw_uri", sobj.optString("rawUri"));
-                            if (rawUri != null && isRealityConfig(rawUri)) {
-                                VpnServer s = parseVlessLine(rawUri);
-                                if (s != null) list.add(s);
-                            }
-                        }
-                    }
-                } else if (body.startsWith("[")) {
-                    JSONArray arr = new JSONArray(body);
-                    for (int i = 0; i < arr.length(); i++) {
-                        Object item = arr.get(i);
-                        if (item instanceof String) {
-                            String uri = (String) item;
-                            if (isRealityConfig(uri)) {
-                                VpnServer s = parseVlessLine(uri);
-                                if (s != null) list.add(s);
-                            }
-                        } else if (item instanceof JSONObject) {
-                            JSONObject sobj = (JSONObject) item;
-                            String rawUri = sobj.optString("raw_uri", sobj.optString("rawUri"));
-                            if (rawUri != null && isRealityConfig(rawUri)) {
-                                VpnServer s = parseVlessLine(rawUri);
-                                if (s != null) list.add(s);
-                            }
-                        }
-                    }
-                }
-                if (!list.isEmpty()) {
-                    return list;
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "JSON payload parse error: " + e.getMessage());
-            }
-        }
 
         // 1. If content does not contain "vless://", it is likely a pure Base64 subscription payload
         if (!body.contains("vless://")) {
@@ -331,13 +295,14 @@ public class VpnSubscriptionClient {
     }
 
     public static String downloadSubscription(String targetUrl) {
-        return downloadSubscription(targetUrl, 8000);
+        return downloadSubscription(targetUrl, FETCH_TIMEOUT_MS);
     }
 
     /**
      * Downloads subscription with redirect following and custom timeout.
      */
     public static String downloadSubscription(String targetUrl, int timeoutMs) {
+        int effTimeout = timeoutMs > 0 ? timeoutMs : FETCH_TIMEOUT_MS;
         HttpURLConnection conn = null;
         String currentUrl = targetUrl;
         int redirects = 0;
@@ -346,8 +311,8 @@ public class VpnSubscriptionClient {
                 URL url = new URL(currentUrl);
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
-                conn.setConnectTimeout(timeoutMs);
-                conn.setReadTimeout(timeoutMs);
+                conn.setConnectTimeout(effTimeout);
+                conn.setReadTimeout(effTimeout);
                 conn.setRequestProperty("User-Agent", "v2rayNG/1.8.5 (Linux; Android)");
                 conn.setRequestProperty("Accept", "*/*");
                 conn.setInstanceFollowRedirects(true);
@@ -828,8 +793,10 @@ public class VpnSubscriptionClient {
                     if (("Сервер".equalsIgnoreCase(existing.getCountry()) || existing.getCountry() == null) && s.getCountry() != null && !"Сервер".equalsIgnoreCase(s.getCountry())) {
                         existing.setCountry(s.getCountry());
                     }
-                    if (existing.getPingMs() <= 0 && s.getPingMs() > 0) {
+                    if ((!existing.isPingMeasured() && s.isPingMeasured())
+                            || (existing.getPingMs() <= 0 && s.getPingMs() > 0)) {
                         existing.setPingMs(s.getPingMs());
+                        existing.setPingMeasured(s.isPingMeasured());
                     }
                 }
             }

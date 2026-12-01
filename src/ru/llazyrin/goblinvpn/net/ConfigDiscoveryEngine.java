@@ -22,6 +22,7 @@ import java.util.Set;
 
 import ru.llazyrin.goblinvpn.MainActivity;
 import ru.llazyrin.goblinvpn.model.VpnServer;
+import ru.llazyrin.goblinvpn.service.AppLogger;
 import ru.llazyrin.goblinvpn.security.EmergencyConfigStorage;
 import ru.llazyrin.goblinvpn.security.GoblinSecurityVault;
 
@@ -79,15 +80,65 @@ public class ConfigDiscoveryEngine {
         List<VpnServer> candidates = new ArrayList<>();
         boolean isEmergencyMode = false;
 
-        // 1. Агрегация из VpnSubscriptionClient: primary + mirrors (Au1rxx 735+, Pawdroid) + builtin seeds
+        boolean isCellular = false;
         try {
-            List<VpnServer> fetched = VpnSubscriptionClient.fetchServersSync();
-            if (fetched != null && !fetched.isEmpty()) {
-                candidates.addAll(fetched);
-                Log.i(TAG, "Fetched " + fetched.size() + " aggregated servers from VpnSubscriptionClient");
+            isCellular = WhitelistPoolManager.isRunningOnCellular(context);
+        } catch (Throwable ignored) {}
+
+        if (isCellular) {
+            // Cellular: DO NOT run heavy multi-repo crawlers.
+            // Prioritize cached mobile bypass pool and local emergency reserve.
+            try {
+                List<VpnServer> bypass = WhitelistPoolManager.getInstance(context).getMobileBypassServerPool(context);
+                if (bypass != null && !bypass.isEmpty()) {
+                    for (VpnServer bp : bypass) {
+                        if (bp != null && !MainActivity.isKnownDeadHost(bp.getHost())) {
+                            candidates.add(bp);
+                        }
+                    }
+                    Log.i(TAG, "Cellular mode: Loaded " + candidates.size() + " mobile bypass servers from local stash");
+                }
+            } catch (Throwable ignored) {}
+
+            List<VpnServer> cachedReserve = EmergencyConfigStorage.loadEmergencyReserve(context);
+            if (cachedReserve != null && !cachedReserve.isEmpty()) {
+                for (VpnServer cr : cachedReserve) {
+                    if (cr != null && !MainActivity.isKnownDeadHost(cr.getHost()) && !containsIp(candidates, cr.getHost())) {
+                        candidates.add(cr);
+                    }
+                }
             }
-        } catch (Exception e) {
-            Log.w(TAG, "Error fetching remote servers: " + e.getMessage());
+
+            // Fallback only if no local cache exists
+            if (candidates.isEmpty()) {
+                try {
+                    List<VpnServer> fetched = VpnSubscriptionClient.fetchServersSync();
+                    if (fetched != null && !fetched.isEmpty()) {
+                        for (VpnServer f : fetched) {
+                            if (f != null && !MainActivity.isKnownDeadHost(f.getHost()) && !containsIp(candidates, f.getHost())) {
+                                candidates.add(f);
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Cellular fallback fetch error: " + e.getMessage());
+                }
+            }
+        } else {
+            // Wi-Fi: Full comprehensive synchronization of primary, mirrors, and subscriptions
+            try {
+                List<VpnServer> fetched = VpnSubscriptionClient.fetchServersSync();
+                if (fetched != null && !fetched.isEmpty()) {
+                    for (VpnServer f : fetched) {
+                        if (f != null && !MainActivity.isKnownDeadHost(f.getHost()) && !containsIp(candidates, f.getHost())) {
+                            candidates.add(f);
+                        }
+                    }
+                    Log.i(TAG, "Wi-Fi mode: Aggregated " + candidates.size() + " servers across all subscription mirrors");
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Error fetching remote servers on Wi-Fi: " + e.getMessage());
+            }
         }
 
         // Если внешняя сеть заблокирована или ничего не получено — подключаем аварийный локальный тайник
@@ -107,16 +158,16 @@ public class ConfigDiscoveryEngine {
         notifyProgress(callback, "Дедупликация IP-адресов…", 40);
         List<VpnServer> uniqueCandidates = deduplicateByUniqueIp(candidates);
 
-        // Ограничиваем пул для быстрого параллельного бенчмарка (топ 36 кандидатов)
+        // Ограничиваем пул для быстрого параллельного бенчмарка (топ 18 на сотовой, 36 на Wi-Fi)
         List<VpnServer> candidatesToTest = new ArrayList<>();
-        int testLimit = Math.min(uniqueCandidates.size(), 36);
+        int testLimit = Math.min(uniqueCandidates.size(), isCellular ? 18 : 36);
         for (int i = 0; i < testLimit; i++) {
             candidatesToTest.add(uniqueCandidates.get(i));
         }
 
         // 3. Параллельный бенчмаркинг Socket/TLS на реальном устройстве через ServerPinger.pingAllSync
         notifyProgress(callback, "Тестирование задержки узлов (Socket/TLS)…", 60);
-        ServerPinger.pingAllSync(candidatesToTest, PING_TIMEOUT_MS);
+        ServerPinger.pingAllSync(candidatesToTest, isCellular ? 1800 : PING_TIMEOUT_MS);
 
         // 4. ЖЁСТКИЙ ФИЛЬТР: 0% "n/a" серверов (pingMs >= 20 && isAlive && !isKnownDeadHost)
         notifyProgress(callback, "Отсев нерабочих узлов (0% n/a)…", 72);
@@ -137,42 +188,34 @@ public class ConfigDiscoveryEngine {
                 return Integer.compare(a.getPingMs(), b.getPingMs());
             }
         });
-        int verifyCount = Math.min(aliveOnly.size(), 16);
-        for (int i = 0; i < verifyCount; i++) {
-            VpnServer cand = aliveOnly.get(i);
-            int realDelay = ServerPinger.measureRealProxyDelay(cand, 2200);
-            if (realDelay >= 20 && cand.isAlive() && !MainActivity.isKnownDeadHost(cand.getHost())) {
-                verifiedOutbound.add(cand);
-                if (verifiedOutbound.size() >= TARGET_SERVER_COUNT) break;
-            }
-        }
-        // Keep verified outbound servers at top, then retain other alive candidates
-        for (VpnServer s : aliveOnly) {
-            if (!containsIp(verifiedOutbound, s.getHost())) {
-                verifiedOutbound.add(s);
-            }
-        }
-        aliveOnly = verifiedOutbound;
-        Log.i(TAG, "Selected " + aliveOnly.size() + " servers (verified + socket alive)");
-
-        // Если живых узлов меньше MIN_SERVER_COUNT, подключаем мобильный пул обхода (Германия, Швеция, Польша, Telegram verified)
-        if (aliveOnly.size() < MIN_SERVER_COUNT) {
-            try {
-                List<VpnServer> mbPool = WhitelistPoolManager.getInstance(context).getMobileBypassServerPool(context);
-                if (mbPool != null) {
-                    for (VpnServer ms : mbPool) {
-                        if (ms != null && !MainActivity.isKnownDeadHost(ms.getHost()) && !containsIp(aliveOnly, ms.getHost())) {
-                            if (ms.getPingMs() <= 0) ms.setPingMs(45);
-                            ms.setAlive(true);
-                            aliveOnly.add(ms);
-                            if (aliveOnly.size() >= TARGET_SERVER_COUNT) break;
-                        }
+        int verifyCount = Math.min(aliveOnly.size(), isCellular ? 3 : 10);
+        if (verifyCount > 0) {
+            List<VpnServer> verifyList = new ArrayList<>(aliveOnly.subList(0, verifyCount));
+            List<VpnServer> batchAlive = ServerPinger.benchmarkBatchSync(verifyList, 1600, false);
+            if (batchAlive != null) {
+                for (VpnServer cand : batchAlive) {
+                    if (cand != null && cand.getPingMs() >= 20 && cand.isAlive() && !MainActivity.isKnownDeadHost(cand.getHost())) {
+                        cand.setPingMs(cand.getPingMs());
+                        cand.setPingMeasured(true);
+                        verifiedOutbound.add(cand);
+                        if (verifiedOutbound.size() >= TARGET_SERVER_COUNT) break;
                     }
                 }
-            } catch (Throwable ignored) {}
+            }
+        }
+        if (!verifiedOutbound.isEmpty()) {
+            // Priority: verified outbound servers with Telegram egress FIRST, followed by other alive servers
+            List<VpnServer> prioritizedAlive = new ArrayList<>(verifiedOutbound);
+            for (VpnServer s : aliveOnly) {
+                if (!containsIp(prioritizedAlive, s.getHost())) {
+                    prioritizedAlive.add(s);
+                }
+            }
+            aliveOnly = prioritizedAlive;
+            AppLogger.i(TAG, "Selected " + verifiedOutbound.size() + " servers with guaranteed Telegram/HTTP 204 internet egress (Total alive=" + aliveOnly.size() + ")");
         }
 
-        // Если все еще меньше MIN_SERVER_COUNT, проверяем резервные семена безопасности
+        // Если живых узлов меньше MIN_SERVER_COUNT, проверяем резервные семена безопасности
         if (aliveOnly.size() < MIN_SERVER_COUNT) {
             List<String> seeds = GoblinSecurityVault.getBuiltinEmergencySeeds();
             List<VpnServer> untestedSeeds = new ArrayList<>();
@@ -201,7 +244,10 @@ public class ConfigDiscoveryEngine {
             List<VpnServer> cached = EmergencyConfigStorage.loadEmergencyReserve(context);
             for (VpnServer s : cached) {
                 if (s != null && !MainActivity.isKnownDeadHost(s.getHost())) {
-                    if (s.getPingMs() <= 0) s.setPingMs(45);
+                    if (s.getPingMs() <= 0) {
+                        s.setPingMs(45);
+                        s.setPingMeasured(false);
+                    }
                     s.setAlive(true);
                     aliveOnly.add(s);
                 }
@@ -209,10 +255,14 @@ public class ConfigDiscoveryEngine {
         }
 
         // 5. Гео-балансировка стран (Country Diversity)
+        try {
+            isCellular = WhitelistPoolManager.isRunningOnCellular(context);
+        } catch (Throwable ignored) {}
+        int maxPerCountry = isCellular ? 12 : MAX_PER_COUNTRY;
         notifyProgress(callback, "Гео-балансировка стран мира…", 90);
-        List<VpnServer> balancedList = balanceGeoDiversity(aliveOnly, TARGET_SERVER_COUNT, MAX_PER_COUNTRY);
+        List<VpnServer> balancedList = balanceGeoDiversity(aliveOnly, TARGET_SERVER_COUNT, maxPerCountry);
 
-        // Гарантируем от 8 до 12 серверов в пуле при наличии источников
+        // Гарантируем достаточное количество серверов в пуле при наличии источников
         if (balancedList.size() < MIN_SERVER_COUNT) {
             for (VpnServer s : aliveOnly) {
                 if (!containsIp(balancedList, s.getHost())) {
@@ -220,22 +270,21 @@ public class ConfigDiscoveryEngine {
                     if (balancedList.size() >= MIN_SERVER_COUNT) break;
                 }
             }
-            if (balancedList.size() < MIN_SERVER_COUNT) {
-                try {
-                    List<VpnServer> mbPool = WhitelistPoolManager.getInstance(context).getMobileBypassServerPool(context);
-                    if (mbPool != null) {
-                        for (VpnServer ms : mbPool) {
-                            if (ms != null && !MainActivity.isKnownDeadHost(ms.getHost()) && !containsIp(balancedList, ms.getHost())) {
-                                if (ms.getPingMs() <= 0) ms.setPingMs(45);
-                                ms.setAlive(true);
-                                balancedList.add(ms);
-                                if (balancedList.size() >= MIN_SERVER_COUNT) break;
-                            }
+            formatServerDisplayTitles(balancedList);
+        }
+
+        if (isCellular) {
+            try {
+                List<VpnServer> bypass = WhitelistPoolManager.getInstance(context).getMobileBypassServerPool(context);
+                if (bypass != null) {
+                    for (VpnServer bp : bypass) {
+                        if (bp != null && !MainActivity.isKnownDeadHost(bp.getHost()) && !containsIp(balancedList, bp.getHost())) {
+                            balancedList.add(bp);
                         }
                     }
-                } catch (Throwable ignored) {}
-            }
-            formatServerDisplayTitles(balancedList);
+                    formatServerDisplayTitles(balancedList);
+                }
+            } catch (Throwable ignored) {}
         }
 
         // 6. Определение оптимального сервера с минимальным пингом
@@ -315,7 +364,8 @@ public class ConfigDiscoveryEngine {
             } else {
                 VpnServer existing = ipMap.get(ip);
                 if (existing != null) {
-                    if (existing.getPingMs() <= 0 && s.getPingMs() > 0) {
+                    if ((!existing.isPingMeasured() && s.isPingMeasured())
+                            || (existing.getPingMs() <= 0 && s.getPingMs() > 0)) {
                         ipMap.put(ip, s);
                     } else if (("🌐".equals(existing.getFlag()) || existing.getFlag() == null) && s.getFlag() != null && !"🌐".equals(s.getFlag())) {
                         existing.setFlag(s.getFlag());

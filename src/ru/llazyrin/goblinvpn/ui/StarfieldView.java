@@ -40,8 +40,9 @@ public class StarfieldView extends View {
     // Shooting star rendering segments (tapered trail, zero allocations)
     private static final int METEOR_SEGMENTS = 10;
 
-    // Cap render loop at ~30 FPS for battery efficiency
+    // Cap render loop at ~30 FPS for battery efficiency (~18 FPS in calm ambient mode)
     private static final long FRAME_INTERVAL_MS = 33L;
+    private static final long FRAME_INTERVAL_AMBIENT_MS = 55L;
 
     // Flat primitive star arrays (zero GC pressure during animation)
     private final float[] starX = new float[STAR_COUNT];
@@ -85,6 +86,7 @@ public class StarfieldView extends View {
     // Animation & mode state
     private PowerManager powerManager;
     private boolean activeMode = false;
+    private boolean ambientMode = false;
     private boolean paused = false;
     private boolean attached = false;
     private boolean windowFocused = true;
@@ -159,7 +161,7 @@ public class StarfieldView extends View {
         if (this.activeMode != active) {
             this.activeMode = active;
             if (shouldAnimate()) {
-                postInvalidateDelayed(FRAME_INTERVAL_MS);
+                postInvalidateDelayed(getFrameIntervalMs());
             } else {
                 invalidate();
             }
@@ -171,6 +173,31 @@ public class StarfieldView extends View {
     }
 
     /**
+     * Enables or disables calm ambient mode (e.g., behind Settings).
+     * Reduces frame rate to ~18 FPS, slows star drift, clamps warp boost, and suppresses meteors.
+     */
+    public void setAmbientMode(boolean ambient) {
+        if (this.ambientMode == ambient) {
+            return;
+        }
+        this.ambientMode = ambient;
+        if (ambient) {
+            meteorActive = false;
+        }
+        if (!shouldAnimate()) {
+            invalidate();
+        }
+    }
+
+    public boolean isAmbientMode() {
+        return ambientMode;
+    }
+
+    private long getFrameIntervalMs() {
+        return ambientMode ? FRAME_INTERVAL_AMBIENT_MS : FRAME_INTERVAL_MS;
+    }
+
+    /**
      * Pauses or resumes the starfield animation loop for battery efficiency.
      */
     public void setPaused(boolean paused) {
@@ -178,7 +205,7 @@ public class StarfieldView extends View {
             this.paused = paused;
             if (!paused && shouldAnimate()) {
                 lastFrameTimeMs = SystemClock.uptimeMillis();
-                postInvalidateDelayed(FRAME_INTERVAL_MS);
+                postInvalidateDelayed(getFrameIntervalMs());
             }
         }
     }
@@ -212,7 +239,7 @@ public class StarfieldView extends View {
         attached = true;
         lastFrameTimeMs = SystemClock.uptimeMillis();
         if (shouldAnimate()) {
-            postInvalidateDelayed(FRAME_INTERVAL_MS);
+            postInvalidateDelayed(getFrameIntervalMs());
         }
     }
 
@@ -227,7 +254,7 @@ public class StarfieldView extends View {
         super.onVisibilityChanged(changedView, visibility);
         if (visibility == VISIBLE && shouldAnimate()) {
             lastFrameTimeMs = SystemClock.uptimeMillis();
-            postInvalidateDelayed(FRAME_INTERVAL_MS);
+            postInvalidateDelayed(getFrameIntervalMs());
         }
     }
 
@@ -236,7 +263,7 @@ public class StarfieldView extends View {
         super.onWindowVisibilityChanged(visibility);
         if (visibility == VISIBLE && shouldAnimate()) {
             lastFrameTimeMs = SystemClock.uptimeMillis();
-            postInvalidateDelayed(FRAME_INTERVAL_MS);
+            postInvalidateDelayed(getFrameIntervalMs());
         }
     }
 
@@ -246,7 +273,7 @@ public class StarfieldView extends View {
         this.windowFocused = hasWindowFocus;
         if (hasWindowFocus && shouldAnimate()) {
             lastFrameTimeMs = SystemClock.uptimeMillis();
-            postInvalidateDelayed(FRAME_INTERVAL_MS);
+            postInvalidateDelayed(getFrameIntervalMs());
         }
     }
 
@@ -422,8 +449,8 @@ public class StarfieldView extends View {
             }
         }
 
-        // Gentle speed multiplier for subtle connected warp feel
-        float speedMul = 1.0f + 1.20f * activeBlend;
+        // Gentle speed multiplier for subtle connected warp feel (clamped & slowed in ambient mode)
+        float speedMul = ambientMode ? 0.45f : (1.0f + 1.20f * activeBlend);
         float margin = 6f * density;
         float w = viewWidth;
         float h = viewHeight;
@@ -445,8 +472,10 @@ public class StarfieldView extends View {
             }
         }
 
-        // Update shooting star lifecycle
-        if (meteorActive) {
+        // Update shooting star lifecycle (suppressed in ambient mode)
+        if (ambientMode) {
+            meteorActive = false;
+        } else if (meteorActive) {
             meteorAge += dt;
             float meteorBoost = 1.0f + 0.25f * activeBlend;
             meteorX += meteorVx * meteorBoost * dt;
@@ -518,18 +547,18 @@ public class StarfieldView extends View {
         }
 
         // 4. Occasional shooting star streak
-        if (meteorActive) {
+        if (!ambientMode && meteorActive) {
             drawMeteor(canvas);
         }
 
         // Schedule next ~30fps frame only when active and visible
         if (shouldAnimate()) {
-            postInvalidateDelayed(FRAME_INTERVAL_MS);
+            postInvalidateDelayed(getFrameIntervalMs());
         }
     }
 
     private void drawStars(Canvas canvas) {
-        float warpTailFactor = activeBlend * 0.14f;
+        float warpTailFactor = ambientMode ? 0f : (activeBlend * 0.14f);
 
         for (int i = 0; i < STAR_COUNT; i++) {
             float twinkle = 0.72f + 0.28f * (float) Math.sin(starTwinklePhase[i]);

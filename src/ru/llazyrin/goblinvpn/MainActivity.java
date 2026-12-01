@@ -306,6 +306,7 @@ public class MainActivity extends Activity {
                 }
                 if (stateName != null) {
                     try {
+                        VpnState previousState = currentState;
                         currentState = VpnState.valueOf(stateName);
                         if (currentState != VpnState.CONNECTING) {
                             pendingWaveSelectUi = false;
@@ -315,7 +316,16 @@ public class MainActivity extends Activity {
                                 pendingWaveSelectUi = false;
                             }
                         }
+                        if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING) {
+                            VpnServer active = GoblinVpnService.getCurrentServer();
+                            if (active != null) {
+                                selectedServer = active;
+                            }
+                        }
                         updateUi();
+                        if (currentState == VpnState.CONNECTED && previousState != VpnState.CONNECTED) {
+                            checkBatteryOptimization();
+                        }
                     } catch (Exception ignored) {}
                 }
             }
@@ -473,20 +483,20 @@ public class MainActivity extends Activity {
             GoblinVpnService.setStateListener(new GoblinVpnService.StateListener() {
                 @Override
                 public void onStateChanged(VpnState state, VpnServer server) {
+                    VpnState previousState = currentState;
                     currentState = state;
                     if (server != null && (state == VpnState.CONNECTED || state == VpnState.CONNECTING)) {
                         selectedServer = server;
                     }
                     updateUi();
+                    if (state == VpnState.CONNECTED && previousState != VpnState.CONNECTED) {
+                        checkBatteryOptimization();
+                    }
                 }
             });
 
             // Restore active state if service is already running
-            currentState = GoblinVpnService.getCurrentState();
-            VpnServer activeServer = GoblinVpnService.getCurrentServer();
-            if (activeServer != null && (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING)) {
-                selectedServer = activeServer;
-            }
+            syncVpnStateWithSystem();
             updateUi();
         } catch (Throwable t) {
             AppLogger.e("MainActivity", "Error binding GoblinVpnService state listener", t);
@@ -1204,10 +1214,10 @@ public class MainActivity extends Activity {
         float maxScroll = 250f;
         float fraction = Math.min(1.0f, Math.max(0.0f, scrollY / maxScroll));
         if (viewSettingsBackdrop != null) {
-            viewSettingsBackdrop.setAlpha(fraction * 0.94f);
+            viewSettingsBackdrop.setAlpha(fraction * 0.38f);
         }
         if (starfieldView != null) {
-            starfieldView.setAlpha(1.0f - (fraction * 0.70f));
+            starfieldView.setAlpha(1.0f - (fraction * 0.25f));
         }
         updateSettingsHeaderAnimation(scrollY);
     }
@@ -1639,6 +1649,29 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void syncVpnStateWithSystem() {
+        VpnState serviceState = GoblinVpnService.getCurrentState();
+        if (serviceState == VpnState.CONNECTED && !GoblinVpnService.isTunnelActuallyAlive(this)) {
+            AppLogger.w("MainActivity", "⚠️ [WakeSync] Service reported CONNECTED, but OS/Xray tunnel is dead — syncing DISCONNECTED.");
+            GoblinVpnService.syncDisconnectedFromSystem(this);
+            currentState = VpnState.DISCONNECTED;
+            pendingWaveSelectUi = false;
+            return;
+        }
+        currentState = serviceState;
+        VpnServer active = GoblinVpnService.getCurrentServer();
+        if (active != null && (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING)) {
+            selectedServer = active;
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        syncVpnStateWithSystem();
+        updateUi();
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -1651,7 +1684,7 @@ public class MainActivity extends Activity {
             registerReceiver(vpnStateReceiver, filter);
         }
 
-        currentState = GoblinVpnService.getCurrentState();
+        syncVpnStateWithSystem();
         isWaveAnimating = false;
         isConnectingPulseAnimating = false;
         AppUpdateManager.checkPendingInstall(this);
@@ -1660,7 +1693,7 @@ public class MainActivity extends Activity {
         }
         updateSettingsTabValues();
 
-        if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING) {
+        if (currentState == VpnState.CONNECTED && GoblinVpnService.isTunnelActuallyAlive(this)) {
             Intent restoreIntent = new Intent(this, GoblinVpnService.class);
             restoreIntent.setAction(GoblinVpnService.ACTION_RESTORE_NOTIFICATION);
             try {
@@ -1678,7 +1711,12 @@ public class MainActivity extends Activity {
             if (isHomeTabActive) {
                 startTelemetry();
                 startLivePing();
+            } else {
+                performLivePingCheck();
             }
+            try {
+                AutoSwitchEngine.getInstance(this).onScreenWakeHealthCheck();
+            } catch (Throwable ignored) {}
         } else if (!isRefreshingServers) {
             long nowPingMs = SystemClock.elapsedRealtime();
             if (!hasCachedServerPings() || (nowPingMs - lastServerPingMs >= SERVER_PING_COOLDOWN_MS)) {
@@ -1774,6 +1812,16 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    private boolean shouldRunStarfield() {
+        if (isActivityPaused || isDialogScrimVisible || isFinishing()) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed()) {
+            return false;
+        }
+        return true;
+    }
+
     private boolean shouldRunHomeAnimations() {
         if (isActivityPaused || isDialogScrimVisible || !isHomeTabActive || isFinishing()) {
             return false;
@@ -1791,7 +1839,8 @@ public class MainActivity extends Activity {
         boolean runHome = shouldRunHomeAnimations();
 
         if (starfieldView != null) {
-            starfieldView.setPaused(!runHome);
+            starfieldView.setPaused(!shouldRunStarfield());
+            starfieldView.setAmbientMode(!isHomeTabActive);
         }
 
         if (runHome && !isFinishing()) {
@@ -2122,7 +2171,7 @@ public class MainActivity extends Activity {
             return false;
         }
         for (VpnServer s : serverList) {
-            if (s != null && s.getPingMs() > 0) {
+            if (s != null && s.isPingMeasured() && s.getPingMs() > 0 && s.getPingMs() < 9999) {
                 return true;
             }
         }
@@ -2285,6 +2334,12 @@ public class MainActivity extends Activity {
     private void checkBatteryOptimization() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             try {
+                if (isActivityPaused || isFinishing()) {
+                    return;
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed()) {
+                    return;
+                }
                 PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
                 if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
                     SharedPreferences sp = getSharedPreferences("goblin_prefs", MODE_PRIVATE);
@@ -2303,7 +2358,6 @@ public class MainActivity extends Activity {
     }
 
     private void startVpnService() {
-        checkBatteryOptimization();
         if (AppUpdateManager.isAppBlocked()) {
             Toast.makeText(this, "Версия приложения устарела. Обновите приложение для подключения к VPN", Toast.LENGTH_LONG).show();
             if (AppUpdateManager.getBlockedUpdateInfo() != null) {
@@ -2343,6 +2397,30 @@ public class MainActivity extends Activity {
                 startIntent.putExtra(GoblinVpnService.EXTRA_SERVER, preVerified);
             } else {
                 pendingWaveSelectUi = true;
+                startIntent.putExtra(GoblinVpnService.EXTRA_AUTO_WAVE_SELECT, true);
+            }
+        } else if (isAutoMode) {
+            // Instant Wi-Fi connect: pop pre-verified Wi-Fi node, else sticky/proven Wi-Fi node, else <1s fast race
+            pendingWaveSelectUi = false;
+            VpnServer preVerifiedWifi = null;
+            try {
+                preVerifiedWifi = AutoSwitchEngine.getInstance(this).popVerifiedWifiServer();
+            } catch (Throwable ignored) {}
+            if (preVerifiedWifi == null) {
+                try {
+                    VpnServer stickyWifi = MobileProvenConfigStorage.getInstance(this).getStickyOrBestWifiServer();
+                    if (stickyWifi != null) {
+                        preVerifiedWifi = stickyWifi;
+                        AutoSwitchEngine.getInstance(this).clearServerCooldownAndPenalty(stickyWifi.getServerKey());
+                        AppLogger.i("MainActivity", "⚡ [StickyWifi] Connecting directly to remembered Wi-Fi node: "
+                                + stickyWifi.getDisplayName() + " [" + stickyWifi.getServerKey() + "]");
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (preVerifiedWifi != null) {
+                startIntent.putExtra(GoblinVpnService.EXTRA_SERVER, preVerifiedWifi);
+                startIntent.putExtra(GoblinVpnService.EXTRA_AUTO_WAVE_SELECT, false);
+            } else {
                 startIntent.putExtra(GoblinVpnService.EXTRA_AUTO_WAVE_SELECT, true);
             }
         } else {
@@ -2523,7 +2601,7 @@ public class MainActivity extends Activity {
         }
 
         // =========================================================================
-        // 2. WI-FI / ETHERNET: Fast Pre-Flight from Warm Standby Pool
+        // 2. WI-FI / ETHERNET: Fast Pre-Flight from Warm Standby Pool / Sticky Wi-Fi
         // =========================================================================
         if (!isCellular) {
             try {
@@ -2537,6 +2615,17 @@ public class MainActivity extends Activity {
                             return s;
                         }
                     }
+                }
+            } catch (Throwable ignored) {}
+
+            try {
+                VpnServer stickyWifi = MobileProvenConfigStorage.getInstance(this).getStickyOrBestWifiServer();
+                if (stickyWifi != null && !isKnownDeadHost(stickyWifi.getHost())
+                        && !AutoSwitchEngine.getInstance(this).isServerInCooldown(stickyWifi.getServerKey())
+                        && !ServerPenaltyManager.getInstance(this).isPenalized(stickyWifi.getServerKey())) {
+                    AppLogger.d("MainActivity", "⭐ [StickyWifi] Selected sticky/proven Wi-Fi node: "
+                            + stickyWifi.getDisplayName() + " [" + stickyWifi.getHost() + "]");
+                    return stickyWifi;
                 }
             } catch (Throwable ignored) {}
         }
@@ -2587,9 +2676,17 @@ public class MainActivity extends Activity {
                     }
                 }
 
-                // If candidate pool has measured pings, pick the best alive node
+                // If candidate pool has real measured pings, pick the best alive node
+                VpnServer bestMeasured = null;
                 for (VpnServer s : candidates) {
-                    if (s.getPingMs() >= 20 && s.isAlive()) return s;
+                    if (s.isPingMeasured() && s.getPingMs() > 0 && s.getPingMs() < 9999 && s.isAlive()) {
+                        if (bestMeasured == null || s.getPingMs() < bestMeasured.getPingMs()) {
+                            bestMeasured = s;
+                        }
+                    }
+                }
+                if (bestMeasured != null) {
+                    return bestMeasured;
                 }
                 for (VpnServer s : candidates) {
                     if (s.isAlive()) return s;
@@ -2889,10 +2986,34 @@ public class MainActivity extends Activity {
     }
 
     private void updateLivePingDisplay(int rttMs, VpnServer active) {
-        boolean isVip = AdManager.getInstance().isVipBoostActive(MainActivity.this);
-        int pingToDisplay = (rttMs >= 20) ? rttMs : ((active != null && active.getPingMs() >= 20) ? active.getPingMs() : 75);
+        if (rttMs <= 0) {
+            if (!GoblinVpnService.isTunnelActuallyAlive(MainActivity.this)) {
+                GoblinVpnService.syncDisconnectedFromSystem(MainActivity.this);
+                currentState = VpnState.DISCONNECTED;
+                updateUi();
+                return;
+            }
+            if (tvPing != null) {
+                tvPing.setText("...");
+                tvPing.setTextColor(Color.parseColor("#E3B341"));
+            }
+            if (tvPingUnit != null) {
+                tvPingUnit.setText("мс");
+            }
+            if (badgePing != null) {
+                badgePing.setText("...");
+                badgePing.setTextColor(Color.parseColor("#E3B341"));
+                if (viewCardPingDot != null) {
+                    viewCardPingDot.setBackgroundResource(R.drawable.bg_ref_dot_yellow);
+                }
+            }
+            return;
+        }
 
-        if (active != null && rttMs >= 20) {
+        boolean isVip = AdManager.getInstance().isVipBoostActive(MainActivity.this);
+        int pingToDisplay = rttMs;
+
+        if (active != null) {
             active.setPingMs(rttMs);
             active.setAlive(true);
         }
@@ -3181,7 +3302,9 @@ public class MainActivity extends Activity {
                     active = getTargetServer();
                 }
                 updateSecurityStatusPill(VpnState.CONNECTED, active);
-                int rawPing = (active != null && active.getPingMs() > 0) ? active.getPingMs() : 70;
+                int rawPing = (active != null && active.isPingMeasured() && active.getPingMs() > 0 && active.getPingMs() < 9999)
+                        ? active.getPingMs()
+                        : (GoblinVpnService.getLastKnownPing() > 0 ? GoblinVpnService.getLastKnownPing() : 0);
                 updateLivePingDisplay(rawPing, active);
                 break;
 

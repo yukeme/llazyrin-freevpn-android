@@ -250,6 +250,20 @@ public class VpnServer implements Serializable {
         return (host != null ? host.trim().toLowerCase() : "") + ":" + port;
     }
 
+    public String getConfigIdentityKey() {
+        String h = host != null ? host.trim() : "";
+        String proto = getProtocol();
+        String trans = getTransportType();
+        String sec = getSecurity();
+        String serverSni = getSni();
+        return (h + ":" + port + ":"
+                + (proto != null ? proto.trim() : "") + ":"
+                + (trans != null ? trans.trim() : "") + ":"
+                + (sec != null ? sec.trim() : "") + ":"
+                + (serverSni != null ? serverSni.trim() : ""))
+                .toLowerCase(java.util.Locale.ROOT);
+    }
+
     public String getProtocol() {
         if (rawUri == null) return "vless";
         int idx = rawUri.indexOf("://");

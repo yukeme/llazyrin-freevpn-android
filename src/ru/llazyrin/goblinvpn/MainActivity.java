@@ -280,6 +280,22 @@ public class MainActivity extends Activity {
     private boolean isHomeTabActive = true;
     private long lastAutoUpdateCheckMs = 0;
     private long lastServerPingMs = 0L;
+    private volatile String lastLoggedTargetKey = "";
+    private static final long BOTTOM_CARD_DEBOUNCE_MS = 250L;
+    private final Handler bottomCardDebounceHandler = new Handler(Looper.getMainLooper());
+    private final Runnable debouncedBottomCardRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isFinishing() && (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR1 || !isDestroyed())) {
+                updateBottomCard();
+            }
+        }
+    };
+
+    private void scheduleDebouncedBottomCardUpdate() {
+        bottomCardDebounceHandler.removeCallbacks(debouncedBottomCardRunnable);
+        bottomCardDebounceHandler.postDelayed(debouncedBottomCardRunnable, BOTTOM_CARD_DEBOUNCE_MS);
+    }
 
     private final Handler autoCheckHandler = new Handler(Looper.getMainLooper());
     private final Runnable autoCheckRunnable = new Runnable() {
@@ -1800,6 +1816,7 @@ public class MainActivity extends Activity {
         cancelAllAnimators();
         autoCheckHandler.removeCallbacks(autoCheckRunnable);
         vipTickerHandler.removeCallbacks(vipTickerRunnable);
+        bottomCardDebounceHandler.removeCallbacks(debouncedBottomCardRunnable);
         NotificationCenter.removeListener();
         notificationListener = null;
         if (activeServerDialog != null && activeServerDialog.isShowing()) {
@@ -2045,12 +2062,7 @@ public class MainActivity extends Activity {
         ConfigDiscoveryEngine.discoverAndBenchmarkAsync(this, new ConfigDiscoveryEngine.DiscoveryCallback() {
             @Override
             public void onProgress(final String statusMessage, int percent) {
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        updateBottomCard();
-                    }
-                });
+                scheduleDebouncedBottomCardUpdate();
             }
 
             @Override
@@ -2058,6 +2070,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        bottomCardDebounceHandler.removeCallbacks(debouncedBottomCardRunnable);
                         isRefreshingServers = false;
                         if (ivRefreshIcon != null) {
                             ivRefreshIcon.clearAnimation();
@@ -2142,6 +2155,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        bottomCardDebounceHandler.removeCallbacks(debouncedBottomCardRunnable);
                         isRefreshingServers = false;
                         if (ivRefreshIcon != null) {
                             ivRefreshIcon.clearAnimation();
@@ -2183,18 +2197,15 @@ public class MainActivity extends Activity {
         if (serverList == null || serverList.isEmpty()) {
             serverList = VpnSubscriptionClient.getBuiltinFallbackServers();
         }
+        final VpnServer targetSnapshot = getTargetServer();
+        final String targetHostSnapshot = (targetSnapshot != null) ? targetSnapshot.getHost() : null;
         ServerPinger.pingAllAsync(serverList, new ServerPinger.PingCallback() {
             @Override
             public void onServerPinged(final VpnServer server) {
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        VpnServer target = getTargetServer();
-                        if (target != null && target.getHost().equalsIgnoreCase(server.getHost())) {
-                            updateBottomCard();
-                        }
-                    }
-                });
+                if (targetHostSnapshot != null && server != null
+                        && targetHostSnapshot.equalsIgnoreCase(server.getHost())) {
+                    scheduleDebouncedBottomCardUpdate();
+                }
             }
 
             @Override
@@ -2202,6 +2213,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        bottomCardDebounceHandler.removeCallbacks(debouncedBottomCardRunnable);
                         if (sortedServers != null && !sortedServers.isEmpty()) {
                             serverList = sortedServers;
                         } else if (serverList == null || serverList.isEmpty()) {
@@ -2473,6 +2485,13 @@ public class MainActivity extends Activity {
                 || "78.159.250.155".equals(host);
     }
 
+    private void logTargetSelectionOnce(String tagKey, String message) {
+        if (tagKey != null && !tagKey.equals(lastLoggedTargetKey)) {
+            lastLoggedTargetKey = tagKey;
+            AppLogger.d("MainActivity", message);
+        }
+    }
+
     private VpnServer getTargetServer() {
         boolean isCellular = false;
         try {
@@ -2611,7 +2630,8 @@ public class MainActivity extends Activity {
                         if (s != null && s.isAlive() && !isKnownDeadHost(s.getHost())
                                 && !AutoSwitchEngine.getInstance(this).isServerInCooldown(s.getServerKey())
                                 && !ServerPenaltyManager.getInstance(this).isPenalized(s.getServerKey())) {
-                            AppLogger.d("MainActivity", "⚡ Fast Pre-Flight: Selected warm standby node " + s.getDisplayName() + " [" + s.getHost() + "]");
+                            logTargetSelectionOnce("standby:" + s.getServerKey(),
+                                    "⚡ Fast Pre-Flight: Selected warm standby node " + s.getDisplayName() + " [" + s.getHost() + "]");
                             return s;
                         }
                     }
@@ -2623,8 +2643,9 @@ public class MainActivity extends Activity {
                 if (stickyWifi != null && !isKnownDeadHost(stickyWifi.getHost())
                         && !AutoSwitchEngine.getInstance(this).isServerInCooldown(stickyWifi.getServerKey())
                         && !ServerPenaltyManager.getInstance(this).isPenalized(stickyWifi.getServerKey())) {
-                    AppLogger.d("MainActivity", "⭐ [StickyWifi] Selected sticky/proven Wi-Fi node: "
-                            + stickyWifi.getDisplayName() + " [" + stickyWifi.getHost() + "]");
+                    logTargetSelectionOnce("sticky_wifi:" + stickyWifi.getServerKey(),
+                            "⭐ [StickyWifi] Selected sticky/proven Wi-Fi node: "
+                                    + stickyWifi.getDisplayName() + " [" + stickyWifi.getHost() + "]");
                     return stickyWifi;
                 }
             } catch (Throwable ignored) {}
@@ -2639,7 +2660,8 @@ public class MainActivity extends Activity {
                         if (s != null && !isKnownDeadHost(s.getHost())
                                 && !AutoSwitchEngine.getInstance(this).isServerInCooldown(s.getServerKey())
                                 && !ServerPenaltyManager.getInstance(this).isPenalized(s.getServerKey())) {
-                            AppLogger.d("MainActivity", "⭐ Selected verified Community Top node: " + s.getDisplayName());
+                            logTargetSelectionOnce("comm_top:" + s.getServerKey(),
+                                    "⭐ Selected verified Community Top node: " + s.getDisplayName());
                             return s;
                         }
                     }

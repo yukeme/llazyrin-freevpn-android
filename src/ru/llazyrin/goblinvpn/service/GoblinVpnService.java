@@ -215,24 +215,99 @@ public class GoblinVpnService extends VpnService {
         }
     }
 
+    private Network findActiveCellularNetwork() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            return null;
+        }
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return null;
+            }
+            Network fallbackCell = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network activeNet = cm.getActiveNetwork();
+                if (activeNet != null) {
+                    NetworkCapabilities activeCaps = cm.getNetworkCapabilities(activeNet);
+                    if (activeCaps != null
+                            && !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                            && activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                            && activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            && activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)) {
+                        if (activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                            return activeNet;
+                        }
+                        fallbackCell = activeNet;
+                    }
+                }
+            }
+            Network[] allNetworks = cm.getAllNetworks();
+            if (allNetworks != null) {
+                for (Network net : allNetworks) {
+                    if (net == null) continue;
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        continue;
+                    }
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                        continue;
+                    }
+                    boolean hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                    boolean notSuspended = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED);
+                    if (!hasInternet || !notSuspended) {
+                        continue;
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                            return net;
+                        }
+                        if (fallbackCell == null) {
+                            fallbackCell = net;
+                        }
+                    } else {
+                        return net;
+                    }
+                }
+            }
+            return fallbackCell;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     public static void updateUnderlyingNetwork(Network network) {
         GoblinVpnService instance = activeInstance;
         if (instance != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
             try {
                 if (network != null) {
-                    android.net.ConnectivityManager cm = (android.net.ConnectivityManager) instance.getSystemService(Context.CONNECTIVITY_SERVICE);
-                    if (cm != null) {
-                        android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-                        if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
-                            // Ни в коем случае не привязываем VPN к самому себе!
+                    ConnectivityManager cm = (ConnectivityManager) instance.getSystemService(Context.CONNECTIVITY_SERVICE);
+                    NetworkCapabilities caps = (cm != null) ? cm.getNetworkCapabilities(network) : null;
+                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        // Ни в коем случае не привязываем VPN к самому себе!
+                        Network cellNet = WhitelistPoolManager.isRunningOnCellular(instance)
+                                ? instance.findActiveCellularNetwork()
+                                : null;
+                        if (cellNet != null) {
+                            instance.setUnderlyingNetworks(new Network[]{ cellNet });
+                            AppLogger.i(TAG, "Ignored virtual VPN network binding; Underlying network explicitly bound: " + cellNet + " (cellular)");
+                        } else {
                             instance.setUnderlyingNetworks(null);
                             AppLogger.i(TAG, "Ignored virtual VPN network binding, kept underlying route as system default");
+                        }
+                        return;
+                    }
+                    instance.setUnderlyingNetworks(new Network[]{ network });
+                    boolean isCell = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+                    AppLogger.i(TAG, "Underlying network explicitly bound: " + network + (isCell ? " (cellular)" : ""));
+                } else {
+                    if (WhitelistPoolManager.isRunningOnCellular(instance)) {
+                        Network cellNet = instance.findActiveCellularNetwork();
+                        if (cellNet != null) {
+                            instance.setUnderlyingNetworks(new Network[]{ cellNet });
+                            AppLogger.i(TAG, "Underlying network explicitly bound: " + cellNet + " (cellular)");
                             return;
                         }
                     }
-                    instance.setUnderlyingNetworks(new Network[]{ network });
-                    AppLogger.i(TAG, "Underlying network explicitly bound: " + network);
-                } else {
                     instance.setUnderlyingNetworks(null);
                     AppLogger.i(TAG, "Underlying network reset to system default");
                 }
@@ -242,6 +317,7 @@ public class GoblinVpnService extends VpnService {
 
     private final AtomicLong activeSessionId = new AtomicLong(0);
     private ParcelFileDescriptor vpnInterface = null;
+    private volatile int lastEstablishedMtu = 1500;
     private volatile CoreController coreController = null;
     private volatile boolean coreShutdownSignaled = false;
     private Thread workerThread = null;
@@ -936,12 +1012,15 @@ public class GoblinVpnService extends VpnService {
                         currentServer = targetNode;
                         updateNotification(null);
                         broadcastStateOnly();
+                        acquireWakeLocks();
                     }
 
                     final VpnServer activeTarget = targetNode;
 
+                    final int actualMtu;
                     synchronized (tunnelLock) {
                         vpnInterface = establishTunInterface(activeTarget);
+                        actualMtu = lastEstablishedMtu;
                     }
 
                     if (vpnInterface == null) {
@@ -956,19 +1035,26 @@ public class GoblinVpnService extends VpnService {
                     }
 
                     int tunFd = vpnInterface.getFd();
-                    Log.i(TAG, "Virtual TUN interface established. FD=" + tunFd);
+                    Log.i(TAG, "Virtual TUN interface established. FD=" + tunFd + ", MTU=" + actualMtu);
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
                         try {
-                            setUnderlyingNetworks(null);
+                            boolean isCellForUnderlying = isCellAtStart
+                                    || WhitelistPoolManager.isRunningOnCellular(GoblinVpnService.this);
+                            Network cellNet = isCellForUnderlying ? findActiveCellularNetwork() : null;
+                            if (cellNet != null) {
+                                setUnderlyingNetworks(new Network[]{ cellNet });
+                                AppLogger.i(TAG, "Underlying network explicitly bound: " + cellNet + " (cellular)");
+                            } else {
+                                setUnderlyingNetworks(null);
+                            }
                         } catch (Throwable ignored) {}
                     }
 
                     NetworkPreferences prefs = NetworkPreferences.getInstance(GoblinVpnService.this);
                     boolean bypassRu = prefs.isBypassRuTrafficEnabled();
-                    int mtu = 1500;
-                    String configJson = XrayConfigGenerator.generateXrayConfig(activeTarget, bypassRu, mtu);
-                    Log.i(TAG, "Starting Xray-core loop with generated VLESS Reality configuration...");
+                    String configJson = XrayConfigGenerator.generateXrayConfig(activeTarget, bypassRu, actualMtu);
+                    Log.i(TAG, "Starting Xray-core loop with generated VLESS Reality configuration (MTU=" + actualMtu + ")...");
 
                     synchronized (tunnelLock) {
                         if (activeSessionId.get() != session) {
@@ -1056,7 +1142,7 @@ public class GoblinVpnService extends VpnService {
                                         break;
                                     }
                                     attemptProbe++;
-                                    int d = measureActiveTunnelDelay(targetUrl);
+                                    int d = measureActiveTunnelDelay(targetUrl, 2500);
                                     if (!isRunning || activeSessionId.get() != session) {
                                         return;
                                     }
@@ -1367,6 +1453,7 @@ public class GoblinVpnService extends VpnService {
 
                 ParcelFileDescriptor pfd = builder.establish();
                 if (pfd != null) {
+                    lastEstablishedMtu = (mtu > 0) ? mtu : 1500;
                     Log.i(TAG, "TUN interface established successfully with MTU " + (mtu > 0 ? mtu : "default"));
                     return pfd;
                 }

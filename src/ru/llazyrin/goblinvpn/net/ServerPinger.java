@@ -1191,7 +1191,7 @@ public class ServerPinger {
         final long hardDeadlineMs = startMs + effTimeout + 250L;
         synchronized (waitLock) {
             while (remaining[0] > 0) {
-                if (aliveSubnets.size() >= 6) {
+                if (aliveSubnets.size() >= 10) {
                     break;
                 }
                 long nowMs = SystemClock.elapsedRealtime();
@@ -1199,8 +1199,8 @@ public class ServerPinger {
                     break;
                 }
                 long earlyExitAtMs = Long.MAX_VALUE;
-                if (firstTlsHitAtMs[0] > 0L && aliveSubnets.size() >= 3) {
-                    earlyExitAtMs = firstTlsHitAtMs[0] + 220L;
+                if (firstTlsHitAtMs[0] > 0L && aliveSubnets.size() >= 6) {
+                    earlyExitAtMs = firstTlsHitAtMs[0] + 400L;
                     if (nowMs >= earlyExitAtMs) {
                         break;
                     }

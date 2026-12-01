@@ -366,6 +366,10 @@ public class MobileProvenConfigStorage {
      * Не допускает перманентного исключения при временных сбоях радиоканала.
      */
     public synchronized List<VpnServer> getProvenMobileServers() {
+        return getProvenMobileServers(false);
+    }
+
+    public synchronized List<VpnServer> getProvenMobileServers(boolean logAction) {
         loadFromStash();
         if (entries.isEmpty()) {
             return Collections.emptyList();
@@ -414,8 +418,10 @@ public class MobileProvenConfigStorage {
             result.add(pe.toVpnServer());
         }
 
-        AppLogger.i(TAG, "Returned " + result.size() + " proven mobile servers (Top: "
-                + result.get(0).getDisplayName() + ", mode=" + (!valid.isEmpty() ? "READY" : (!coolingDown.isEmpty() ? "COOLDOWN_FALLBACK" : "HISTORICAL_FALLBACK")) + ")");
+        if (logAction) {
+            AppLogger.i(TAG, "Returned " + result.size() + " proven mobile servers (Top: "
+                    + result.get(0).getDisplayName() + ", mode=" + (!valid.isEmpty() ? "READY" : (!coolingDown.isEmpty() ? "COOLDOWN_FALLBACK" : "HISTORICAL_FALLBACK")) + ")");
+        }
         return result;
     }
 
@@ -423,7 +429,11 @@ public class MobileProvenConfigStorage {
      * Возвращает топовый доказанно работавший сервер для моментального подключения на сотовой связи.
      */
     public synchronized VpnServer getBestProvenServer() {
-        List<VpnServer> list = getProvenMobileServers();
+        return getBestProvenServer(false);
+    }
+
+    public synchronized VpnServer getBestProvenServer(boolean logAction) {
+        List<VpnServer> list = getProvenMobileServers(logAction);
         return (list != null && !list.isEmpty()) ? list.get(0) : null;
     }
 
@@ -432,6 +442,10 @@ public class MobileProvenConfigStorage {
      * the same working config until it actually fails (avoiding redundant wave probes).
      */
     public synchronized VpnServer getStickyMobileServer() {
+        return getStickyMobileServer(false);
+    }
+
+    public synchronized VpnServer getStickyMobileServer(boolean logAction) {
         loadFromStash();
         String stickyKey = getStickyServerKey();
         long now = System.currentTimeMillis();
@@ -445,7 +459,9 @@ public class MobileProvenConfigStorage {
                             && (now - e.lastSuccessMs <= MAX_AGE_MS)) {
                         e.decayFailuresIfNeeded(now);
                         if (e.consecutiveFailures < 2 && !e.isCoolingDown(now)) {
-                            AppLogger.d(TAG, "⚡ [StickyMobile] Reusing remembered working node: " + e.serverKey);
+                            if (logAction) {
+                                AppLogger.d(TAG, "⚡ [StickyMobile] Reusing remembered working node: " + e.serverKey);
+                            }
                             return e.toVpnServer();
                         }
                     }
@@ -453,7 +469,7 @@ public class MobileProvenConfigStorage {
                 }
             }
         }
-        return getBestProvenServer();
+        return getBestProvenServer(logAction);
     }
 
     /**
@@ -461,6 +477,10 @@ public class MobileProvenConfigStorage {
      * even if a transient cooldown was recorded earlier, falling back to the best proven historical config.
      */
     public synchronized VpnServer getStickyOrBestForUserConnect() {
+        return getStickyOrBestForUserConnect(false);
+    }
+
+    public synchronized VpnServer getStickyOrBestForUserConnect(boolean logAction) {
         loadFromStash();
         String stickyKey = getStickyServerKey();
         long now = System.currentTimeMillis();
@@ -475,13 +495,15 @@ public class MobileProvenConfigStorage {
                     e.decayFailuresIfNeeded(now);
                     boolean failedJustNow = (e.consecutiveFailures >= 1 && e.lastFailureMs > 0 && (now - e.lastFailureMs) < 120_000L);
                     if (e.consecutiveFailures < 3 && !failedJustNow) {
-                        AppLogger.i(TAG, "⚡ [StickyMobile] Restoring previously used working node: " + e.serverKey);
+                        if (logAction) {
+                            AppLogger.i(TAG, "⚡ [StickyMobile] Restoring previously used working node: " + e.serverKey);
+                        }
                         return e.toVpnServer();
                     }
                 }
             }
         }
-        return getBestProvenServer();
+        return getBestProvenServer(logAction);
     }
 
     public String getStickyServerKey() {
@@ -684,6 +706,10 @@ public class MobileProvenConfigStorage {
     }
 
     public synchronized VpnServer getStickyOrBestWifiServer() {
+        return getStickyOrBestWifiServer(false);
+    }
+
+    public synchronized VpnServer getStickyOrBestWifiServer(boolean logAction) {
         loadWifiFromPrefs();
         String stickyKey = getWifiStickyServerKey();
         long now = System.currentTimeMillis();
@@ -696,7 +722,9 @@ public class MobileProvenConfigStorage {
                     e.decayFailuresIfNeeded(now);
                     boolean failedRecently = (e.lastFailureMs > 0 && (now - e.lastFailureMs) < 120_000L);
                     if (e.consecutiveFailures < 2 && !failedRecently) {
-                        AppLogger.i(TAG, "⚡ [StickyWifi] Restoring sticky Wi-Fi node: " + e.serverKey);
+                        if (logAction) {
+                            AppLogger.i(TAG, "⚡ [StickyWifi] Restoring sticky Wi-Fi node: " + e.serverKey);
+                        }
                         return e.toWifiVpnServer();
                     }
                     break;
@@ -721,7 +749,9 @@ public class MobileProvenConfigStorage {
             }
         }
         if (best != null) {
-            AppLogger.i(TAG, "⚡ [StickyWifi] Selected best proven Wi-Fi node: " + best.serverKey);
+            if (logAction) {
+                AppLogger.i(TAG, "⚡ [StickyWifi] Selected best proven Wi-Fi node: " + best.serverKey);
+            }
             return best.toWifiVpnServer();
         }
         return null;

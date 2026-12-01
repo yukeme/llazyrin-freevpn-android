@@ -107,12 +107,14 @@ public class XrayConfigGenerator {
             log.put("loglevel", "warning");
             root.put("log", log);
 
-            // 2. DNS servers
+            // 2. DNS servers (include localhost + TCP fallback to avoid UDP/53 stalls on cellular VLESS)
             JSONObject dns = new JSONObject();
+            dns.put("queryStrategy", "UseIPv4");
             JSONArray dnsServers = new JSONArray();
+            dnsServers.put("localhost");
+            dnsServers.put("tcp://1.1.1.1");
             dnsServers.put("1.1.1.1");
             dnsServers.put("8.8.8.8");
-            dnsServers.put("https://1.1.1.1/dns-query");
             dns.put("servers", dnsServers);
             root.put("dns", dns);
 
@@ -277,9 +279,9 @@ public class XrayConfigGenerator {
 
             root.put("outbounds", outbounds);
 
-            // 5. Routing Rules
+            // 5. Routing Rules (AsIs prevents blocking UDP/53 DNS stalls while preserving geosite/geoip rules)
             JSONObject routing = new JSONObject();
-            routing.put("domainStrategy", "IPIfNonMatch");
+            routing.put("domainStrategy", "AsIs");
             JSONArray rules = new JSONArray();
 
             // Bypass private / LAN

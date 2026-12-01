@@ -930,8 +930,8 @@ public class WhitelistPoolManager {
                         }
                     }
 
-                    // 3. Прямой источник с GitHub (zieng2 vless_universal.txt) с фильтрацией по whitelist CIDR
-                    if (rawConfigs.size() < 30) {
+                    // 3. Прямой источник с GitHub (zieng2 vless_universal.txt) с фильтрацией по whitelist CIDR или качественному Reality SNI
+                    if (rawConfigs.size() < 200) {
                         try {
                             URL url = new URL(ZIENG2_VLESS_URL);
                             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -947,11 +947,12 @@ public class WhitelistPoolManager {
                                         line = line.trim();
                                         if (!line.startsWith("vless://")) continue;
                                         VpnServer cand = VpnSubscriptionClient.parseVlessLine(line);
-                                        if (cand != null && cand.getHost() != null) {
-                                            if (isWhitelistedForMobile(cand.getHost()) && !isBlockedMobileSni(cand.getSni())) {
-                                                if (!rawConfigs.contains(line)) {
-                                                    rawConfigs.add(line);
-                                                }
+                                        if (cand != null && cand.getHost() != null && !isBlockedMobileSni(cand.getSni())) {
+                                            boolean eligible = isWhitelistedForMobile(cand.getHost())
+                                                    || (!isDisfavoredCellularPattern(cand) && cand.isReality()
+                                                    && getSniMobileScore(cand.getSni(), cand.getPort()) >= 80);
+                                            if (eligible && !rawConfigs.contains(line)) {
+                                                rawConfigs.add(line);
                                             }
                                         }
                                     }
@@ -1014,10 +1015,24 @@ public class WhitelistPoolManager {
      *   - Аварийные семена безопасности (GoblinSecurityVault)
      *   - Локальный зашифрованный тайник (EmergencyConfigStorage)
      */
+    private static boolean addPoolCandidate(VpnServer s, List<VpnServer> combined, Set<String> seenIdentities, Map<String, Integer> hostPortCounts) {
+        if (s == null || s.getHost() == null) return false;
+        String idKey = s.getConfigIdentityKey();
+        if (!seenIdentities.add(idKey)) return false;
+        String hpKey = s.getServerKey().toLowerCase(Locale.ROOT);
+        Integer cnt = hostPortCounts.get(hpKey);
+        int c = (cnt != null) ? cnt : 0;
+        if (c >= 2) return false;
+        hostPortCounts.put(hpKey, c + 1);
+        combined.add(s);
+        return true;
+    }
+
     public List<VpnServer> getMobileBypassServerPool(Context context) {
         Context ctx = (context != null) ? context.getApplicationContext() : appContext;
         List<VpnServer> combined = new ArrayList<>();
-        Set<String> seenKeys = new HashSet<>();
+        Set<String> seenIdentities = new HashSet<>();
+        Map<String, Integer> hostPortCounts = new java.util.HashMap<>();
 
         // 1. Доказанно работающие на сотовой связи узлы данного устройства (строго в пределах белых списков РФ)
         try {
@@ -1027,11 +1042,7 @@ public class WhitelistPoolManager {
                     if (s != null && s.getHost() != null && !s.getHost().equals("193.233.199.233")
                             && !MainActivity.isKnownDeadHost(s.getHost()) && !isBlockedMobileSni(s.getSni())) {
                         if (isWhitelistedForMobile(s.getHost())) {
-                            String key = s.getServerKey().toLowerCase(Locale.ROOT);
-                            if (!seenKeys.contains(key)) {
-                                seenKeys.add(key);
-                                combined.add(s);
-                            }
+                            addPoolCandidate(s, combined, seenIdentities, hostPortCounts);
                         }
                     }
                 }
@@ -1048,11 +1059,7 @@ public class WhitelistPoolManager {
                     if (s != null && s.getHost() != null && !s.getHost().equals("193.233.199.233")
                             && !MainActivity.isKnownDeadHost(s.getHost()) && !isBlockedMobileSni(s.getSni())) {
                         if (isWhitelistedForMobile(s.getHost())) {
-                            String key = s.getServerKey().toLowerCase(Locale.ROOT);
-                            if (!seenKeys.contains(key)) {
-                                seenKeys.add(key);
-                                combined.add(s);
-                            }
+                            addPoolCandidate(s, combined, seenIdentities, hostPortCounts);
                         }
                     }
                 }
@@ -1061,7 +1068,7 @@ public class WhitelistPoolManager {
             Log.w(TAG, "Error querying CommunityPoolManager: " + t.getMessage());
         }
 
-        // 3. Динамически обновленные ноды из локального кэша (zieng2) — с кэшированием в памяти
+        // 3. Динамически обновленные ноды из локального кэша (zieng2/api) — с кэшированием в памяти
         File cacheFile = new File(ctx.getFilesDir(), MOBILE_CONFIGS_CACHE_FILE);
         if (cacheFile.exists() && cacheFile.length() > 0) {
             long fileLen = cacheFile.length();
@@ -1084,23 +1091,22 @@ public class WhitelistPoolManager {
             for (VpnServer cn : cachedNodes) {
                 if (cn != null && cn.getHost() != null && !cn.getHost().equals("193.233.199.233")
                         && !MainActivity.isKnownDeadHost(cn.getHost()) && !isBlockedMobileSni(cn.getSni())) {
-                    if (isWhitelistedForMobile(cn.getHost())) {
+                    boolean eligible = isWhitelistedForMobile(cn.getHost())
+                            || (!isDisfavoredCellularPattern(cn) && cn.isReality()
+                            && getSniMobileScore(cn.getSni(), cn.getPort()) >= 80);
+                    if (eligible) {
                         int cachedPing = getCachedPing(cn.getServerKey());
                         if (cachedPing > 0) {
                             cn.setPingMs(cachedPing);
                             cn.setAlive(true);
                         }
-                        String key = cn.getServerKey().toLowerCase(Locale.ROOT);
-                        if (!seenKeys.contains(key)) {
-                            seenKeys.add(key);
-                            combined.add(cn);
-                        }
+                        addPoolCandidate(cn, combined, seenIdentities, hostPortCounts);
                     }
                 }
             }
         }
 
-        // 4. Эталонные встроенные ноды из assets (все 65 проверенных конфигов zieng2) — парсится один раз
+        // 4. Эталонные встроенные ноды из assets (все проверенные конфиги) — парсится один раз
         List<VpnServer> assetNodes;
         synchronized (cachedAssetBypassConfigs) {
             if (!assetBypassLoaded) {
@@ -1118,17 +1124,16 @@ public class WhitelistPoolManager {
         for (VpnServer an : assetNodes) {
             if (an != null && an.getHost() != null && !an.getHost().equals("193.233.199.233")
                     && !MainActivity.isKnownDeadHost(an.getHost()) && !isBlockedMobileSni(an.getSni())) {
-                if (isWhitelistedForMobile(an.getHost())) {
+                boolean eligible = isWhitelistedForMobile(an.getHost())
+                        || (!isDisfavoredCellularPattern(an) && an.isReality()
+                        && getSniMobileScore(an.getSni(), an.getPort()) >= 80);
+                if (eligible) {
                     int cachedPing = getCachedPing(an.getServerKey());
                     if (cachedPing > 0) {
                         an.setPingMs(cachedPing);
                         an.setAlive(true);
                     }
-                    String key = an.getServerKey().toLowerCase(Locale.ROOT);
-                    if (!seenKeys.contains(key)) {
-                        seenKeys.add(key);
-                        combined.add(an);
-                    }
+                    addPoolCandidate(an, combined, seenIdentities, hostPortCounts);
                 }
             }
         }
@@ -1140,11 +1145,7 @@ public class WhitelistPoolManager {
                 if (rn != null && rn.getHost() != null && !rn.getHost().equals("193.233.199.233")
                         && !MainActivity.isKnownDeadHost(rn.getHost()) && !isBlockedMobileSni(rn.getSni())) {
                     if (isWhitelistedForMobile(rn.getHost())) {
-                        String key = rn.getServerKey().toLowerCase(Locale.ROOT);
-                        if (!seenKeys.contains(key)) {
-                            seenKeys.add(key);
-                            combined.add(rn);
-                        }
+                        addPoolCandidate(rn, combined, seenIdentities, hostPortCounts);
                     }
                 }
             }

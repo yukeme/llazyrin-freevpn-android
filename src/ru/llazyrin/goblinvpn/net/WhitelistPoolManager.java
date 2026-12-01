@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -400,16 +401,59 @@ public class WhitelistPoolManager {
     }
 
     /**
+     * Checks if a given SNI belongs to global BigTech / Western CDN services that
+     * consistently fail (0% TCP-OK) under Russian mobile operator TSPU filtering.
+     */
+    public static boolean isBigTechGlobalSni(String sni) {
+        if (sni == null || sni.trim().isEmpty()) return false;
+        String s = sni.trim().toLowerCase(Locale.ROOT);
+        int colon = s.indexOf(':');
+        if (colon != -1 && !s.contains("]")) {
+            s = s.substring(0, colon);
+        }
+        return s.contains("google") || s.contains("gstatic") || s.contains("googleapis")
+                || s.contains("googlevideo") || s.contains("youtube") || matchesDomainSuffix(s, "youtu.be")
+                || s.contains("yt3.ggpht.com")
+                || s.contains("apple") || s.contains("icloud") || s.contains("mzstatic")
+                || s.contains("microsoft") || s.contains("msftconnecttest") || s.contains("msedge")
+                || s.contains("bing.com") || matchesDomainSuffix(s, "live.com")
+                || matchesDomainSuffix(s, "office.com") || s.contains("office365") || s.contains("azure")
+                || s.contains("yahoo") || s.contains("yimg")
+                || s.contains("github") || s.contains("githubusercontent")
+                || s.contains("cloudflare") || matchesDomainSuffix(s, "workers.dev") || matchesDomainSuffix(s, "pages.dev")
+                || s.contains("amazon") || s.contains("amazonaws") || s.contains("cloudfront")
+                || s.contains("facebook") || s.contains("fbcdn") || s.contains("instagram")
+                || s.contains("whatsapp") || matchesDomainSuffix(s, "meta.com")
+                || s.contains("discord") || s.contains("openai") || s.contains("chatgpt")
+                || s.contains("netflix") || s.contains("spotify") || s.contains("twitch")
+                || s.contains("reddit") || s.contains("tiktok") || s.contains("snapchat")
+                || s.contains("twitter") || matchesDomainSuffix(s, "x.com") || matchesDomainSuffix(s, "t.co")
+                || s.contains("akamai") || s.contains("fastly");
+    }
+
+    private static boolean matchesDomainSuffix(String host, String domain) {
+        return host.equals(domain) || host.endsWith("." + domain);
+    }
+
+    /**
      * Evaluates SNI resilience and compatibility with Russian mobile TSPU whitelists.
-     * Russian telecom operators prioritize ya.ru, vk.com, ok.ru, gosuslugi.ru, sberbank.ru.
+     * Russian telecom operators prioritize ya.ru, vk.com, ok.ru, gosuslugi.ru, sberbank.ru,
+     * raw IPv4 SNIs, and verified custom cellular SNIs.
      */
     public static int getSniMobileScore(String sni, int port) {
         if (sni == null || sni.trim().isEmpty()) {
             return 10;
         }
         String s = sni.trim().toLowerCase(Locale.ROOT);
+        int colon = s.indexOf(':');
+        if (colon != -1 && !s.contains("]")) {
+            s = s.substring(0, colon);
+        }
         if (isBlockedMobileSni(s)) {
             return -100;
+        }
+        if (isBigTechGlobalSni(s)) {
+            return -90;
         }
 
         // =========================================================================
@@ -418,25 +462,29 @@ public class WhitelistPoolManager {
         if (s.contains("smartcdn.top") || s.contains("polarladder.com")) {
             return 100; // Top verified 67-78ms cellular TLS+HTTP nodes
         }
-        if (s.contains("max.ru") || s.contains("api.vk.me") || s.contains("hexdey.com") || s.contains("144.hexdey")) {
-            return 99; // Verified 80-97ms cellular egress nodes
+        if (s.contains("max.ru") || s.contains("api.vk.me")
+                || s.contains("hexdey.com") || s.contains("144.hexdey")
+                || s.contains("hat.yachts") || s.contains("easystatic.org")) {
+            return 99; // Verified cellular Reality winners
         }
         if (s.contains("cdnwh.icu") || s.contains("starsov.pro")
                 || s.contains("telemetryapi.org") || s.contains("opendns.stream")) {
             return 98; // Verified 88-143ms cellular egress nodes
         }
-        if (s.contains("1.4.8.8")) {
-            return 96; // Verified 113ms cellular egress node
+        if (s.equals("1.4.8.8") || s.contains("1.4.8.8")) {
+            return 96; // Verified 113ms cellular egress node (raw IPv4 SNI)
         }
         if (s.contains("maxleshax") || s.contains("fosonmine")) {
             return 93; // Secondary European egress
         }
+        if (VpnServer.isIpv4Literal(s)) {
+            return 92; // Raw IPv4 SNI bypasses domain-based SNI filtering
+        }
 
-        // Russian domestic services: excellent handshake on mobile towers, but domestic-only egress / captcha
+        // Russian domestic services: excellent handshake on mobile towers
         if (s.contains("ya.ru") || s.contains("yandex") || s.contains("yastatic.net")) {
             return 90;
         }
-        // Demoted SNIs: repeated handshake failures or 0 hits in cellular telemetry
         if (s.contains("plaindune.com")) {
             return 85;
         }
@@ -458,12 +506,119 @@ public class WhitelistPoolManager {
         if (s.contains("gosuslugi") || s.contains("sberbank") || s.contains("tinkoff")) {
             return 70;
         }
-        if (s.contains("gateway.icloud.com") || s.contains("icloud.com")
-                || s.contains("neverspy") || s.contains("bachidze")
+        if (s.endsWith(".ru")) {
+            return 78; // Generic Russian domestic SNI
+        }
+        if (s.contains("neverspy") || s.contains("bachidze")
                 || s.contains("tunnely") || s.contains("sslip.io")) {
             return 60;
         }
         return 50;
+    }
+
+    /**
+     * Identifies structural transport/security/CDN/SNI patterns that consistently
+     * fail (0% 204-OK) on Russian LTE/4G networks and must never enter Tier 1.
+     */
+    private static boolean isDisfavoredCellularPattern(VpnServer server) {
+        if (server == null) return true;
+        String host = server.getHost();
+        if (VpnServer.isCloudflareCdnHost(host)) {
+            return true;
+        }
+        String transport = server.getTransportType();
+        if ("ws".equals(transport) || "xhttp".equals(transport)
+                || "splithttp".equals(transport) || "httpupgrade".equals(transport)) {
+            return true;
+        }
+        String protocol = server.getProtocol();
+        if ("vmess".equals(protocol) || "trojan".equals(protocol)) {
+            return true;
+        }
+        if (!server.isReality() && "tls".equalsIgnoreCase(server.getSecurity())) {
+            return true;
+        }
+        String sni = server.getSni();
+        return isBlockedMobileSni(sni) || isBigTechGlobalSni(sni);
+    }
+
+    /**
+     * Computes a comprehensive cellular pattern score combining SNI quality,
+     * protocol/transport/security/flow signals, whitelist CIDR match, IPv4 literal host,
+     * and heavy demotion penalties for known cellular traps (Cloudflare CDN, ws/xhttp,
+     * plain TLS, vmess/trojan, bigtech_global SNIs, non-whitelisted domain hosts).
+     */
+    public static int getCellularPatternScore(VpnServer server) {
+        if (server == null) return -1000;
+        WhitelistPoolManager inst = instance;
+        boolean whitelistReady = (inst != null && inst.isLoaded);
+        boolean isWhitelisted = (inst != null && server.getHost() != null
+                && inst.isWhitelistedForMobile(server.getHost()));
+        return computeCellularPatternScore(server, whitelistReady, isWhitelisted);
+    }
+
+    private static int computeCellularPatternScore(VpnServer server, boolean whitelistReady, boolean isWhitelisted) {
+        if (server == null) return -1000;
+
+        String host = server.getHost();
+        int port = server.getPort();
+        String sni = server.getSni();
+        String protocol = server.getProtocol();
+        String transport = server.getTransportType();
+        String security = server.getSecurity() != null
+                ? server.getSecurity().trim().toLowerCase(Locale.ROOT)
+                : "none";
+        boolean isReality = server.isReality();
+        String flow = server.getFlow();
+        boolean isIpv4 = server.isIpv4Host();
+
+        int score = getSniMobileScore(sni, port);
+
+        // Positive structural signals
+        if (isReality) {
+            score += 45;
+        }
+        if ("vless".equals(protocol)) {
+            score += 15;
+        }
+        if ("tcp".equals(transport) || "grpc".equals(transport)) {
+            score += 25;
+        }
+        if (flow.contains("xtls-rprx-vision")) {
+            score += 10;
+        }
+        if (isWhitelisted) {
+            score += 40;
+        }
+        if (isIpv4) {
+            score += 15;
+        }
+        if (port == 443 || port == 445 || port == 8445 || port == 8446) {
+            score += 10;
+        }
+
+        // Demotion signals (push traps to Tier 3 tail without hard-deleting for Wi-Fi/fallback)
+        if (VpnServer.isCloudflareCdnHost(host)) {
+            score -= 140;
+        }
+        if ("ws".equals(transport) || "xhttp".equals(transport)
+                || "splithttp".equals(transport) || "httpupgrade".equals(transport)) {
+            score -= 125;
+        }
+        if (!isReality && "tls".equals(security)) {
+            score -= 115;
+        }
+        if ("vmess".equals(protocol) || "trojan".equals(protocol)) {
+            score -= 115;
+        }
+        if (isBlockedMobileSni(sni) || isBigTechGlobalSni(sni)) {
+            score -= 85;
+        }
+        if (!isIpv4 && whitelistReady && !isWhitelisted) {
+            score -= 80;
+        }
+
+        return score;
     }
 
     /**
@@ -998,21 +1153,25 @@ public class WhitelistPoolManager {
         // =========================================================================
         // РАСПРЕДЕЛЕНИЕ ПО 3 ПУЛАМ ВЕРОЯТНОСТИ ПОДКЛЮЧЕНИЯ
         // =========================================================================
-        List<VpnServer> tier1 = new ArrayList<>(); // До 15 серверов (Высшая вероятность: белый SNI РФ, wholebeam, proven)
-        List<VpnServer> tier2 = new ArrayList<>(); // До 10 серверов (Средняя вероятность: белые CIDR ТСПУ, score >= 70)
-        List<VpnServer> tier3 = new ArrayList<>(); // До 5-8 серверов (Резерв)
+        final MobileProvenConfigStorage provenStorage = MobileProvenConfigStorage.getInstance(ctx);
+        final ServerPenaltyManager penaltyMgr = ServerPenaltyManager.getInstance(ctx);
+        final boolean whitelistReady = this.isLoaded;
+
+        List<VpnServer> tier1 = new ArrayList<>(); // Высшая вероятность: VLESS+Reality+(tcp/grpc) на белом CIDR/SNI или proven
+        List<VpnServer> tier2 = new ArrayList<>(); // Средняя вероятность: не-штрафные кандидаты на белом CIDR
+        List<VpnServer> tier3 = new ArrayList<>(); // Резерв и заведомо слабые паттерны (ws/xhttp/plain-tls/Cloudflare/bigtech)
 
         for (VpnServer s : combined) {
             if (s == null) continue;
-            int score = getSniMobileScore(s.getSni(), s.getPort());
-            boolean isProven = MobileProvenConfigStorage.getInstance(ctx).isProven(s.getServerKey());
+            boolean isProven = provenStorage.isProven(s.getServerKey());
             boolean isInWhitelist = isWhitelistedForMobile(s.getHost());
+            boolean disfavored = isDisfavoredCellularPattern(s);
+            int score = computeCellularPatternScore(s, whitelistReady, isInWhitelist);
 
-            // Collect ALL Tier 1 candidates first before sorting (do NOT truncate before sort!)
-            if (isProven || score >= 95) {
+            if (!disfavored && ((isProven && score >= 140) || (isInWhitelist && score >= 190))) {
                 s.setMobileTier(1);
                 tier1.add(s);
-            } else if (score >= 70 || isInWhitelist) {
+            } else if (!disfavored && (isProven || isInWhitelist || score >= 130)) {
                 s.setMobileTier(2);
                 tier2.add(s);
             } else {
@@ -1021,11 +1180,8 @@ public class WhitelistPoolManager {
             }
         }
 
-        final MobileProvenConfigStorage provenStorage = MobileProvenConfigStorage.getInstance(ctx);
-        final ServerPenaltyManager penaltyMgr = ServerPenaltyManager.getInstance(ctx);
-
-        // Сортировка внутри пулов: не-штрафные -> свежий быстрый пинг (<400мс) -> проверенные на устройстве -> SNI-рейтинг
-        Collections.sort(tier1, new Comparator<VpnServer>() {
+        // Сортировка внутри пулов: не-штрафные -> свежий быстрый пинг (<400мс) -> проверенные -> pattern-score desc -> ping asc
+        Comparator<VpnServer> tierComparator = new Comparator<VpnServer>() {
             @Override
             public int compare(VpnServer a, VpnServer b) {
                 boolean penA = penaltyMgr.isPenalized(a.getServerKey());
@@ -1045,39 +1201,23 @@ public class WhitelistPoolManager {
                 boolean provB = provenStorage.isProven(b.getServerKey());
                 if (provA != provB) return provB ? 1 : -1;
 
-                int sA = getSniMobileScore(a.getSni(), a.getPort());
-                int sB = getSniMobileScore(b.getSni(), b.getPort());
+                int sA = computeCellularPatternScore(a, whitelistReady, isWhitelistedForMobile(a.getHost()));
+                int sB = computeCellularPatternScore(b, whitelistReady, isWhitelistedForMobile(b.getHost()));
                 if (sA != sB) return Integer.compare(sB, sA);
 
                 int pA = (freshA > 0) ? freshA : ((a.getPingMs() > 0 && a.getPingMs() != 45) ? a.getPingMs() : 9999);
                 int pB = (freshB > 0) ? freshB : ((b.getPingMs() > 0 && b.getPingMs() != 45) ? b.getPingMs() : 9999);
                 return Integer.compare(pA, pB);
             }
-        });
+        };
 
-        Collections.sort(tier2, new Comparator<VpnServer>() {
-            @Override
-            public int compare(VpnServer a, VpnServer b) {
-                boolean penA = penaltyMgr.isPenalized(a.getServerKey());
-                boolean penB = penaltyMgr.isPenalized(b.getServerKey());
-                if (penA != penB) return penA ? 1 : -1;
+        Collections.sort(tier1, tierComparator);
+        Collections.sort(tier2, tierComparator);
+        Collections.sort(tier3, tierComparator);
 
-                int sA = getSniMobileScore(a.getSni(), a.getPort());
-                int sB = getSniMobileScore(b.getSni(), b.getPort());
-                if (sA != sB) return Integer.compare(sB, sA);
-
-                int pA = (a.getPingMs() > 0 && a.getPingMs() != 45) ? a.getPingMs() : 9999;
-                int pB = (b.getPingMs() > 0 && b.getPingMs() != 45) ? b.getPingMs() : 9999;
-                return Integer.compare(pA, pB);
-            }
-        });
-
-        // Keep top 20 sorted nodes in Tier 1 (4 waves of 5), spill excess into Tier 2
-        while (tier1.size() > 20) {
-            VpnServer extra = tier1.remove(tier1.size() - 1);
-            extra.setMobileTier(2);
-            tier2.add(extra);
-        }
+        // Round-robin диверсификация по /24 подсетям для Tier 1 и Tier 2 (без произвольной обрезки Tier 1 до 20)
+        tier1 = diversifyBySubnet24(tier1);
+        tier2 = diversifyBySubnet24(tier2);
 
         List<VpnServer> sortedPool = new ArrayList<>(tier1.size() + tier2.size() + tier3.size());
         sortedPool.addAll(tier1);
@@ -1087,7 +1227,10 @@ public class WhitelistPoolManager {
         StringBuilder roster = new StringBuilder();
         for (int i = 0; i < Math.min(tier1.size(), 6); i++) {
             VpnServer t = tier1.get(i);
-            roster.append(t.getHost()).append(":").append(t.getPort()).append("(").append(t.getSni()).append(") ");
+            roster.append(t.getHost()).append(":").append(t.getPort())
+                    .append("(").append(t.getSni())
+                    .append(",s=").append(computeCellularPatternScore(t, whitelistReady, isWhitelistedForMobile(t.getHost())))
+                    .append(") ");
         }
 
         AppLogger.i(TAG, "📊 Assembled 3-Tier Mobile Bypass Pools: Tier 1 (High)=" + tier1.size()
@@ -1096,6 +1239,47 @@ public class WhitelistPoolManager {
                 + " [Total=" + sortedPool.size() + " nodes]. Top Tier 1: " + roster.toString());
 
         return sortedPool;
+    }
+
+    /**
+     * Interleaves servers in round-robin order across /24 subnet buckets while
+     * preserving the pre-sorted score order within each bucket (and ordering buckets
+     * by each subnet's top-scoring node).
+     */
+    public static List<VpnServer> diversifyBySubnet24(List<VpnServer> input) {
+        if (input == null || input.size() <= 1) {
+            return input != null ? new ArrayList<>(input) : new ArrayList<VpnServer>();
+        }
+        Map<String, List<VpnServer>> buckets = new LinkedHashMap<>();
+        int unknownIdx = 0;
+        for (VpnServer s : input) {
+            if (s == null) continue;
+            String subnet = s.getSubnet24();
+            if (subnet == null || subnet.isEmpty()) {
+                subnet = "__unknown_" + (unknownIdx++);
+            }
+            List<VpnServer> bucket = buckets.get(subnet);
+            if (bucket == null) {
+                bucket = new ArrayList<>();
+                buckets.put(subnet, bucket);
+            }
+            bucket.add(s);
+        }
+
+        List<VpnServer> result = new ArrayList<>(input.size());
+        int round = 0;
+        boolean added;
+        do {
+            added = false;
+            for (List<VpnServer> bucket : buckets.values()) {
+                if (round < bucket.size()) {
+                    result.add(bucket.get(round));
+                    added = true;
+                }
+            }
+            round++;
+        } while (added);
+        return result;
     }
 
     private static void parseBypassConfigLines(BufferedReader reader, List<VpnServer> out) throws Exception {

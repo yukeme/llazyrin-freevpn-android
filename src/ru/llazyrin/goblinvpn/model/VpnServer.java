@@ -16,6 +16,9 @@ public class VpnServer implements Serializable {
     private boolean isCommunityTop;
     private double communityScore;
     private String communityBadge;
+    private int mobileTier = 0; // 1 = High probability (~15), 2 = Medium (~10), 3 = Low (~5)
+    private String transport;
+    private String flow;
 
     public VpnServer(String rawUri, String host, int port, String flag, String country, String remark, int pingMs) {
         this.rawUri = rawUri;
@@ -67,6 +70,10 @@ public class VpnServer implements Serializable {
                             } catch (Exception ignored) {}
                         } else if ("badge".equalsIgnoreCase(key) || "community_badge".equalsIgnoreCase(key)) {
                             communityBadge = val;
+                        } else if ("type".equalsIgnoreCase(key) && (transport == null || transport.isEmpty())) {
+                            transport = val.toLowerCase(java.util.Locale.ROOT);
+                        } else if ("flow".equalsIgnoreCase(key) && (flow == null || flow.isEmpty())) {
+                            flow = val.toLowerCase(java.util.Locale.ROOT);
                         }
                     }
                 }
@@ -172,6 +179,14 @@ public class VpnServer implements Serializable {
         this.communityBadge = communityBadge;
     }
 
+    public int getMobileTier() {
+        return mobileTier;
+    }
+
+    public void setMobileTier(int mobileTier) {
+        this.mobileTier = mobileTier;
+    }
+
     public String getDisplayName() {
         return flag + " " + country;
     }
@@ -222,6 +237,75 @@ public class VpnServer implements Serializable {
 
     public String getServerKey() {
         return (host != null ? host.trim().toLowerCase() : "") + ":" + port;
+    }
+
+    public String getProtocol() {
+        if (rawUri == null) return "vless";
+        int idx = rawUri.indexOf("://");
+        if (idx <= 0) return "vless";
+        return rawUri.substring(0, idx).trim().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    public String getTransportType() {
+        if (transport == null || transport.isEmpty()) {
+            parseQueryParams();
+        }
+        if (transport == null || transport.isEmpty() || "raw".equalsIgnoreCase(transport)) {
+            return "tcp";
+        }
+        return transport.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    public String getFlow() {
+        if (flow == null) {
+            parseQueryParams();
+        }
+        return flow != null ? flow.trim().toLowerCase(java.util.Locale.ROOT) : "";
+    }
+
+    public static boolean isIpv4Literal(String value) {
+        if (value == null) return false;
+        String v = value.trim();
+        String[] parts = v.split("\\.", -1);
+        if (parts.length != 4) return false;
+        for (String p : parts) {
+            if (p.isEmpty() || p.length() > 3) return false;
+            try {
+                int oct = Integer.parseInt(p);
+                if (oct < 0 || oct > 255) return false;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public boolean isIpv4Host() {
+        return isIpv4Literal(host);
+    }
+
+    public String getSubnet24() {
+        if (host == null) return "";
+        String h = host.trim().toLowerCase(java.util.Locale.ROOT);
+        if (isIpv4Literal(h)) {
+            int lastDot = h.lastIndexOf('.');
+            if (lastDot > 0) return h.substring(0, lastDot);
+        }
+        return h;
+    }
+
+    public static boolean isCloudflareCdnHost(String h) {
+        if (h == null) return false;
+        String ip = h.trim().toLowerCase(java.util.Locale.ROOT);
+        return ip.startsWith("104.16.") || ip.startsWith("104.17.") || ip.startsWith("104.18.")
+                || ip.startsWith("104.19.") || ip.startsWith("104.20.") || ip.startsWith("104.21.")
+                || ip.startsWith("104.22.") || ip.startsWith("104.24.") || ip.startsWith("104.25.")
+                || ip.startsWith("104.26.") || ip.startsWith("104.27.")
+                || ip.startsWith("172.64.") || ip.startsWith("172.65.") || ip.startsWith("172.66.")
+                || ip.startsWith("172.67.") || ip.startsWith("162.158.") || ip.startsWith("162.159.")
+                || ip.startsWith("188.114.") || ip.startsWith("198.41.") || ip.startsWith("141.101.")
+                || ip.startsWith("108.162.") || ip.startsWith("173.245.") || ip.startsWith("190.93.")
+                || ip.endsWith("cloudflare.com") || ip.endsWith(".workers.dev");
     }
 
     @Override

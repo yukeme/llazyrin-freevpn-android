@@ -13,11 +13,15 @@ import java.net.Proxy;
 import java.net.Socket;
 import java.net.URL;
 import java.security.SecureRandom;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.SynchronousQueue;
@@ -25,6 +29,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SNIServerName;
@@ -84,7 +89,9 @@ public class ServerPinger {
     );
 
     // Shared pool for Libv2ray sub-probes inside measureRealProxyDelay.
-    // SynchronousQueue avoids queue starvation; AbortPolicy prevents caller blocking behind hung Go probes.
+    // SynchronousQueue avoids queue starvation; AbortPolicy + activeSubProbes cap prevents caller blocking behind hung Go probes.
+    private static final int MAX_CONCURRENT_SUB_PROBES = 48;
+    private static final AtomicInteger activeSubProbes = new AtomicInteger(0);
     private static final ThreadPoolExecutor probeSubPool = new ThreadPoolExecutor(
             10, 64, 25L, TimeUnit.SECONDS,
             new SynchronousQueue<Runnable>(),
@@ -100,9 +107,26 @@ public class ServerPinger {
             new ThreadPoolExecutor.AbortPolicy()
     );
 
+    // High-concurrency pool dedicated to Stage 1 TCP & Stage 2 TLS preflights (40 concurrent sockets, 0 contention with wave workers).
+    private static final int PREFLIGHT_THREADS = 40;
+    private static final ThreadPoolExecutor preflightPool = new ThreadPoolExecutor(
+            PREFLIGHT_THREADS, PREFLIGHT_THREADS, 15L, TimeUnit.SECONDS,
+            new LinkedBlockingQueue<Runnable>(),
+            new ThreadFactory() {
+                private final AtomicInteger count = new AtomicInteger(0);
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "GoblinPreflightThread-" + count.incrementAndGet());
+                    t.setDaemon(true);
+                    return t;
+                }
+            }
+    );
+
     static {
         pool.allowCoreThreadTimeOut(true);
         probeSubPool.allowCoreThreadTimeOut(true);
+        preflightPool.allowCoreThreadTimeOut(true);
     }
 
     private static volatile SSLSocketFactory trustAllSocketFactory = null;
@@ -140,9 +164,9 @@ public class ServerPinger {
                 TrustManager[] trustAllCerts = new TrustManager[]{
                         new X509TrustManager() {
                             @Override
-                            public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+                            public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {}
                             @Override
-                            public void checkServerTrusted(X509Certificate[] chain, String authType) {}
+                            public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {}
                             @Override
                             public X509Certificate[] getAcceptedIssuers() {
                                 return new X509Certificate[0];
@@ -639,8 +663,13 @@ public class ServerPinger {
     }
 
     private static int runSingleLibv2rayProbe(final String configJson, final String targetUrl, final String host, long waitMs) {
+        if (activeSubProbes.get() >= MAX_CONCURRENT_SUB_PROBES) {
+            AppLogger.d(TAG, "runSingleLibv2rayProbe skipped: sub-probe pool saturated (" + activeSubProbes.get() + ")");
+            return -1;
+        }
         final AtomicInteger resultPing = new AtomicInteger(-1);
         final CountDownLatch latch = new CountDownLatch(1);
+        activeSubProbes.incrementAndGet();
         try {
             probeSubPool.execute(new Runnable() {
                 @Override
@@ -652,16 +681,21 @@ public class ServerPinger {
                         }
                     } catch (Throwable ignored) {
                     } finally {
+                        activeSubProbes.decrementAndGet();
                         latch.countDown();
                     }
                 }
             });
         } catch (Throwable rejected) {
+            activeSubProbes.decrementAndGet();
+            AppLogger.d(TAG, "runSingleLibv2rayProbe rejected for " + host + ": " + rejected.getMessage());
             return -1;
         }
         try {
             latch.await(waitMs, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException ignored) {}
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
         return resultPing.get();
     }
 
@@ -857,22 +891,23 @@ public class ServerPinger {
     }
 
     /**
-     * Fast parallel TCP preflight across candidate servers within timeoutMs (e.g. 1050ms).
-     * Filters out dead/blackholed hosts and ranks reachable nodes by lowest TCP SYN-ACK RTT before Wave 1.
+     * Stage 1: Fast parallel TCP preflight across up to 90 candidate servers on dedicated 40-thread preflightPool.
+     * Filters out dead/blackholed hosts and ranks reachable nodes by lowest TCP SYN-ACK RTT.
      */
     public static List<VpnServer> preflightTcpBatch(List<VpnServer> candidates, int timeoutMs) {
         List<VpnServer> reachableList = new ArrayList<>();
         if (candidates == null || candidates.isEmpty()) {
             return reachableList;
         }
-        final int effTimeout = (timeoutMs > 0) ? timeoutMs : 1050;
+        final int effTimeout = (timeoutMs > 0) ? timeoutMs : 800;
         final List<VpnServer> slice = new ArrayList<>();
         for (VpnServer s : candidates) {
             if (s == null) continue;
             String host = s.getHost();
             int port = s.getPort();
             if (host == null || host.trim().isEmpty() || port <= 0 || port > 65535) continue;
-            if (host.startsWith("172.64.") || host.startsWith("172.67.") || host.startsWith("104.")
+            if (VpnServer.isCloudflareCdnHost(host)
+                    || host.startsWith("172.64.") || host.startsWith("172.67.") || host.startsWith("104.")
                     || "spacex.com".equalsIgnoreCase(host) || "87.228.101.3".equals(host)) {
                 continue;
             }
@@ -882,50 +917,180 @@ public class ServerPinger {
             return reachableList;
         }
 
-        final int[] rtts = new int[slice.size()];
-        for (int i = 0; i < rtts.length; i++) rtts[i] = -1;
+        final AtomicIntegerArray rtts = new AtomicIntegerArray(slice.size());
+        for (int i = 0; i < slice.size(); i++) rtts.set(i, -1);
         final CountDownLatch latch = new CountDownLatch(slice.size());
 
         for (int i = 0; i < slice.size(); i++) {
             final int idx = i;
             final VpnServer s = slice.get(i);
-            pool.execute(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        int tcpRtt = pingSocketDirectFastWithRtt(s.getHost(), s.getPort(), effTimeout);
-                        if (tcpRtt > 0) {
-                            rtts[idx] = tcpRtt;
+            try {
+                preflightPool.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            int tcpRtt = pingSocketDirectFastWithRtt(s.getHost(), s.getPort(), effTimeout);
+                            if (tcpRtt > 0) {
+                                rtts.set(idx, tcpRtt);
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            latch.countDown();
                         }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        latch.countDown();
                     }
-                }
-            });
+                });
+            } catch (Throwable rejected) {
+                latch.countDown();
+            }
         }
 
         try {
             latch.await(effTimeout + 250L, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException ignored) {}
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
 
         List<Integer> aliveIdx = new ArrayList<>();
         for (int i = 0; i < slice.size(); i++) {
-            if (rtts[i] > 0) {
+            if (rtts.get(i) > 0) {
                 aliveIdx.add(i);
             }
         }
         Collections.sort(aliveIdx, new Comparator<Integer>() {
             @Override
             public int compare(Integer a, Integer b) {
-                return Integer.compare(rtts[a], rtts[b]);
+                return Integer.compare(rtts.get(a), rtts.get(b));
             }
         });
         for (int idx : aliveIdx) {
-            VpnServer s = slice.get(idx);
-            reachableList.add(s);
+            reachableList.add(slice.get(idx));
         }
         return reachableList;
+    }
+
+    /**
+     * Stage 2: Parallel TLS ClientHello+SNI preflight across up to 36 TCP-alive candidates on preflightPool.
+     * Uses a permissive SSLContext accepting ServerHello+Cert; skips SNIHostName for IPv4 SNIs.
+     * Returns map of serverKey -> exact TCP+TLS handshake RTT (ms, > 0) sorted ascending by RTT.
+     */
+    public static Map<String, Integer> preflightTlsBatch(List<VpnServer> servers, int timeoutMs) {
+        Map<String, Integer> sortedResults = new LinkedHashMap<>();
+        if (servers == null || servers.isEmpty()) {
+            return sortedResults;
+        }
+        final int effTimeout = (timeoutMs > 0) ? timeoutMs : 1100;
+        final List<VpnServer> slice = new ArrayList<>();
+        for (VpnServer s : servers) {
+            if (s == null) continue;
+            String host = s.getHost();
+            int port = s.getPort();
+            if (host == null || host.trim().isEmpty() || port <= 0 || port > 65535) continue;
+            if (VpnServer.isCloudflareCdnHost(host)
+                    || "spacex.com".equalsIgnoreCase(host) || "87.228.101.3".equals(host)) {
+                continue;
+            }
+            slice.add(s);
+            if (slice.size() >= 36) break;
+        }
+        if (slice.isEmpty()) {
+            return sortedResults;
+        }
+
+        final SSLSocketFactory sslFactory;
+        try {
+            sslFactory = getTrustAllSocketFactory();
+        } catch (Throwable t) {
+            return sortedResults;
+        }
+        if (sslFactory == null) {
+            return sortedResults;
+        }
+
+        final ConcurrentHashMap<String, Integer> rawResults = new ConcurrentHashMap<>();
+        final CountDownLatch latch = new CountDownLatch(slice.size());
+
+        for (final VpnServer s : slice) {
+            try {
+                preflightPool.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        Socket plainSocket = null;
+                        SSLSocket sslSocket = null;
+                        long startNs = System.nanoTime();
+                        try {
+                            String host = s.getHost().trim();
+                            int port = s.getPort();
+                            plainSocket = new Socket();
+                            GoblinVpnService.protectSocket(plainSocket);
+                            plainSocket.setTcpNoDelay(true);
+                            plainSocket.setSoTimeout(effTimeout);
+                            plainSocket.connect(new InetSocketAddress(host, port), effTimeout);
+
+                            long afterConnectMs = (System.nanoTime() - startNs) / 1_000_000L;
+                            int remainingMs = (int) (effTimeout - afterConnectMs);
+                            if (remainingMs <= 40) {
+                                return;
+                            }
+
+                            sslSocket = (SSLSocket) sslFactory.createSocket(plainSocket, host, port, true);
+                            GoblinVpnService.protectSocket(sslSocket);
+                            sslSocket.setTcpNoDelay(true);
+                            sslSocket.setSoTimeout(remainingMs);
+
+                            String rawSni = s.getSni();
+                            String effectiveSni = (rawSni != null && !rawSni.trim().isEmpty()) ? rawSni.trim() : host;
+                            if (!effectiveSni.isEmpty() && !VpnServer.isIpv4Literal(effectiveSni)) {
+                                setSniHost(sslSocket, effectiveSni);
+                            }
+
+                            sslSocket.startHandshake();
+                            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+                            if (elapsedMs <= effTimeout + 250L) {
+                                int rttMs = (int) Math.max(1L, elapsedMs);
+                                rawResults.put(s.getServerKey(), rttMs);
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            if (sslSocket != null) {
+                                try {
+                                    sslSocket.close();
+                                } catch (Throwable ignored) {}
+                            }
+                            if (plainSocket != null) {
+                                try {
+                                    plainSocket.close();
+                                } catch (Throwable ignored) {}
+                            }
+                            latch.countDown();
+                        }
+                    }
+                });
+            } catch (Throwable rejected) {
+                latch.countDown();
+            }
+        }
+
+        try {
+            latch.await(effTimeout + 250L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+
+        if (!rawResults.isEmpty()) {
+            List<Map.Entry<String, Integer>> entries = new ArrayList<>(rawResults.entrySet());
+            Collections.sort(entries, new Comparator<Map.Entry<String, Integer>>() {
+                @Override
+                public int compare(Map.Entry<String, Integer> a, Map.Entry<String, Integer> b) {
+                    return Integer.compare(a.getValue(), b.getValue());
+                }
+            });
+            for (Map.Entry<String, Integer> e : entries) {
+                if (e.getValue() != null && e.getValue() > 0) {
+                    sortedResults.put(e.getKey(), e.getValue());
+                }
+            }
+        }
+        return sortedResults;
     }
 
     /**

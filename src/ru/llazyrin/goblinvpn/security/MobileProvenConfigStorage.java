@@ -126,8 +126,8 @@ public class MobileProvenConfigStorage {
         public void decayFailuresIfNeeded(long now) {
             if (consecutiveFailures > 0 && lastFailureMs > 0) {
                 long elapsed = now - lastFailureMs;
-                if (elapsed >= 150_000L) { // 2.5 minutes without failures
-                    int units = (int) (elapsed / 90_000L); // decay 1 failure per 1.5 min
+                if (elapsed >= 3_600_000L) { // 1 hour without failures
+                    int units = (int) (elapsed / 1_800_000L); // decay 1 failure per 30 min
                     consecutiveFailures = Math.max(0, consecutiveFailures - units);
                     if (consecutiveFailures == 0) {
                         lastFailureMs = 0L;
@@ -138,7 +138,7 @@ public class MobileProvenConfigStorage {
 
         public boolean isCoolingDown(long now) {
             if (lastFailureMs <= 0) return false;
-            long cooldownMs = (consecutiveFailures <= 1) ? 20_000L : 60_000L;
+            long cooldownMs = (consecutiveFailures <= 1) ? 90_000L : 240_000L;
             return (now - lastFailureMs) < cooldownMs;
         }
 
@@ -267,6 +267,22 @@ public class MobileProvenConfigStorage {
         return false;
     }
 
+    /**
+     * Returns true if the node has any un-decayed cellular failures or is currently cooling down.
+     */
+    public synchronized boolean hasRecentFailure(String serverKey) {
+        if (serverKey == null || serverKey.isEmpty()) return false;
+        loadFromStash();
+        long now = System.currentTimeMillis();
+        for (ProvenEntry e : entries) {
+            if (e != null && serverKey.equalsIgnoreCase(e.serverKey)) {
+                e.decayFailuresIfNeeded(now);
+                return e.consecutiveFailures > 0 || e.isCoolingDown(now);
+            }
+        }
+        return false;
+    }
+
     public synchronized void recordSuccess(VpnServer server, int latencyMs) {
         if (server == null || server.getHost() == null || server.getHost().isEmpty()) {
             return;
@@ -344,8 +360,8 @@ public class MobileProvenConfigStorage {
                 int maxFails = e.getMaxConsecutiveFailures();
                 AppLogger.w(TAG, "⚠️ [MobileProven] Node failed on cellular: " + e.serverKey
                         + " (fail #" + e.consecutiveFailures + "/" + maxFails + ", successCount=" + e.successCount + ")");
-                // Preserve sticky across a single transient hiccup; clear only after 2+ consecutive failures
-                if (e.consecutiveFailures >= 2 && serverKey.equalsIgnoreCase(getStickyServerKey())) {
+                // Clear sticky immediately on the 1st failure so dead/blocked nodes don't waste handover time
+                if (e.consecutiveFailures >= 1 && serverKey.equalsIgnoreCase(getStickyServerKey())) {
                     clearStickyServerKey();
                 }
                 if (e.consecutiveFailures >= maxFails) {
@@ -445,6 +461,35 @@ public class MobileProvenConfigStorage {
         return getStickyMobileServer(false);
     }
 
+    private VpnServer getBestHealthyCellularStarter(long now, boolean logAction) {
+        ProvenEntry best = null;
+        double bestScore = Double.NEGATIVE_INFINITY;
+        for (ProvenEntry e : entries) {
+            if (e == null || e.host == null || e.host.isEmpty()) continue;
+            if (MainActivity.isKnownDeadHost(e.host)) continue;
+            if (ru.llazyrin.goblinvpn.net.WhitelistPoolManager.isBlockedMobileHost(e.host)) continue;
+            if (ru.llazyrin.goblinvpn.net.WhitelistPoolManager.isBlockedMobileSni(e.sni)) continue;
+            if (now - e.lastSuccessMs > MAX_AGE_MS) continue;
+
+            e.decayFailuresIfNeeded(now);
+            if (e.consecutiveFailures > 0 || e.isCoolingDown(now)) {
+                continue;
+            }
+            double score = e.calculateScore();
+            if (best == null || score > bestScore) {
+                best = e;
+                bestScore = score;
+            }
+        }
+        if (best != null) {
+            if (logAction) {
+                AppLogger.i(TAG, "⚡ [StickyMobile] Selected healthy proven starter: " + best.serverKey);
+            }
+            return best.toVpnServer();
+        }
+        return null;
+    }
+
     public synchronized VpnServer getStickyMobileServer(boolean logAction) {
         loadFromStash();
         String stickyKey = getStickyServerKey();
@@ -458,7 +503,7 @@ public class MobileProvenConfigStorage {
                             && !ru.llazyrin.goblinvpn.net.WhitelistPoolManager.isBlockedMobileSni(e.sni)
                             && (now - e.lastSuccessMs <= MAX_AGE_MS)) {
                         e.decayFailuresIfNeeded(now);
-                        if (e.consecutiveFailures < 2 && !e.isCoolingDown(now)) {
+                        if (e.consecutiveFailures == 0 && !e.isCoolingDown(now)) {
                             if (logAction) {
                                 AppLogger.d(TAG, "⚡ [StickyMobile] Reusing remembered working node: " + e.serverKey);
                             }
@@ -469,12 +514,12 @@ public class MobileProvenConfigStorage {
                 }
             }
         }
-        return getBestProvenServer(logAction);
+        return getBestHealthyCellularStarter(now, logAction);
     }
 
     /**
      * For explicit user-initiated connect on cellular: returns the last used working config
-     * even if a transient cooldown was recorded earlier, falling back to the best proven historical config.
+     * if healthy (no active failures or cooldown), falling back to the best healthy proven config.
      */
     public synchronized VpnServer getStickyOrBestForUserConnect() {
         return getStickyOrBestForUserConnect(false);
@@ -493,17 +538,17 @@ public class MobileProvenConfigStorage {
                         && !ru.llazyrin.goblinvpn.net.WhitelistPoolManager.isBlockedMobileSni(e.sni)
                         && (now - e.lastSuccessMs <= MAX_AGE_MS)) {
                     e.decayFailuresIfNeeded(now);
-                    boolean failedJustNow = (e.consecutiveFailures >= 1 && e.lastFailureMs > 0 && (now - e.lastFailureMs) < 120_000L);
-                    if (e.consecutiveFailures < 3 && !failedJustNow) {
+                    if (e.consecutiveFailures == 0 && !e.isCoolingDown(now)) {
                         if (logAction) {
                             AppLogger.i(TAG, "⚡ [StickyMobile] Restoring previously used working node: " + e.serverKey);
                         }
                         return e.toVpnServer();
                     }
+                    break;
                 }
             }
         }
-        return getBestProvenServer(logAction);
+        return getBestHealthyCellularStarter(now, logAction);
     }
 
     public String getStickyServerKey() {
@@ -721,7 +766,7 @@ public class MobileProvenConfigStorage {
                         && (now - e.lastSuccessMs <= MAX_AGE_MS)) {
                     e.decayFailuresIfNeeded(now);
                     boolean failedRecently = (e.lastFailureMs > 0 && (now - e.lastFailureMs) < 120_000L);
-                    if (e.consecutiveFailures < 2 && !failedRecently) {
+                    if (e.consecutiveFailures < 2 && !failedRecently && !e.isCoolingDown(now)) {
                         if (logAction) {
                             AppLogger.i(TAG, "⚡ [StickyWifi] Restoring sticky Wi-Fi node: " + e.serverKey);
                         }
@@ -740,7 +785,7 @@ public class MobileProvenConfigStorage {
             if (now - e.lastSuccessMs > MAX_AGE_MS) continue;
             e.decayFailuresIfNeeded(now);
             boolean failedRecently = (e.lastFailureMs > 0 && (now - e.lastFailureMs) < 120_000L);
-            if (e.consecutiveFailures == 0 && !failedRecently) {
+            if (e.consecutiveFailures == 0 && !failedRecently && !e.isCoolingDown(now)) {
                 double score = e.calculateScore();
                 if (best == null || score > bestScore) {
                     best = e;

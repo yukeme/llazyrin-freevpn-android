@@ -647,10 +647,14 @@ public class ServerPinger {
                     return -1;
                 }
                 int res;
-                if (probeWaitMs >= 1600L && activeSubProbes.get() <= (MAX_CONCURRENT_SUB_PROBES - 6)) {
+                if (!WhitelistPoolManager.isLastKnownCellular()
+                        && probeWaitMs >= 1600L
+                        && activeSubProbes.get() <= (MAX_CONCURRENT_SUB_PROBES - 6)) {
                     res = runDualLibv2rayRace(configJson, server.getHost(), probeWaitMs, cancelFlag);
                 } else {
-                    long primaryWaitMs = Math.max(1800L, (probeWaitMs * 72L) / 100L);
+                    long primaryWaitMs = WhitelistPoolManager.isLastKnownCellular()
+                            ? probeWaitMs
+                            : Math.max(1800L, (probeWaitMs * 72L) / 100L);
                     if (primaryWaitMs > probeWaitMs) primaryWaitMs = probeWaitMs;
                     int primaryDelay = runSingleLibv2rayProbe(configJson, HTTP_204_GSTATIC, server.getHost(), primaryWaitMs, cancelFlag);
                     res = primaryDelay;
@@ -1020,8 +1024,8 @@ public class ServerPinger {
     /**
      * Stage 1: Fast parallel TCP preflight across up to 90 candidate servers on dedicated 40-thread preflightPool.
      * Filters out dead/blackholed hosts and ranks reachable nodes by lowest TCP SYN-ACK RTT.
-     * Exits early once >= min(8, slice.size()) distinct /24 subnets are alive and both
-     * >= 250ms since first hit and >= 400ms total have elapsed (while keeping effTimeout on scarce hits).
+     * Exits early once >= 28 distinct /24 subnets respond, OR once >= min(20, slice.size()) distinct /24 subnets
+     * are alive and both >= 350ms since first hit and >= 680ms total have elapsed (while keeping effTimeout on scarce hits).
      */
     public static List<VpnServer> preflightTcpBatch(List<VpnServer> candidates, int timeoutMs) {
         List<VpnServer> reachableList = new ArrayList<>();
@@ -1052,7 +1056,7 @@ public class ServerPinger {
         final Object waitLock = new Object();
         final int[] remaining = new int[]{slice.size()};
         final long[] firstHitAtMs = new long[]{0L};
-        final int targetSubnets = Math.min(8, slice.size());
+        final int targetSubnets = Math.min(20, slice.size());
         final long startMs = SystemClock.elapsedRealtime();
 
         for (int i = 0; i < slice.size(); i++) {
@@ -1100,14 +1104,17 @@ public class ServerPinger {
         final long hardDeadlineMs = startMs + effTimeout + 250L;
         synchronized (waitLock) {
             while (remaining[0] > 0) {
+                if (aliveSubnets.size() >= 28) {
+                    break;
+                }
                 long nowMs = SystemClock.elapsedRealtime();
                 if (nowMs >= hardDeadlineMs) {
                     break;
                 }
                 long earlyExitAtMs = Long.MAX_VALUE;
                 if (firstHitAtMs[0] > 0L && aliveSubnets.size() >= targetSubnets) {
-                    long afterFirstHitMs = firstHitAtMs[0] + 250L;
-                    long minTotalMs = startMs + 400L;
+                    long afterFirstHitMs = firstHitAtMs[0] + 350L;
+                    long minTotalMs = startMs + 680L;
                     earlyExitAtMs = Math.max(afterFirstHitMs, minTotalMs);
                     if (nowMs >= earlyExitAtMs) {
                         break;

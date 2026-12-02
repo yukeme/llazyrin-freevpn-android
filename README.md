@@ -17,7 +17,7 @@
 
 <p align="center">
   <img src=".github/badges/android.svg" alt="Android Version" />
-  <a href="https://www.virustotal.com/gui/file/0aca2f03484ca19670e25ed09b94994754d2258050d98ec11719a6bfd8132cff" target="_blank" rel="noopener noreferrer"><img src=".github/badges/virustotal.svg" alt="VirusTotal: 0/67 Clean" /></a>
+  <a href="https://www.virustotal.com/gui/file/fefd3b78a10009362f9e02b3a5d30a40d020cc0229c6da38c2cd4305d0c469ab" target="_blank" rel="noopener noreferrer"><img src=".github/badges/virustotal.svg" alt="VirusTotal: 0/67 Clean" /></a>
   <img src=".github/badges/privacy.svg" alt="Privacy" />
   <img src=".github/badges/trackers.svg" alt="Trackers" />
   <img src=".github/badges/encryption.svg" alt="Encryption" />
@@ -52,9 +52,9 @@
 
 | Параметр | Значение |
 | :--- | :--- |
-| **Результат сканирования** | **[0 / 67 угроз — 100% Чисто (Clean)](https://www.virustotal.com/gui/file/0aca2f03484ca19670e25ed09b94994754d2258050d98ec11719a6bfd8132cff)** |
-| **Хэш релиза (SHA-256)** | `0aca2f03484ca19670e25ed09b94994754d2258050d98ec11719a6bfd8132cff` |
-| **Официальный отчет** | [Открыть отчет на VirusTotal ↗](https://www.virustotal.com/gui/file/0aca2f03484ca19670e25ed09b94994754d2258050d98ec11719a6bfd8132cff) |
+| **Результат сканирования** | **[0 / 67 угроз — 100% Чисто (Clean)](https://www.virustotal.com/gui/file/fefd3b78a10009362f9e02b3a5d30a40d020cc0229c6da38c2cd4305d0c469ab)** |
+| **Хэш релиза (SHA-256)** | `fefd3b78a10009362f9e02b3a5d30a40d020cc0229c6da38c2cd4305d0c469ab` |
+| **Официальный отчет** | [Открыть отчет на VirusTotal ↗](https://www.virustotal.com/gui/file/fefd3b78a10009362f9e02b3a5d30a40d020cc0229c6da38c2cd4305d0c469ab) |
 
 > 💡 **Как проверить самостоятельно:** Вы можете загрузить APK на [VirusTotal.com](https://www.virustotal.com) или скопировать SHA-256 и проверить файл в один клик.
 
@@ -77,7 +77,14 @@
 
 ---
 
-## ⚡ Особенности версии 2.8.2 (Сборка 78)
+## ⚡ Особенности версии 2.8.2 (Сборка 79)
+
+- **Быстрый безотказный автоподбор на мобильных сетях LTE/4G (`AutoSwitchEngine`, `ServerPinger`, `WhitelistPoolManager`, `MobileProvenConfigStorage`):**
+  - **Мгновенный сброс «зомби»-узлов `StickyMobile`:** память сохранённого сотового узла очищается уже при **1-м** сбое (порог восстановления увеличен до 1 ч), а на холодном старте и переходе Wi-Fi → LTE сохранённый узел участвует в параллельной гонке Волны 1 вместе с топ-кандидатами вместо слепого 9.5-секундного ожидания в Watchdog.
+  - **Изоляция кэшей Wi-Fi и LTE:** быстрые Wi-Fi-пинги больше не попадают в сотовый рейтинг Tier 1; приоритет в Tier 1 строго отдан узлам `VLESS + Reality (tcp/raw)` из российских белых подсетей (`cellular_whitelist.txt`), а `gRPC` и не-CIDR узлы переведены в резервные тиры.
+  - **1-этапный TCP-префильтр → 8-узловая Xray-волна (`1503 мс` на живом МТС LTE):** убран отсев стандартным Java `SSLSocket` TLS (который отбраковывал рабочие `uTLS`-конфиги и пропускал нерабочие ловушки) и пересортировка по голому TCP RTT; на мобильной сети `ServerPinger` экономит радиоканал (1 целевой Xray-зонд на узел вместо 2 одновременно, батч `8×3400 мс`, 1 цикл без бесконечного 8-секундного ретрая), `onLost` не сбрасывает `UnderlyingNetwork` при активном LTE, а в `XrayConfigGenerator` DNS `tcp://1.1.1.1`/`1.1.1.1` стоят перед `localhost`.
+
+### Предыдущие улучшения (Сборка 78)
 
 - **Параллельная гонка проверок и умный отбор по SNI (`ServerPinger`, `AutoSwitchEngine`):**
   - В `ServerPinger.measureRealProxyDelay` пробы `connectivitycheck.gstatic.com/generate_204` и `cp.cloudflare.com/generate_204` теперь запускаются параллельно, снижая потери при блокировке одного из шлюзов, а таймаут волны `CELLULAR_WAVE_TIMEOUT_MS` увеличен с `3600` до `4500 мс`.

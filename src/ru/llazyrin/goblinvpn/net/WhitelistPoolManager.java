@@ -102,9 +102,20 @@ public class WhitelistPoolManager {
     private final Set<String> domainSet = Collections.synchronizedSet(new HashSet<String>());
     private volatile boolean isLoaded = false;
 
-    // In-memory latency cache for mobile bypass candidate nodes
+    private static class CachedPing {
+        final int pingMs;
+        final long timestampMs;
+
+        CachedPing(int pingMs, long timestampMs) {
+            this.pingMs = pingMs;
+            this.timestampMs = timestampMs;
+        }
+    }
+
+    // In-memory latency caches: Wi-Fi and Cellular RTTs are strictly isolated
     private static final Map<String, Integer> serverPingCache = new ConcurrentHashMap<>();
     private static final Map<String, Long> serverPingTimestampCache = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, CachedPing> cellularPingCache = new ConcurrentHashMap<>();
     public static final long PING_CACHE_FRESHNESS_MS = 10L * 60L * 1000L; // 10 minutes
     private static volatile boolean lastKnownCellular = false;
 
@@ -117,10 +128,19 @@ public class WhitelistPoolManager {
     }
 
     public static void recordServerPing(String serverKey, int pingMs) {
+        recordServerPing(serverKey, pingMs, isLastKnownCellular());
+    }
+
+    public static void recordServerPing(String serverKey, int pingMs, boolean isCellular) {
         if (serverKey != null && pingMs > 0) {
             String k = serverKey.toLowerCase(Locale.ROOT);
-            serverPingCache.put(k, pingMs);
-            serverPingTimestampCache.put(k, SystemClock.elapsedRealtime());
+            long now = SystemClock.elapsedRealtime();
+            if (isCellular) {
+                cellularPingCache.put(k, new CachedPing(pingMs, now));
+            } else {
+                serverPingCache.put(k, pingMs);
+                serverPingTimestampCache.put(k, now);
+            }
         }
     }
 
@@ -138,6 +158,15 @@ public class WhitelistPoolManager {
         if (p == null || p <= 0 || ts == null) return -1;
         if ((SystemClock.elapsedRealtime() - ts) > maxAgeMs) return -1;
         return p;
+    }
+
+    public static int getFreshCachedCellularPing(String serverKey, long maxAgeMs) {
+        if (serverKey == null) return -1;
+        String k = serverKey.toLowerCase(Locale.ROOT);
+        CachedPing cp = cellularPingCache.get(k);
+        if (cp == null || cp.pingMs <= 0) return -1;
+        if ((SystemClock.elapsedRealtime() - cp.timestampMs) > maxAgeMs) return -1;
+        return cp.pingMs;
     }
 
     public static WhitelistPoolManager getInstance(Context context) {
@@ -583,11 +612,13 @@ public class WhitelistPoolManager {
         if ("vless".equals(protocol)) {
             score += 15;
         }
-        if ("tcp".equals(transport) || "grpc".equals(transport)) {
-            score += 25;
+        if (isReality && ("tcp".equals(transport) || "raw".equals(transport))) {
+            score += 35;
+        } else if ("grpc".equals(transport)) {
+            score += 5;
         }
         if (flow.contains("xtls-rprx-vision")) {
-            score += 10;
+            score += 15;
         }
         if (isWhitelisted) {
             score += 40;
@@ -867,7 +898,10 @@ public class WhitelistPoolManager {
                     }
 
                     AppLogger.i(TAG, "Starting background refresh of mobile anti-jamming configs (force=" + force + ")...");
-                    List<String> rawConfigs = new ArrayList<>();
+                    final int maxCachedConfigs = 220;
+                    List<String> whitelistedConfigs = new ArrayList<>();
+                    List<String> secondaryConfigs = new ArrayList<>();
+                    Set<String> seenRawLines = new HashSet<>();
 
                     // 1. Попытка загрузки через REST API backend
                     try {
@@ -892,8 +926,14 @@ public class WhitelistPoolManager {
                                 if (arr != null) {
                                     for (int i = 0; i < arr.length(); i++) {
                                         String c = arr.optString(i, "").trim();
-                                        if (c.startsWith("vless://")) {
-                                            rawConfigs.add(c);
+                                        if (!c.startsWith("vless://") || !seenRawLines.add(c)) continue;
+                                        VpnServer cand = VpnSubscriptionClient.parseVlessLine(c);
+                                        if (cand != null && cand.getHost() != null && !isBlockedMobileSni(cand.getSni())) {
+                                            if (isWhitelistedForMobile(cand.getHost())) {
+                                                if (whitelistedConfigs.size() < maxCachedConfigs) whitelistedConfigs.add(c);
+                                            } else if (secondaryConfigs.size() < maxCachedConfigs) {
+                                                secondaryConfigs.add(c);
+                                            }
                                         }
                                     }
                                 }
@@ -905,7 +945,7 @@ public class WhitelistPoolManager {
                     }
 
                     // 2. Резервный источник: прямой текстовый файл на CDN
-                    if (rawConfigs.isEmpty()) {
+                    if (whitelistedConfigs.isEmpty() && secondaryConfigs.isEmpty()) {
                         try {
                             URL url = new URL(MOBILE_CONFIGS_FALLBACK_URL);
                             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -920,8 +960,14 @@ public class WhitelistPoolManager {
                                     String line;
                                     while ((line = r.readLine()) != null) {
                                         line = line.trim();
-                                        if (line.startsWith("vless://")) {
-                                            rawConfigs.add(line);
+                                        if (!line.startsWith("vless://") || !seenRawLines.add(line)) continue;
+                                        VpnServer cand = VpnSubscriptionClient.parseVlessLine(line);
+                                        if (cand != null && cand.getHost() != null && !isBlockedMobileSni(cand.getSni())) {
+                                            if (isWhitelistedForMobile(cand.getHost())) {
+                                                if (whitelistedConfigs.size() < maxCachedConfigs) whitelistedConfigs.add(line);
+                                            } else if (secondaryConfigs.size() < maxCachedConfigs) {
+                                                secondaryConfigs.add(line);
+                                            }
                                         }
                                     }
                                 }
@@ -939,7 +985,7 @@ public class WhitelistPoolManager {
                             ZIENG2_LITE_URL
                     };
                     for (String feedUrl : githubMobileFeeds) {
-                        if (rawConfigs.size() >= 220) break;
+                        if (whitelistedConfigs.size() >= maxCachedConfigs) break;
                         try {
                             URL url = new URL(feedUrl);
                             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -953,15 +999,18 @@ public class WhitelistPoolManager {
                                     String line;
                                     while ((line = r.readLine()) != null) {
                                         line = line.trim();
-                                        if (!line.startsWith("vless://")) continue;
+                                        if (!line.startsWith("vless://") || seenRawLines.contains(line)) continue;
                                         VpnServer cand = VpnSubscriptionClient.parseVlessLine(line);
                                         if (cand != null && cand.getHost() != null && !isBlockedMobileSni(cand.getSni())) {
-                                            boolean eligible = isWhitelistedForMobile(cand.getHost())
-                                                    || (!isDisfavoredCellularPattern(cand) && cand.isReality()
-                                                    && getSniMobileScore(cand.getSni(), cand.getPort()) >= 75);
-                                            if (eligible && !rawConfigs.contains(line)) {
-                                                rawConfigs.add(line);
-                                                if (rawConfigs.size() >= 220) break;
+                                            if (isWhitelistedForMobile(cand.getHost())) {
+                                                seenRawLines.add(line);
+                                                whitelistedConfigs.add(line);
+                                                if (whitelistedConfigs.size() >= maxCachedConfigs) break;
+                                            } else if (secondaryConfigs.size() < maxCachedConfigs
+                                                    && !isDisfavoredCellularPattern(cand) && cand.isReality()
+                                                    && getSniMobileScore(cand.getSni(), cand.getPort()) >= 75) {
+                                                seenRawLines.add(line);
+                                                secondaryConfigs.add(line);
                                             }
                                         }
                                     }
@@ -971,6 +1020,17 @@ public class WhitelistPoolManager {
                         } catch (Throwable t) {
                             Log.w(TAG, "GitHub mobile feed fetch failed (" + feedUrl + "): " + t.getMessage());
                         }
+                    }
+
+                    // Priority-ordered merge: whitelisted CIDR nodes first, then non-whitelisted .ru-SNI Reality nodes up to cap 220
+                    List<String> rawConfigs = new ArrayList<>(maxCachedConfigs);
+                    for (String wc : whitelistedConfigs) {
+                        if (rawConfigs.size() >= maxCachedConfigs) break;
+                        rawConfigs.add(wc);
+                    }
+                    for (String sc : secondaryConfigs) {
+                        if (rawConfigs.size() >= maxCachedConfigs) break;
+                        rawConfigs.add(sc);
                     }
 
                     // Сохранение во внутренний кэш
@@ -1104,7 +1164,7 @@ public class WhitelistPoolManager {
                             || (!isDisfavoredCellularPattern(cn) && cn.isReality()
                             && getSniMobileScore(cn.getSni(), cn.getPort()) >= 75);
                     if (eligible) {
-                        int cachedPing = getCachedPing(cn.getServerKey());
+                        int cachedPing = getFreshCachedCellularPing(cn.getServerKey(), PING_CACHE_FRESHNESS_MS);
                         if (cachedPing > 0) {
                             cn.setPingMs(cachedPing);
                             cn.setAlive(true);
@@ -1137,7 +1197,7 @@ public class WhitelistPoolManager {
                         || (!isDisfavoredCellularPattern(an) && an.isReality()
                         && getSniMobileScore(an.getSni(), an.getPort()) >= 75);
                 if (eligible) {
-                    int cachedPing = getCachedPing(an.getServerKey());
+                    int cachedPing = getFreshCachedCellularPing(an.getServerKey(), PING_CACHE_FRESHNESS_MS);
                     if (cachedPing > 0) {
                         an.setPingMs(cachedPing);
                         an.setAlive(true);
@@ -1167,21 +1227,26 @@ public class WhitelistPoolManager {
         final ServerPenaltyManager penaltyMgr = ServerPenaltyManager.getInstance(ctx);
         final boolean whitelistReady = this.isLoaded;
 
-        List<VpnServer> tier1 = new ArrayList<>(); // Высшая вероятность: VLESS+Reality+(tcp/grpc) на белом CIDR/SNI или proven
-        List<VpnServer> tier2 = new ArrayList<>(); // Средняя вероятность: не-штрафные кандидаты на белом CIDR
-        List<VpnServer> tier3 = new ArrayList<>(); // Резерв и заведомо слабые паттерны (ws/xhttp/plain-tls/Cloudflare/bigtech)
+        List<VpnServer> tier1 = new ArrayList<>(); // Высшая вероятность: VLESS+Reality+(tcp/raw) на белом CIDR (или 8445/8446 / healthy proven)
+        List<VpnServer> tier2 = new ArrayList<>(); // Средняя вероятность: grpc/reality на белом CIDR или проверенные без свежих сбоев
+        List<VpnServer> tier3 = new ArrayList<>(); // Резерв и заведомо слабые/непроверенные паттерны (ws/xhttp/plain-tls/non-CIDR)
 
         for (VpnServer s : combined) {
             if (s == null) continue;
+            String t = s.getTransportType();
+            int port = s.getPort();
             boolean isProven = provenStorage.isProven(s.getServerKey());
+            boolean hasRecentFailure = provenStorage.hasRecentFailure(s.getServerKey())
+                    || penaltyMgr.isPenalized(s.getServerKey());
             boolean isInWhitelist = isWhitelistedForMobile(s.getHost());
             boolean disfavored = isDisfavoredCellularPattern(s);
-            int score = computeCellularPatternScore(s, whitelistReady, isInWhitelist);
+            boolean isTcpOrRawReality = s.isReality() && ("tcp".equalsIgnoreCase(t) || "raw".equalsIgnoreCase(t));
 
-            if (!disfavored && ((isProven && score >= 140) || (isInWhitelist && score >= 190))) {
+            if (!disfavored && ((isTcpOrRawReality && (isInWhitelist || port == 8445 || port == 8446))
+                    || (isProven && !hasRecentFailure && isInWhitelist))) {
                 s.setMobileTier(1);
                 tier1.add(s);
-            } else if (!disfavored && (isProven || isInWhitelist || score >= 130)) {
+            } else if (!disfavored && (isInWhitelist || (isProven && !hasRecentFailure))) {
                 s.setMobileTier(2);
                 tier2.add(s);
             } else {
@@ -1190,16 +1255,16 @@ public class WhitelistPoolManager {
             }
         }
 
-        // Сортировка внутри пулов: не-штрафные -> свежий быстрый пинг (<400мс) -> проверенные -> pattern-score desc -> ping asc
+        // Сортировка внутри пулов: не-штрафные -> свежий быстрый сотовый пинг (<400мс) -> проверенные -> pattern-score desc -> ping asc
         Comparator<VpnServer> tierComparator = new Comparator<VpnServer>() {
             @Override
             public int compare(VpnServer a, VpnServer b) {
-                boolean penA = penaltyMgr.isPenalized(a.getServerKey());
-                boolean penB = penaltyMgr.isPenalized(b.getServerKey());
+                boolean penA = penaltyMgr.isPenalized(a.getServerKey()) || provenStorage.hasRecentFailure(a.getServerKey());
+                boolean penB = penaltyMgr.isPenalized(b.getServerKey()) || provenStorage.hasRecentFailure(b.getServerKey());
                 if (penA != penB) return penA ? 1 : -1;
 
-                int freshA = getFreshCachedPing(a.getServerKey(), PING_CACHE_FRESHNESS_MS);
-                int freshB = getFreshCachedPing(b.getServerKey(), PING_CACHE_FRESHNESS_MS);
+                int freshA = getFreshCachedCellularPing(a.getServerKey(), PING_CACHE_FRESHNESS_MS);
+                int freshB = getFreshCachedCellularPing(b.getServerKey(), PING_CACHE_FRESHNESS_MS);
                 boolean fastA = (freshA > 0 && freshA < 400);
                 boolean fastB = (freshB > 0 && freshB < 400);
                 if (fastA != fastB) return fastA ? -1 : 1;
@@ -1303,7 +1368,7 @@ public class WhitelistPoolManager {
                 if (s.getRemark() == null || s.getRemark().isEmpty() || s.getRemark().equalsIgnoreCase(s.getHost())) {
                     s.setRemark("🇷🇺 Обход глушилок #" + idx);
                 }
-                int cachedPing = getCachedPing(s.getServerKey());
+                int cachedPing = getFreshCachedCellularPing(s.getServerKey(), PING_CACHE_FRESHNESS_MS);
                 if (cachedPing > 0) {
                     s.setPingMs(cachedPing);
                     s.setAlive(true);

@@ -1042,6 +1042,16 @@ public class GoblinVpnService extends VpnService {
                             boolean isCellForUnderlying = isCellAtStart
                                     || WhitelistPoolManager.isRunningOnCellular(GoblinVpnService.this);
                             Network cellNet = isCellForUnderlying ? findActiveCellularNetwork() : null;
+                            if (isCellForUnderlying && cellNet == null) {
+                                try {
+                                    Thread.sleep(120);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                }
+                                if (activeSessionId.get() == session && isRunning) {
+                                    cellNet = findActiveCellularNetwork();
+                                }
+                            }
                             if (cellNet != null) {
                                 setUnderlyingNetworks(new Network[]{ cellNet });
                                 AppLogger.i(TAG, "Underlying network explicitly bound: " + cellNet + " (cellular)");
@@ -1116,9 +1126,9 @@ public class GoblinVpnService extends VpnService {
                             ServerPinger.HTTP_204_CLOUDFLARE
                     };
                     final String[] targets = isCellular ? cellularTargets : wifiTargets;
-                    final int initialWarmupMs = isCellular ? 200 : 35;
-                    final int retrySpacingMs = isCellular ? 450 : 150;
-                    final int pollIntervalMs = isCellular ? 80 : 35;
+                    final int initialWarmupMs = isCellular ? 80 : 35;
+                    final int retrySpacingMs = isCellular ? 300 : 150;
+                    final int pollIntervalMs = isCellular ? 50 : 35;
                     final long minRemainingProbeMs = isCellular ? 450L : 250L;
                     final long minRemainingRetryMs = isCellular ? 700L : 300L;
 

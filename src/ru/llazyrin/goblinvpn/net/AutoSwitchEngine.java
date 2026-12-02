@@ -82,11 +82,12 @@ public class AutoSwitchEngine {
     private static final int STANDBY_POOL_SIZE = 3;
     private static final long STANDBY_FRESHNESS_TTL_MS = 300_000L; // 5 minutes max cache validity
     private static final int BATCH_TEST_SIZE = 5;
-    public static final int CELLULAR_WAVE_BATCH_SIZE = 5;
-    public static final int CELLULAR_WAVE_TIMEOUT_MS = 4500;
+    public static final int CELLULAR_WAVE_BATCH_SIZE = 8;
+    public static final int CELLULAR_WAVE_TIMEOUT_MS = 3400;
     public static final int WIFI_WAVE_TIMEOUT_MS = 1200;
-    public static final int CELLULAR_PRIMARY_WAVE_LIMIT = 25; // 5 waves of 5 servers = 25 candidates
-    private static final int MAX_WAVE_SWEEPS_PER_CYCLE = 2;
+    public static final int CELLULAR_PRIMARY_WAVE_LIMIT = 32; // 4 waves of 8 servers = 32 candidates
+    private static final int MAX_WAVE_SWEEPS_PER_CYCLE = 1;
+    private static final int MAX_EMERGENCY_SWEEP_RETRIES = 2;
     private static final long COMMUNITY_REPORT_COOLDOWN_MS = 1_800_000L; // 30 minutes per server
 
     public enum NetworkProfile {
@@ -155,6 +156,7 @@ public class AutoSwitchEngine {
     private static final int MAX_RECENT_HISTORY = 4;
     private final java.util.concurrent.atomic.AtomicInteger initialFailoverAttempts = new java.util.concurrent.atomic.AtomicInteger(0);
     private final java.util.concurrent.atomic.AtomicInteger waveSweepsInConnectCycle = new java.util.concurrent.atomic.AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicInteger emergencySweepRetries = new java.util.concurrent.atomic.AtomicInteger(0);
     private final Set<String> sessionHandshakeFailedKeys = Collections.synchronizedSet(new HashSet<String>());
     private final Set<String> sessionWaveFailedKeys = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private volatile boolean isAppInForeground = true;
@@ -410,6 +412,7 @@ public class AutoSwitchEngine {
     public synchronized void notifyHandshakeSucceeded(VpnServer server) {
         initialFailoverAttempts.set(0);
         waveSweepsInConnectCycle.set(0);
+        emergencySweepRetries.set(0);
         sessionHandshakeFailedKeys.clear();
         sessionWaveFailedKeys.clear();
         currentConnectedServer = server;
@@ -444,6 +447,7 @@ public class AutoSwitchEngine {
     public synchronized void notifyUserInitiatedConnect() {
         initialFailoverAttempts.set(0);
         waveSweepsInConnectCycle.set(0);
+        emergencySweepRetries.set(0);
         sessionHandshakeFailedKeys.clear();
         sessionWaveFailedKeys.clear();
         recentSwitchedServerKeys.clear();
@@ -839,21 +843,6 @@ public class AutoSwitchEngine {
         return !s.isReality() && "tls".equalsIgnoreCase(security);
     }
 
-    private static boolean isTrustedRealityFallback(VpnServer s) {
-        if (s == null || !s.isReality() || isCloudflareTrap(s)) {
-            return false;
-        }
-        String sni = s.getSni();
-        if (sni == null || sni.trim().isEmpty()) {
-            return true;
-        }
-        String sniTrimmed = sni.trim().toLowerCase(Locale.ROOT);
-        if (VpnServer.isCloudflareCdnHost(sniTrimmed) || sniTrimmed.contains("cloudflare")) {
-            return false;
-        }
-        return VpnServer.isIpv4Literal(sniTrimmed) || sniTrimmed.endsWith(".ru") || !VpnServer.isCloudflareCdnHost(sniTrimmed);
-    }
-
     private static List<VpnServer> roundRobinBySubnet24(List<VpnServer> input) {
         if (input == null || input.size() <= 1) {
             return input == null ? new ArrayList<VpnServer>() : new ArrayList<>(input);
@@ -917,15 +906,16 @@ public class AutoSwitchEngine {
     }
 
     /**
-     * Selects the fastest working cellular bypass node using 2-Stage Preflight (TCP -> TLS)
-     * and parallel 5-server waves:
+     * Selects the fastest working cellular bypass node using 1-Stage TCP Filter -> Priority-Preserved 8-Wide Xray Waves:
      * - First returns any pre-probed #2/#3 server waiting in verifiedCellularQueue (0 ms delay).
-     * - Stage 1: TCP SYN-ACK preflight (800ms) across up to 90 /24-diverse non-trap candidates.
-     * - Stage 2: TLS ClientHello+SNI preflight (1100ms) across up to 36 diverse TCP-alive nodes.
-     * - Probes waves of 5 concurrently (up to 6 waves = 30 candidates) in exact priority order:
-     *   TLS-OK diverse -> Trusted Reality fallback -> remaining TCP healthy -> penalized/untested.
+     * - Stage 1: TCP SYN-ACK preflight (850ms) across up to 90 /24-diverse candidates (sticky/proven first).
+     * - Preserves MobileProven / Tier 1 / Score + /24 diversity order (never reorders by raw TCP RTT).
+     * - Guarantees valid non-failing sticky node Slot #1 in Wave 1 if it passed TCP.
+     * - Probes waves of 8 concurrently (up to 4 waves = 32 TCP-alive candidates) via Xray HTTP 204.
      */
     public VpnServer selectCellularServerByWaves(Set<String> extraExcluded, WaveProgressListener listener, AtomicBoolean cancelFlag) {
+        WhitelistPoolManager.setLastKnownCellular(true);
+
         // 0. Check pre-verified queue from previous wave (#2 -> #3 -> ...)
         VpnServer queued = popVerifiedCellularServer();
         if (queued != null) {
@@ -963,7 +953,7 @@ public class AutoSwitchEngine {
             return null;
         }
 
-        // Diversify candidates by /24 and demote Cloudflare / ws / xhttp / non-Reality tls before Stage 1
+        // Diversify candidates by /24 and demote Cloudflare / ws / xhttp / non-Reality tls while preserving MobileProven/Tier-1 order
         List<VpnServer> healthyRaw = new ArrayList<>();
         List<VpnServer> penalizedRaw = new ArrayList<>();
         for (VpnServer c : candidates) {
@@ -978,267 +968,146 @@ public class AutoSwitchEngine {
         orderedCandidates.addAll(diversifyBySubnet24(healthyRaw));
         orderedCandidates.addAll(diversifyBySubnet24(penalizedRaw));
 
-        // Stage 1 preflight slice: prioritize non-demoted Reality candidates first, then append non-Cloudflare
-        // Tier-3 (ws/xhttp/tls) reserves up to 60 total so strict TSPU carriers can fall back seamlessly.
+        // Identify valid non-failing sticky node so it is TCP-checked and placed at Slot #1 of Wave 1 if reachable
+        VpnServer sticky = null;
+        try {
+            VpnServer candSticky = MobileProvenConfigStorage.getInstance(appContext).getStickyMobileServer();
+            if (candSticky != null && candSticky.getHost() != null
+                    && !"193.233.199.233".equals(candSticky.getHost())
+                    && !MainActivity.isKnownDeadHost(candSticky.getHost())
+                    && !WhitelistPoolManager.isBlockedMobileHost(candSticky.getHost())
+                    && !WhitelistPoolManager.isBlockedMobileSni(candSticky.getSni())
+                    && !isCloudflareTrap(candSticky)
+                    && !isSessionWaveOrHandshakeFailed(candSticky)
+                    && !isServerInCooldown(candSticky.getServerKey())
+                    && !ServerPenaltyManager.getInstance(appContext).isPenalized(candSticky.getServerKey())
+                    && (extraExcluded == null || (!extraExcluded.contains(cfgId(candSticky))
+                        && !extraExcluded.contains(candSticky.getServerKey().toLowerCase(Locale.ROOT))))) {
+                sticky = candSticky;
+            }
+        } catch (Throwable ignored) {}
+
+        // Build preflightSlice in exact orderedCandidates order up to 90 nodes:
+        // Sticky/proven first, then Tier 1 raw/tcp+reality, then Tier 2, then Tier 3 non-Cloudflare
+        final int preflightLimit = 90;
         List<VpnServer> preflightSlice = new ArrayList<>();
         Set<String> preflightKeys = new HashSet<>();
+        if (sticky != null && preflightKeys.add(cfgId(sticky))) {
+            preflightSlice.add(sticky);
+        }
         for (VpnServer c : orderedCandidates) {
             if (c == null || isDemotedCellularProtocol(c)) continue;
             if (!isServerInCooldown(c.getServerKey()) && !ServerPenaltyManager.getInstance(appContext).isPenalized(c.getServerKey())) {
                 if (preflightKeys.add(cfgId(c))) {
                     preflightSlice.add(c);
-                    if (preflightSlice.size() >= 60) break;
+                    if (preflightSlice.size() >= preflightLimit) break;
                 }
             }
         }
-        if (preflightSlice.size() < 60) {
+        if (preflightSlice.size() < preflightLimit) {
             for (VpnServer c : orderedCandidates) {
                 if (c == null || isDemotedCellularProtocol(c)) continue;
                 if (preflightKeys.add(cfgId(c))) {
                     preflightSlice.add(c);
-                    if (preflightSlice.size() >= 60) break;
+                    if (preflightSlice.size() >= preflightLimit) break;
                 }
             }
         }
-        if (preflightSlice.size() < 60) {
+        if (preflightSlice.size() < preflightLimit) {
             for (VpnServer c : orderedCandidates) {
                 if (c == null || isCloudflareTrap(c)) continue;
                 if (preflightKeys.add(cfgId(c))) {
                     preflightSlice.add(c);
-                    if (preflightSlice.size() >= 60) break;
+                    if (preflightSlice.size() >= preflightLimit) break;
                 }
             }
         }
 
-        // Stage 1: Wide parallel TCP preflight (800ms on 40-thread preflightPool)
-        List<VpnServer> tcpAlive = ServerPinger.preflightTcpBatch(preflightSlice, 800);
+        // 1-Stage parallel TCP preflight (850ms on 40-thread preflightPool)
+        long tcpStartMs = SystemClock.elapsedRealtime();
+        List<VpnServer> tcpAlive = ServerPinger.preflightTcpBatch(preflightSlice, 850);
+        long tcpElapsedMs = SystemClock.elapsedRealtime() - tcpStartMs;
         if ((cancelFlag != null && cancelFlag.get()) || GoblinVpnService.isExplicitUserDisconnect) {
             return null;
         }
 
-        List<VpnServer> tcpHealthyRaw = new ArrayList<>();
-        List<VpnServer> tcpPenalizedRaw = new ArrayList<>();
-        Set<String> tcpSubnets = new HashSet<>();
+        Set<String> tcpAliveKeys = new HashSet<>();
         for (VpnServer s : tcpAlive) {
             if (s == null || isCloudflareTrap(s)) continue;
-            String subnet = s.getSubnet24();
-            if (subnet != null && !subnet.isEmpty()) {
-                tcpSubnets.add(subnet);
+            String id = cfgId(s);
+            if (!id.isEmpty()) {
+                tcpAliveKeys.add(id);
             }
-            if (!isServerInCooldown(s.getServerKey()) && !ServerPenaltyManager.getInstance(appContext).isPenalized(s.getServerKey())) {
-                tcpHealthyRaw.add(s);
-            } else {
-                tcpPenalizedRaw.add(s);
+            String sk = s.getServerKey();
+            if (sk != null && !sk.isEmpty()) {
+                tcpAliveKeys.add(sk.toLowerCase(Locale.ROOT));
             }
         }
+        AppLogger.i(TAG, "⚡ [Cellular Preflight] TCP " + tcpAlive.size() + "/" + preflightSlice.size()
+                + " alive in " + tcpElapsedMs + "ms");
 
-        List<VpnServer> tcpHealthyDiverse = diversifyBySubnet24(tcpHealthyRaw);
-        List<VpnServer> tcpPenalizedDiverse = diversifyBySubnet24(tcpPenalizedRaw);
-
-        // Collect diverse tcpHealthy (Reality first, max 2 per /24 in front) + tcpPenalized up to 36 nodes for Stage 2 TLS preflight
-        List<VpnServer> tlsSlice = new ArrayList<>();
-        Set<String> tlsSliceKeys = new HashSet<>();
-        Map<String, Integer> tlsSubnetCounts = new LinkedHashMap<>();
-        for (VpnServer s : tcpHealthyDiverse) {
-            if (isDemotedCellularProtocol(s)) continue;
-            String keyLower = cfgId(s);
-            String subnet = s.getSubnet24();
-            int count = tlsSubnetCounts.containsKey(subnet) ? tlsSubnetCounts.get(subnet) : 0;
-            if (count < 2 && tlsSliceKeys.add(keyLower)) {
-                tlsSlice.add(s);
-                tlsSubnetCounts.put(subnet, count + 1);
-                if (tlsSlice.size() >= 36) break;
-            }
-        }
-        if (tlsSlice.size() < 36) {
-            for (VpnServer s : tcpHealthyDiverse) {
-                if (isDemotedCellularProtocol(s)) continue;
-                String keyLower = cfgId(s);
-                if (tlsSliceKeys.add(keyLower)) {
-                    tlsSlice.add(s);
-                    if (tlsSlice.size() >= 36) break;
-                }
-            }
-        }
-        if (tlsSlice.size() < 36) {
-            for (VpnServer s : tcpPenalizedDiverse) {
-                if (isDemotedCellularProtocol(s)) continue;
-                String keyLower = cfgId(s);
-                if (tlsSliceKeys.add(keyLower)) {
-                    tlsSlice.add(s);
-                    if (tlsSlice.size() >= 36) break;
-                }
-            }
-        }
-        if (tlsSlice.size() < 36) {
-            for (VpnServer s : tcpHealthyDiverse) {
-                String keyLower = cfgId(s);
-                if (tlsSliceKeys.add(keyLower)) {
-                    tlsSlice.add(s);
-                    if (tlsSlice.size() >= 36) break;
-                }
-            }
-        }
-        if (tlsSlice.size() < 36) {
-            for (VpnServer s : tcpPenalizedDiverse) {
-                String keyLower = cfgId(s);
-                if (tlsSliceKeys.add(keyLower)) {
-                    tlsSlice.add(s);
-                    if (tlsSlice.size() >= 36) break;
-                }
-            }
-        }
-
-        // Stage 2: Parallel TLS ClientHello+SNI preflight (1100ms on 40-thread preflightPool)
-        final Map<String, Integer> tlsRtts = ServerPinger.preflightTlsBatch(tlsSlice, 1100);
-        if ((cancelFlag != null && cancelFlag.get()) || GoblinVpnService.isExplicitUserDisconnect) {
-            return null;
-        }
-        AppLogger.i(TAG, "⚡ [2-Stage Preflight] TCP " + tcpAlive.size() + "/" + preflightSlice.size()
-                + " -> TLS " + tlsRtts.size() + "/" + tlsSlice.size()
-                + " (subnetworks=" + tcpSubnets.size() + ")");
-
-        // Partition wave candidates in exact priority order:
-        // 1. tlsOkDiverse sorted by tlsRttMs asc (Wave 1 first shots)
-        // 2. Trusted Reality fallback (sorted by TCP RTT & /24 diversity)
-        // 3. Remaining non-Cloudflare tcpHealthy diverse nodes
-        // 4. tcpPenalized + untested diverse nodes (with demoted traps at the very end)
+        // Partition orderedCandidates filtered by tcpAliveKeys WITHOUT reordering by TCP RTT
         List<VpnServer> effectiveCandidates = new ArrayList<>();
         Set<String> assignedKeys = new HashSet<>();
 
-        List<VpnServer> tlsOkHealthyRaw = new ArrayList<>();
-        List<VpnServer> tlsOkDemotedRaw = new ArrayList<>();
-        List<VpnServer> tlsOkPenalizedRaw = new ArrayList<>();
-        for (VpnServer s : tlsSlice) {
-            Integer tlsMs = tlsRtts.get(s.getServerKey());
-            if (tlsMs != null && tlsMs > 0 && !isCloudflareTrap(s) && !isSessionWaveOrHandshakeFailed(s)) {
-                if (!isServerInCooldown(s.getServerKey()) && !ServerPenaltyManager.getInstance(appContext).isPenalized(s.getServerKey())) {
-                    if (isDemotedCellularProtocol(s)) {
-                        tlsOkDemotedRaw.add(s);
-                    } else {
-                        tlsOkHealthyRaw.add(s);
-                    }
-                } else {
-                    tlsOkPenalizedRaw.add(s);
-                }
-            }
-        }
-        Comparator<VpnServer> tlsRttComparator = new Comparator<VpnServer>() {
-            @Override
-            public int compare(VpnServer a, VpnServer b) {
-                Integer ra = tlsRtts.get(a.getServerKey());
-                Integer rb = tlsRtts.get(b.getServerKey());
-                int va = (ra != null && ra > 0) ? ra : Integer.MAX_VALUE;
-                int vb = (rb != null && rb > 0) ? rb : Integer.MAX_VALUE;
-                return Integer.compare(va, vb);
-            }
-        };
-        Collections.sort(tlsOkHealthyRaw, tlsRttComparator);
-        Collections.sort(tlsOkDemotedRaw, tlsRttComparator);
-        Collections.sort(tlsOkPenalizedRaw, tlsRttComparator);
-
-        // Tier 1: Reality tlsOkDiverse sorted by tlsRttMs asc
-        for (VpnServer s : roundRobinBySubnet24(tlsOkHealthyRaw)) {
-            if (assignedKeys.add(cfgId(s))) {
-                effectiveCandidates.add(s);
-            }
-        }
-
-        // Tier 2: Trusted Reality fallback sorted by TCP RTT & /24 diversity
-        List<VpnServer> trustedRealityRaw = new ArrayList<>();
-        for (VpnServer s : tcpHealthyRaw) {
-            if (!isDemotedCellularProtocol(s)
-                    && !isSessionWaveOrHandshakeFailed(s)
-                    && !assignedKeys.contains(cfgId(s))
-                    && isTrustedRealityFallback(s)) {
-                trustedRealityRaw.add(s);
-            }
-        }
-        for (VpnServer s : roundRobinBySubnet24(trustedRealityRaw)) {
-            if (assignedKeys.add(cfgId(s))) {
-                effectiveCandidates.add(s);
-            }
-        }
-
-        // Tier 3a: Remaining non-demoted Reality tcpHealthy diverse nodes
-        for (VpnServer s : tcpHealthyDiverse) {
-            if (!isDemotedCellularProtocol(s)
-                    && !isSessionWaveOrHandshakeFailed(s)
-                    && assignedKeys.add(cfgId(s))) {
-                effectiveCandidates.add(s);
-            }
-        }
-
-        // Tier 3b: TLS-OK and TCP-healthy demoted Tier-3 reserves (ws/xhttp/tls, non-Cloudflare)
-        for (VpnServer s : roundRobinBySubnet24(tlsOkDemotedRaw)) {
-            if (assignedKeys.add(cfgId(s))) {
-                effectiveCandidates.add(s);
-            }
-        }
-        for (VpnServer s : tcpHealthyDiverse) {
-            if (!isCloudflareTrap(s)
-                    && !isSessionWaveOrHandshakeFailed(s)
-                    && assignedKeys.add(cfgId(s))) {
-                effectiveCandidates.add(s);
-            }
-        }
-
-        // Tier 4: tcpPenalized (TLS-OK first) excluding session-failed nodes
-        for (VpnServer s : roundRobinBySubnet24(tlsOkPenalizedRaw)) {
-            if (assignedKeys.add(cfgId(s))) {
-                effectiveCandidates.add(s);
-            }
-        }
-        for (VpnServer s : tcpPenalizedDiverse) {
-            if (!isCloudflareTrap(s)
-                    && !isSessionWaveOrHandshakeFailed(s)
-                    && assignedKeys.add(cfgId(s))) {
-                effectiveCandidates.add(s);
-            }
-        }
-
-        int viableTcpCount = effectiveCandidates.size();
-        if (viableTcpCount < 5) {
-            for (VpnServer c : orderedCandidates) {
-                if (c == null || isDemotedCellularProtocol(c) || isSessionWaveOrHandshakeFailed(c)) continue;
-                String k = cfgId(c);
-                if (!preflightKeys.contains(k) && assignedKeys.add(k)) {
-                    effectiveCandidates.add(c);
-                    if (effectiveCandidates.size() >= 15) break;
+        // Guarantee valid non-failing sticky node Slot #1 of Wave 1 if it passed TCP
+        if (sticky != null) {
+            String stickyId = cfgId(sticky);
+            String stickyKey = sticky.getServerKey() != null ? sticky.getServerKey().toLowerCase(Locale.ROOT) : "";
+            if (tcpAliveKeys.contains(stickyId) || (!stickyKey.isEmpty() && tcpAliveKeys.contains(stickyKey))) {
+                if (assignedKeys.add(stickyId)) {
+                    effectiveCandidates.add(sticky);
                 }
             }
         }
 
-        if (effectiveCandidates.isEmpty()) {
-            for (VpnServer c : orderedCandidates) {
-                if (c == null || isDemotedCellularProtocol(c) || isSessionWaveOrHandshakeFailed(c)) {
-                    continue;
-                }
-                if (assignedKeys.add(cfgId(c))) {
-                    effectiveCandidates.add(c);
-                }
+        List<VpnServer> prio1 = new ArrayList<>();
+        List<VpnServer> prio2 = new ArrayList<>();
+        List<VpnServer> prio3 = new ArrayList<>();
+        List<VpnServer> prio4 = new ArrayList<>();
+
+        for (VpnServer s : orderedCandidates) {
+            if (s == null || isCloudflareTrap(s) || isSessionWaveOrHandshakeFailed(s)) continue;
+            String id = cfgId(s);
+            if (assignedKeys.contains(id)) continue;
+            String skLower = s.getServerKey() != null ? s.getServerKey().toLowerCase(Locale.ROOT) : "";
+            boolean isTcpAlive = tcpAliveKeys.contains(id) || (!skLower.isEmpty() && tcpAliveKeys.contains(skLower));
+            if (!isTcpAlive) continue;
+
+            boolean healthy = !isServerInCooldown(s.getServerKey())
+                    && !ServerPenaltyManager.getInstance(appContext).isPenalized(s.getServerKey());
+            String trans = s.getTransportType();
+            boolean isRawTcp = "tcp".equalsIgnoreCase(trans) || "raw".equalsIgnoreCase(trans);
+            boolean demoted = isDemotedCellularProtocol(s);
+
+            if (!demoted && isRawTcp && healthy) {
+                prio1.add(s);
+            } else if (!demoted && healthy) {
+                prio2.add(s);
+            } else if (healthy) {
+                prio3.add(s);
+            } else {
+                prio4.add(s);
             }
-            if (effectiveCandidates.isEmpty()) {
-                for (VpnServer c : orderedCandidates) {
-                    String idK = cfgId(c);
-                    if (c == null || isCloudflareTrap(c) || sessionHandshakeFailedKeys.contains(idK)) {
-                        continue;
-                    }
-                    if (assignedKeys.add(idK)) {
-                        effectiveCandidates.add(c);
-                    }
-                }
-            }
-            if (effectiveCandidates.isEmpty()) {
-                effectiveCandidates.addAll(orderedCandidates);
-            }
-            preflightKeys.clear();
         }
 
-        int maxScanCap = 25;
-        int maxScan = Math.min(effectiveCandidates.size(), maxScanCap);
+        for (VpnServer s : prio1) {
+            if (assignedKeys.add(cfgId(s))) effectiveCandidates.add(s);
+        }
+        for (VpnServer s : prio2) {
+            if (assignedKeys.add(cfgId(s))) effectiveCandidates.add(s);
+        }
+        for (VpnServer s : prio3) {
+            if (assignedKeys.add(cfgId(s))) effectiveCandidates.add(s);
+        }
+        if (effectiveCandidates.size() < CELLULAR_WAVE_BATCH_SIZE) {
+            for (VpnServer s : prio4) {
+                if (assignedKeys.add(cfgId(s))) effectiveCandidates.add(s);
+            }
+        }
+
+        int maxScan = Math.min(effectiveCandidates.size(), CELLULAR_PRIMARY_WAVE_LIMIT);
         int displayTotal = Math.max(1, (maxScan + CELLULAR_WAVE_BATCH_SIZE - 1) / CELLULAR_WAVE_BATCH_SIZE);
-        Set<String> waveTestedKeys = new HashSet<>();
         for (int offset = 0; offset < maxScan; offset += CELLULAR_WAVE_BATCH_SIZE) {
             if ((cancelFlag != null && cancelFlag.get()) || GoblinVpnService.isExplicitUserDisconnect) {
                 AppLogger.i(TAG, "⚡ Wave selection aborted (user disconnected or superseded).");
@@ -1255,22 +1124,16 @@ public class AutoSwitchEngine {
                 } catch (Throwable ignored) {}
             }
 
-            boolean waveAllPreflighted = !preflightKeys.isEmpty();
             StringBuilder targetsDesc = new StringBuilder();
             for (int i = 0; i < wave.size(); i++) {
                 VpnServer w = wave.get(i);
-                String wKeyLower = cfgId(w);
-                waveTestedKeys.add(wKeyLower);
                 if (i > 0) targetsDesc.append(", ");
                 targetsDesc.append(w.getHost()).append(":").append(w.getPort()).append("(").append(w.getSni()).append(")");
-                if (waveAllPreflighted && !preflightKeys.contains(wKeyLower)) {
-                    waveAllPreflighted = false;
-                }
             }
             AppLogger.i(TAG, "📡 [Wave " + waveIdx + "/" + displayTotal + "] Pinging batch of " + wave.size()
                     + " cellular nodes (HTTP 204): [" + targetsDesc.toString() + "]");
 
-            List<VpnServer> waveAlive = ServerPinger.benchmarkBatchSync(wave, CELLULAR_WAVE_TIMEOUT_MS, waveAllPreflighted);
+            List<VpnServer> waveAlive = ServerPinger.benchmarkBatchSync(wave, CELLULAR_WAVE_TIMEOUT_MS, true);
 
             if ((cancelFlag != null && cancelFlag.get()) || GoblinVpnService.isExplicitUserDisconnect) {
                 return null;
@@ -1302,7 +1165,7 @@ public class AutoSwitchEngine {
                 return winner;
             }
 
-            // Cool down dead wave nodes for 60s and exclude them by config identity from Sweep-2 primary tiers
+            // Cool down dead wave nodes for 60s and exclude them by config identity from this session
             for (VpnServer dead : wave) {
                 if (dead != null) {
                     failedServerCooldowns.put(dead.getServerKey(), SystemClock.elapsedRealtime() + 60_000L);
@@ -1310,92 +1173,51 @@ public class AutoSwitchEngine {
                 }
             }
             AppLogger.w(TAG, "⚠️ [Wave " + waveIdx + "/" + displayTotal + "] 0/" + wave.size()
-                    + " responded; advancing immediately to next batch of 5...");
+                    + " responded; advancing immediately to next batch of " + CELLULAR_WAVE_BATCH_SIZE + "...");
         }
 
-        // All proxy waves returned 0 alive: cap untested Watchdog fallback to at most 2 diverse nodes
-        // so we never burn ~48s sequentially inside Watchdog when the carrier is blocking or all nodes failed.
-        long nowFallbackTs = SystemClock.elapsedRealtime();
-        List<VpnServer> untestedFallback = new ArrayList<>();
-        Set<String> untestedFallbackKeys = new HashSet<>();
-        for (VpnServer s : tcpHealthyDiverse) {
-            if (s == null || isCloudflareTrap(s) || isSessionWaveOrHandshakeFailed(s)) continue;
-            String k = cfgId(s);
-            if (!waveTestedKeys.contains(k) && untestedFallbackKeys.add(k)) {
-                untestedFallback.add(s);
-                if (untestedFallback.size() >= 2) break;
-            }
-        }
-        if (untestedFallback.size() < 2) {
+        verifiedCellularQueue.clear();
+
+        // Only try at most 1 emergency backup when TCP preflight yielded 0 alive nodes;
+        // never queue blind 9.5s traps after waves already scanned TCP-alive nodes via Xray.
+        if (tcpAliveKeys.isEmpty()) {
+            VpnServer emergencyOne = null;
             for (VpnServer c : orderedCandidates) {
-                if (c == null || !c.isReality() || isDemotedCellularProtocol(c) || isSessionWaveOrHandshakeFailed(c)) continue;
-                String k = cfgId(c);
-                if (!waveTestedKeys.contains(k) && untestedFallbackKeys.add(k)) {
-                    untestedFallback.add(c);
-                    if (untestedFallback.size() >= 2) break;
+                if (c != null && !isDemotedCellularProtocol(c) && !isSessionWaveOrHandshakeFailed(c)) {
+                    emergencyOne = c;
+                    break;
                 }
             }
-        }
-        if (!untestedFallback.isEmpty()) {
-            verifiedCellularQueue.clear();
-            verifiedQueueTimestampMs = nowFallbackTs;
-            for (int i = 1; i < Math.min(untestedFallback.size(), 2); i++) {
-                verifiedCellularQueue.add(untestedFallback.get(i));
-            }
-            VpnServer nextUntested = untestedFallback.get(0);
-            AppLogger.w(TAG, "⚠️ Waves yielded 0 HTTP-204 hits; queued " + verifiedCellularQueue.size()
-                    + " untested diverse Reality/TCP backups, trying: " + nextUntested.getDisplayName() + " [" + nextUntested.getHost() + "]");
-            return nextUntested;
-        }
-
-        // Last resort when all waves + tcpAlive/Reality candidates were tested: probe untested candidates + emergency reserve
-        List<VpnServer> fallbackPool = new ArrayList<>();
-        Set<String> seenFallback = new HashSet<>();
-        for (VpnServer c : orderedCandidates) {
-            if (c == null) continue;
-            String k = cfgId(c);
-            if (!waveTestedKeys.contains(k) && seenFallback.add(k)) {
-                fallbackPool.add(c);
-                if (fallbackPool.size() >= 8) break;
-            }
-        }
-        try {
-            List<VpnServer> emergency = EmergencyConfigStorage.loadEmergencyReserve(appContext);
-            if (emergency != null) {
-                for (VpnServer es : emergency) {
-                    if (es != null && es.getHost() != null
-                            && !"193.233.199.233".equals(es.getHost())
-                            && !MainActivity.isKnownDeadHost(es.getHost())
-                            && !WhitelistPoolManager.isBlockedMobileHost(es.getHost())
-                            && !WhitelistPoolManager.isBlockedMobileSni(es.getSni())
-                            && !waveTestedKeys.contains(cfgId(es))
-                            && seenFallback.add(cfgId(es))) {
-                        fallbackPool.add(es);
-                        if (fallbackPool.size() >= 12) break;
+            if (emergencyOne == null) {
+                try {
+                    List<VpnServer> emergency = EmergencyConfigStorage.loadEmergencyReserve(appContext);
+                    if (emergency != null) {
+                        for (VpnServer es : emergency) {
+                            if (es != null && es.getHost() != null
+                                    && !"193.233.199.233".equals(es.getHost())
+                                    && !MainActivity.isKnownDeadHost(es.getHost())
+                                    && !WhitelistPoolManager.isBlockedMobileHost(es.getHost())
+                                    && !WhitelistPoolManager.isBlockedMobileSni(es.getSni())
+                                    && !isSessionWaveOrHandshakeFailed(es)) {
+                                emergencyOne = es;
+                                break;
+                            }
+                        }
                     }
-                }
+                } catch (Throwable ignored) {}
             }
-        } catch (Throwable ignored) {}
-
-        if (!fallbackPool.isEmpty()) {
-            List<VpnServer> directAlive = ServerPinger.benchmarkServersSync(fallbackPool, 1500);
-            if (!directAlive.isEmpty()) {
-                verifiedCellularQueue.clear();
-                verifiedQueueTimestampMs = SystemClock.elapsedRealtime();
-                for (int i = 1; i < Math.min(directAlive.size(), 5); i++) {
-                    verifiedCellularQueue.add(directAlive.get(i));
-                }
-                VpnServer directFirst = directAlive.get(0);
-                AppLogger.w(TAG, "⚠️ Direct TLS fallback picked: " + directFirst.getDisplayName()
-                        + " [" + directFirst.getHost() + "] (queued " + verifiedCellularQueue.size() + " backups)");
-                return directFirst;
+            if (emergencyOne == null && !orderedCandidates.isEmpty()) {
+                emergencyOne = orderedCandidates.get(0);
+            }
+            if (emergencyOne != null) {
+                AppLogger.w(TAG, "⚠️ TCP preflight returned 0 alive; trying single emergency backup: "
+                        + emergencyOne.getDisplayName() + " [" + emergencyOne.getHost() + "]");
+                return emergencyOne;
             }
         }
 
-        VpnServer fallback = orderedCandidates.get(0);
-        AppLogger.w(TAG, "⚠️ All wave & direct probes returned 0 alive; falling back to top candidate: "
-                + fallback.getDisplayName() + " [" + fallback.getHost() + "]");
-        return fallback;
+        AppLogger.w(TAG, "⚠️ Cellular waves scanned " + maxScan + " TCP-alive nodes with 0 HTTP-204 hits; stopping cleanly without blind fallback.");
+        return null;
     }
 
     public synchronized void onInitialConnectFailed(final VpnServer failedServer) {
@@ -1425,7 +1247,7 @@ public class AutoSwitchEngine {
                     + " (" + failedServer.getHost() + ")]. Failure attempt #" + attempt);
         }
 
-        int maxAttempts = isCellular ? 5 : (prefs.isAutoSwitchServerEnabled() ? 8 : 4);
+        int maxAttempts = isCellular ? 4 : (prefs.isAutoSwitchServerEnabled() ? 8 : 4);
         if (attempt > maxAttempts) {
             AppLogger.w(TAG, "🛑 Failover cycle reached " + maxAttempts + " attempts without establishing tunnel. Stopping cleanly instead of endless wave loop.");
             initialFailoverAttempts.set(0);
@@ -1451,9 +1273,9 @@ public class AutoSwitchEngine {
 
         if (isCellular) {
             // =========================================================================
-            // НА СОТОВОЙ СВЯЗИ (Build 71):
-            // 1. Сначала мгновенно (0 мс) берем #2/#3 из очереди (волны или TCP preflight)
-            // 2. Волновой поиск запускается не более MAX_WAVE_SWEEPS_PER_CYCLE (2) раз за цикл
+            // НА СОТОВОЙ СВЯЗИ:
+            // 1. Сначала мгновенно (0 мс) берем #2/#3 из очереди (verifiedCellularQueue)
+            // 2. Волновой поиск запускается не более MAX_WAVE_SWEEPS_PER_CYCLE (1) раз за цикл
             // 3. Дальше — прямой перебор оставшихся кандидатов без циклического сброса волн
             // =========================================================================
             next = popVerifiedCellularServer();
@@ -1465,7 +1287,7 @@ public class AutoSwitchEngine {
             } else if (waveSweepsInConnectCycle.get() < MAX_WAVE_SWEEPS_PER_CYCLE) {
                 AppLogger.i(TAG, "⚡ [Wave Failover #" + attempt + "] Verified queue exhausted; launching wave sweep ("
                         + (waveSweepsInConnectCycle.get() + 1) + "/" + MAX_WAVE_SWEEPS_PER_CYCLE + ")...");
-                seamlessConnectToWaveSearch("Подбор следующей 5-ки серверов (попытка " + attempt + ")");
+                seamlessConnectToWaveSearch("Подбор следующей волны серверов (попытка " + attempt + ")");
             } else {
                 next = pickNextEligibleCandidate(failedServer);
                 if (next != null) {
@@ -1564,7 +1386,8 @@ public class AutoSwitchEngine {
 
                         @Override
                         public void onLost(Network network) {
-                            GoblinVpnService.updateUnderlyingNetwork(null);
+                            Network cellNet = findActiveCellularNetwork();
+                            GoblinVpnService.updateUnderlyingNetwork(cellNet);
                             handoverExecutor.schedule(new Runnable() {
                                 @Override
                                 public void run() {
@@ -1599,7 +1422,8 @@ public class AutoSwitchEngine {
 
                     @Override
                     public void onLost(Network network) {
-                        GoblinVpnService.updateUnderlyingNetwork(null);
+                        Network cellNet = findActiveCellularNetwork();
+                        GoblinVpnService.updateUnderlyingNetwork(cellNet);
                         handoverExecutor.schedule(new Runnable() {
                             @Override
                             public void run() {
@@ -1727,6 +1551,7 @@ public class AutoSwitchEngine {
      */
     public synchronized void onNetworkSwitchedToCellular() {
         AppLogger.i(TAG, "⚡ onNetworkSwitchedToCellular() invoked! Checking active VPN connection state...");
+        WhitelistPoolManager.setLastKnownCellular(true);
 
         // 1. Очищаем резервный пул и очередь предыдущей сети
         standbyPool.clear();
@@ -1765,43 +1590,50 @@ public class AutoSwitchEngine {
                         }
 
                         boolean isAlreadyMobileProven = false;
+                        int lastLatencyMs = (current != null) ? current.getPingMs() : -1;
                         if (current != null) {
+                            MobileProvenConfigStorage provenStorage = MobileProvenConfigStorage.getInstance(appContext);
                             if (!"193.233.199.233".equals(current.getHost())
                                     && WhitelistPoolManager.getInstance(appContext).isWhitelistedForMobile(current.getHost())
                                     && WhitelistPoolManager.getInstance(appContext).isServerWhitelistedOrTagged(current)
-                                    && ru.llazyrin.goblinvpn.security.MobileProvenConfigStorage.getInstance(appContext).isProven(current.getServerKey())) {
+                                    && provenStorage.isProven(current.getServerKey())) {
                                 isAlreadyMobileProven = true;
+                                try {
+                                    List<VpnServer> provenList = provenStorage.getProvenMobileServers();
+                                    if (provenList != null) {
+                                        for (VpnServer ps : provenList) {
+                                            if (ps != null && ps.getServerKey().equalsIgnoreCase(current.getServerKey())) {
+                                                lastLatencyMs = ps.getPingMs();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } catch (Throwable ignored) {}
                             }
                         }
 
-                        if (!isAlreadyMobileProven || isServerInCooldown(current.getServerKey()) || ServerPenaltyManager.getInstance(appContext).isPenalized(current.getServerKey())) {
-                            // Prefer sticky remembered cellular node before starting new wave scan!
-                            VpnServer sticky = null;
-                            try {
-                                sticky = ru.llazyrin.goblinvpn.security.MobileProvenConfigStorage.getInstance(appContext).getStickyMobileServer();
-                            } catch (Throwable ignored) {}
-                            if (sticky != null && !isServerInCooldown(sticky.getServerKey()) && !ServerPenaltyManager.getInstance(appContext).isPenalized(sticky.getServerKey())) {
-                                AppLogger.i(TAG, "⚡ [StickyMobile] Wi-Fi -> Cellular handover reusing remembered node: " + sticky.getDisplayName());
-                                seamlessConnectToServer(sticky, "Переключение Wi-Fi -> Сотовая связь (сохранённый узел)");
-                                return;
-                            }
+                        boolean currentVerified = false;
+                        if (isAlreadyMobileProven
+                                && !isServerInCooldown(current.getServerKey())
+                                && !ServerPenaltyManager.getInstance(appContext).isPenalized(current.getServerKey())
+                                && lastLatencyMs > 0 && lastLatencyMs < 1500) {
+                            int quickProbeMs = ServerPinger.measureRealProxyDelay(current, 1400, true, null);
+                            currentVerified = quickProbeMs > 0;
+                        }
 
-                            if (!handoverPrefs.isAutoSwitchServerEnabled() && current != null) {
-                                // Auto-Switch is OFF and no sticky mobile node saved yet: if current is usable, keep it
-                                AppLogger.i(TAG, "🔒 Auto-Switch OFF during handover; keeping current node or single wave fallback.");
-                            }
-
-                            AppLogger.i(TAG, "Active server [" + (current != null ? current.getDisplayName() : "Unknown")
-                                    + "] is not an already-proven cellular node. Launching 5-server cellular wave handover...");
+                        if (currentVerified) {
+                            AppLogger.i(TAG, "Active server is proven on cellular (lastLatency=" + lastLatencyMs
+                                    + "ms) and passed quick probe. Seamlessly reconnecting over Cellular transport...");
+                            seamlessConnectToServer(current, "Переключение Wi-Fi -> Сотовая связь (переподключение)");
+                        } else {
                             VpnServer queued = popVerifiedCellularServer();
                             if (queued != null) {
                                 seamlessConnectToServer(queued, "Переключение Wi-Fi -> Сотовая связь (Queue)");
                             } else {
+                                AppLogger.i(TAG, "Active server [" + (current != null ? current.getDisplayName() : "Unknown")
+                                        + "] not verified on cellular; launching 8-server cellular wave handover (sticky + top 7 race)...");
                                 seamlessConnectToWaveSearch("Переключение Wi-Fi -> Сотовая связь (волновой подбор)");
                             }
-                        } else {
-                            AppLogger.i(TAG, "Active server is proven on cellular. Seamlessly reconnecting over Cellular transport...");
-                            seamlessConnectToServer(current, "Переключение Wi-Fi -> Сотовая связь (переподключение)");
                         }
                     } catch (Throwable t) {
                         Log.e(TAG, "Error in Cellular handover: " + t.getMessage(), t);
@@ -2001,6 +1833,7 @@ public class AutoSwitchEngine {
         this.lastTrafficTimestampMs = SystemClock.elapsedRealtime();
         this.lastKeepAliveRxBytes = this.lastTrafficRxBytes;
         this.initialFailoverAttempts.set(0);
+        this.emergencySweepRetries.set(0);
 
         if (server != null) {
             ServerPenaltyManager.getInstance(appContext).recordSuccess(server.getServerKey());
@@ -2358,6 +2191,9 @@ public class AutoSwitchEngine {
      * Экстренный перебор ВСЕГО пула (все 54+ конфига) скользящими батчами.
      */
     public void performEmergencyFullPoolSearchAndSwitch(final String reason) {
+        if (GoblinVpnService.isExplicitUserDisconnect) {
+            return;
+        }
         if (!isEmergencySweeping.compareAndSet(false, true)) {
             return;
         }
@@ -2366,6 +2202,9 @@ public class AutoSwitchEngine {
             @Override
             public void run() {
                 try {
+                    if (GoblinVpnService.isExplicitUserDisconnect) {
+                        return;
+                    }
                     AppLogger.i(TAG, "🔍 Starting emergency mobile bypass sweep across full pool (Reason: " + reason + ")...");
                     WhitelistPoolManager whitelist = WhitelistPoolManager.getInstance(appContext);
                     List<VpnServer> allBypass = whitelist.getMobileBypassServerPool(appContext);
@@ -2412,6 +2251,9 @@ public class AutoSwitchEngine {
                     List<VpnServer> standbyCandidates = new ArrayList<>();
 
                     for (int offset = 0; offset < total; offset += BATCH_TEST_SIZE) {
+                        if (GoblinVpnService.isExplicitUserDisconnect) {
+                            return;
+                        }
                         List<VpnServer> currentBatch = new ArrayList<>();
                         for (int i = 0; i < BATCH_TEST_SIZE && (offset + i) < total; i++) {
                             int idx = (startCursor + offset + i) % total;
@@ -2460,7 +2302,12 @@ public class AutoSwitchEngine {
                         }
                     }
 
+                    if (GoblinVpnService.isExplicitUserDisconnect) {
+                        return;
+                    }
+
                     if (workingNode != null) {
+                        emergencySweepRetries.set(0);
                         AppLogger.i(TAG, "✅ Found working bypass node: " + workingNode.getDisplayName()
                                 + " [" + workingNode.getHost() + "] Ping=" + workingNode.getPingMs() + "ms");
 
@@ -2472,13 +2319,25 @@ public class AutoSwitchEngine {
 
                         seamlessConnectToServer(workingNode, reason);
                     } else {
-                        AppLogger.w(TAG, "Full pool sweep completed, no nodes responded. Retrying in 8s...");
-                        scheduler.schedule(new Runnable() {
-                            @Override
-                            public void run() {
-                                performEmergencyFullPoolSearchAndSwitch("Повторная попытка после неудачного перебора");
-                            }
-                        }, 8, TimeUnit.SECONDS);
+                        int retryCount = emergencySweepRetries.incrementAndGet();
+                        if (retryCount > MAX_EMERGENCY_SWEEP_RETRIES) {
+                            AppLogger.w(TAG, "🛑 Emergency pool sweep exceeded " + MAX_EMERGENCY_SWEEP_RETRIES
+                                    + " retries without finding a working node. Stopping cleanly.");
+                            emergencySweepRetries.set(0);
+                            GoblinVpnService.onPinnedConnectionFailed(active,
+                                    "Не удалось найти рабочий узел. Повторите попытку позже");
+                        } else {
+                            AppLogger.w(TAG, "Full pool sweep completed (" + retryCount + "/" + MAX_EMERGENCY_SWEEP_RETRIES
+                                    + "), no nodes responded. Retrying in 8s...");
+                            scheduler.schedule(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (!GoblinVpnService.isExplicitUserDisconnect) {
+                                        performEmergencyFullPoolSearchAndSwitch("Повторная попытка после неудачного перебора");
+                                    }
+                                }
+                            }, 8, TimeUnit.SECONDS);
+                        }
                     }
 
                 } catch (Exception e) {

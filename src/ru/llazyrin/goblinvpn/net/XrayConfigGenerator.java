@@ -107,14 +107,14 @@ public class XrayConfigGenerator {
             log.put("loglevel", "warning");
             root.put("log", log);
 
-            // 2. DNS servers (include localhost + TCP fallback to avoid UDP/53 stalls on cellular VLESS)
+            // 2. DNS servers (TCP/public resolvers first to avoid carrier DNS "localhost" stalls/poisoning on cellular)
             JSONObject dns = new JSONObject();
             dns.put("queryStrategy", "UseIPv4");
             JSONArray dnsServers = new JSONArray();
-            dnsServers.put("localhost");
             dnsServers.put("tcp://1.1.1.1");
             dnsServers.put("1.1.1.1");
             dnsServers.put("8.8.8.8");
+            dnsServers.put("localhost");
             dns.put("servers", dnsServers);
             root.put("dns", dns);
 

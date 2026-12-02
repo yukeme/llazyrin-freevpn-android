@@ -2382,28 +2382,18 @@ public class MainActivity extends Activity {
         try {
             isCellular = WhitelistPoolManager.isRunningOnCellular(this);
         } catch (Throwable ignored) {}
+        WhitelistPoolManager.setLastKnownCellular(isCellular);
 
         NetworkPreferences prefs = NetworkPreferences.getInstance(this);
         Intent startIntent = new Intent(this, GoblinVpnService.class);
         startIntent.setAction(GoblinVpnService.ACTION_CONNECT);
 
         if (isAutoMode && isCellular) {
-            // Sticky-Mobile architecture: reuse remembered working cellular node first until it fails
+            // Reuse 0ms pre-verified cellular node if available; otherwise race sticky + top Tier-1 nodes concurrently in Wave 1
             VpnServer preVerified = null;
             try {
                 preVerified = AutoSwitchEngine.getInstance(this).peekVerifiedCellularServer();
             } catch (Throwable ignored) {}
-            if (preVerified == null) {
-                try {
-                    VpnServer sticky = MobileProvenConfigStorage.getInstance(this).getStickyOrBestForUserConnect();
-                    if (sticky != null) {
-                        preVerified = sticky;
-                        AutoSwitchEngine.getInstance(this).clearServerCooldownAndPenalty(sticky.getServerKey());
-                        AppLogger.i("MainActivity", "⚡ [StickyMobile] Connecting directly to remembered cellular node: "
-                                + sticky.getDisplayName() + " [" + sticky.getServerKey() + "] (no re-probe needed)");
-                    }
-                } catch (Throwable ignored) {}
-            }
             if (preVerified != null) {
                 pendingWaveSelectUi = false;
                 startIntent.putExtra(GoblinVpnService.EXTRA_SERVER, preVerified);

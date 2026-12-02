@@ -2389,22 +2389,36 @@ public class MainActivity extends Activity {
         startIntent.setAction(GoblinVpnService.ACTION_CONNECT);
 
         if (isAutoMode && isCellular) {
-            // Reuse 0ms pre-verified cellular node if available; otherwise race sticky + top Tier-1 nodes concurrently in Wave 1
-            VpnServer preVerified = null;
+            // Instant Warm Start on Cellular: connect immediately to healthy StickyMobile (with parallel in-tunnel check),
+            // or pop pre-verified queue (#2); launch Wave probing only on true Cold Start or failed sticky failover.
+            VpnServer sticky = null;
+            VpnServer queued = null;
             try {
-                preVerified = AutoSwitchEngine.getInstance(this).peekVerifiedCellularServer();
+                sticky = MobileProvenConfigStorage.getInstance(this).getStickyOrBestForUserConnect();
             } catch (Throwable ignored) {}
-            if (preVerified != null) {
+            if (sticky == null) {
+                try {
+                    queued = AutoSwitchEngine.getInstance(this).popVerifiedCellularServer();
+                } catch (Throwable ignored) {}
+            }
+            VpnServer warmTarget = (sticky != null) ? sticky : queued;
+            if (warmTarget != null) {
                 pendingWaveSelectUi = false;
-                startIntent.putExtra(GoblinVpnService.EXTRA_SERVER, preVerified);
+                startIntent.putExtra(GoblinVpnService.EXTRA_SERVER, warmTarget);
+                startIntent.putExtra(GoblinVpnService.EXTRA_AUTO_WAVE_SELECT, false);
+                startIntent.putExtra(GoblinVpnService.EXTRA_SPECULATIVE_WARM_START, (sticky != null));
+                AppLogger.i("MainActivity", "⚡ [WarmStartCellular] Connecting immediately without pre-probing: "
+                        + warmTarget.getDisplayName() + " [" + warmTarget.getServerKey() + "]"
+                        + (sticky != null ? " (speculative parallel check)" : " (pre-verified)"));
             } else {
                 pendingWaveSelectUi = true;
                 startIntent.putExtra(GoblinVpnService.EXTRA_AUTO_WAVE_SELECT, true);
             }
         } else if (isAutoMode) {
-            // Instant Wi-Fi connect: pop pre-verified Wi-Fi node, else sticky/proven Wi-Fi node, else <1s fast race
+            // Instant Wi-Fi connect: pop pre-verified Wi-Fi node, else sticky/proven Wi-Fi node (with parallel check), else <1s fast race
             pendingWaveSelectUi = false;
             VpnServer preVerifiedWifi = null;
+            boolean usedStickyWifi = false;
             try {
                 preVerifiedWifi = AutoSwitchEngine.getInstance(this).popVerifiedWifiServer();
             } catch (Throwable ignored) {}
@@ -2413,8 +2427,8 @@ public class MainActivity extends Activity {
                     VpnServer stickyWifi = MobileProvenConfigStorage.getInstance(this).getStickyOrBestWifiServer();
                     if (stickyWifi != null) {
                         preVerifiedWifi = stickyWifi;
-                        AutoSwitchEngine.getInstance(this).clearServerCooldownAndPenalty(stickyWifi.getServerKey());
-                        AppLogger.i("MainActivity", "⚡ [StickyWifi] Connecting directly to remembered Wi-Fi node: "
+                        usedStickyWifi = true;
+                        AppLogger.i("MainActivity", "⚡ [StickyWifi] Connecting immediately to remembered Wi-Fi node: "
                                 + stickyWifi.getDisplayName() + " [" + stickyWifi.getServerKey() + "]");
                     }
                 } catch (Throwable ignored) {}
@@ -2422,6 +2436,7 @@ public class MainActivity extends Activity {
             if (preVerifiedWifi != null) {
                 startIntent.putExtra(GoblinVpnService.EXTRA_SERVER, preVerifiedWifi);
                 startIntent.putExtra(GoblinVpnService.EXTRA_AUTO_WAVE_SELECT, false);
+                startIntent.putExtra(GoblinVpnService.EXTRA_SPECULATIVE_WARM_START, usedStickyWifi);
             } else {
                 startIntent.putExtra(GoblinVpnService.EXTRA_AUTO_WAVE_SELECT, true);
             }

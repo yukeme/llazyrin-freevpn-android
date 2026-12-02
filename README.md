@@ -17,7 +17,7 @@
 
 <p align="center">
   <img src=".github/badges/android.svg" alt="Android Version" />
-  <a href="https://www.virustotal.com/gui/file/fefd3b78a10009362f9e02b3a5d30a40d020cc0229c6da38c2cd4305d0c469ab" target="_blank" rel="noopener noreferrer"><img src=".github/badges/virustotal.svg" alt="VirusTotal: 0/67 Clean" /></a>
+  <a href="https://www.virustotal.com/gui/file/84efc092c0495831a171ce7879267ae42913a3cd9afd59877cfa3cd8d1ffde3a" target="_blank" rel="noopener noreferrer"><img src=".github/badges/virustotal.svg" alt="VirusTotal: 0/67 Clean" /></a>
   <img src=".github/badges/privacy.svg" alt="Privacy" />
   <img src=".github/badges/trackers.svg" alt="Trackers" />
   <img src=".github/badges/encryption.svg" alt="Encryption" />
@@ -52,9 +52,9 @@
 
 | Параметр | Значение |
 | :--- | :--- |
-| **Результат сканирования** | **[0 / 67 угроз — 100% Чисто (Clean)](https://www.virustotal.com/gui/file/fefd3b78a10009362f9e02b3a5d30a40d020cc0229c6da38c2cd4305d0c469ab)** |
-| **Хэш релиза (SHA-256)** | `fefd3b78a10009362f9e02b3a5d30a40d020cc0229c6da38c2cd4305d0c469ab` |
-| **Официальный отчет** | [Открыть отчет на VirusTotal ↗](https://www.virustotal.com/gui/file/fefd3b78a10009362f9e02b3a5d30a40d020cc0229c6da38c2cd4305d0c469ab) |
+| **Результат сканирования** | **[0 / 67 угроз — 100% Чисто (Clean)](https://www.virustotal.com/gui/file/84efc092c0495831a171ce7879267ae42913a3cd9afd59877cfa3cd8d1ffde3a)** |
+| **Хэш релиза (SHA-256)** | `84efc092c0495831a171ce7879267ae42913a3cd9afd59877cfa3cd8d1ffde3a` |
+| **Официальный отчет** | [Открыть отчет на VirusTotal ↗](https://www.virustotal.com/gui/file/84efc092c0495831a171ce7879267ae42913a3cd9afd59877cfa3cd8d1ffde3a) |
 
 > 💡 **Как проверить самостоятельно:** Вы можете загрузить APK на [VirusTotal.com](https://www.virustotal.com) или скопировать SHA-256 и проверить файл в один клик.
 
@@ -77,7 +77,13 @@
 
 ---
 
-## ⚡ Особенности версии 2.8.2 (Сборка 79)
+## ⚡ Особенности версии 2.8.2 (Сборка 80)
+
+- **Мгновенный тёплый старт с параллельной проверкой (`MainActivity`, `GoblinVpnService`, `AutoSwitchEngine`):**
+  - На тёплом старте (и при переходе Wi-Fi → LTE) сохранённый рабочий узел (`StickyMobile` / `StickyWifi`) или свежий узел из очереди подключаются **мгновенно без предварительной пропинговки волн**; `notifyUserInitiatedConnect()` больше не стирает свежую очередь резервов.
+  - Во время подключения параллельно с Xray-туннелем идёт быстрая проверка: недоступный по TCP узел обрывается за **`<= 900 мс`** (LTE) / **`650 мс`** (Wi-Fi), спекулятивный таймаут рукопожатия сокращён до **`2800 мс`** (вместо `9500 мс`), при сбое узел сразу очищается и запускается волновой автоподбор `Wave 1`.
+
+### Предыдущие улучшения (Сборка 79)
 
 - **Быстрый безотказный автоподбор на мобильных сетях LTE/4G (`AutoSwitchEngine`, `ServerPinger`, `WhitelistPoolManager`, `MobileProvenConfigStorage`):**
   - **Мгновенный сброс «зомби»-узлов `StickyMobile`:** память сохранённого сотового узла очищается уже при **1-м** сбое (порог восстановления увеличен до 1 ч), а на холодном старте и переходе Wi-Fi → LTE сохранённый узел участвует в параллельной гонке Волны 1 вместе с топ-кандидатами вместо слепого 9.5-секундного ожидания в Watchdog.

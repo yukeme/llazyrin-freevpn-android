@@ -451,7 +451,9 @@ public class AutoSwitchEngine {
         sessionHandshakeFailedKeys.clear();
         sessionWaveFailedKeys.clear();
         recentSwitchedServerKeys.clear();
-        verifiedCellularQueue.clear();
+        if ((SystemClock.elapsedRealtime() - verifiedQueueTimestampMs) > STANDBY_FRESHNESS_TTL_MS) {
+            verifiedCellularQueue.clear();
+        }
         long now = SystemClock.elapsedRealtime();
         java.util.Iterator<Map.Entry<String, Long>> it = failedServerCooldowns.entrySet().iterator();
         while (it.hasNext()) {
@@ -1612,28 +1614,36 @@ public class AutoSwitchEngine {
                             }
                         }
 
-                        boolean currentVerified = false;
                         if (isAlreadyMobileProven
                                 && !isServerInCooldown(current.getServerKey())
                                 && !ServerPenaltyManager.getInstance(appContext).isPenalized(current.getServerKey())
                                 && lastLatencyMs > 0 && lastLatencyMs < 1500) {
-                            int quickProbeMs = ServerPinger.measureRealProxyDelay(current, 1400, true, null);
-                            currentVerified = quickProbeMs > 0;
+                            AppLogger.i(TAG, "Active server is proven on cellular (lastLatency=" + lastLatencyMs
+                                    + "ms). Connecting immediately with parallel warm-start verification...");
+                            seamlessConnectToServer(current, "Переключение Wi-Fi -> Сотовая связь (мгновенно)", true);
+                            return;
                         }
 
-                        if (currentVerified) {
-                            AppLogger.i(TAG, "Active server is proven on cellular (lastLatency=" + lastLatencyMs
-                                    + "ms) and passed quick probe. Seamlessly reconnecting over Cellular transport...");
-                            seamlessConnectToServer(current, "Переключение Wi-Fi -> Сотовая связь (переподключение)");
+                        VpnServer sticky = null;
+                        try {
+                            sticky = MobileProvenConfigStorage.getInstance(appContext).getStickyMobileServer();
+                        } catch (Throwable ignored) {}
+                        if (sticky != null
+                                && !isServerInCooldown(sticky.getServerKey())
+                                && !ServerPenaltyManager.getInstance(appContext).isPenalized(sticky.getServerKey())) {
+                            AppLogger.i(TAG, "⚡ [WarmHandover] Connecting immediately to remembered cellular node: "
+                                    + sticky.getDisplayName() + " (parallel verification in progress)");
+                            seamlessConnectToServer(sticky, "Переключение Wi-Fi -> Сотовая связь (сохранённый узел)", true);
+                            return;
+                        }
+
+                        VpnServer queued = popVerifiedCellularServer();
+                        if (queued != null) {
+                            seamlessConnectToServer(queued, "Переключение Wi-Fi -> Сотовая связь (Queue)", false);
                         } else {
-                            VpnServer queued = popVerifiedCellularServer();
-                            if (queued != null) {
-                                seamlessConnectToServer(queued, "Переключение Wi-Fi -> Сотовая связь (Queue)");
-                            } else {
-                                AppLogger.i(TAG, "Active server [" + (current != null ? current.getDisplayName() : "Unknown")
-                                        + "] not verified on cellular; launching 8-server cellular wave handover (sticky + top 7 race)...");
-                                seamlessConnectToWaveSearch("Переключение Wi-Fi -> Сотовая связь (волновой подбор)");
-                            }
+                            AppLogger.i(TAG, "Active server [" + (current != null ? current.getDisplayName() : "Unknown")
+                                    + "] not verified on cellular; launching 8-server cellular wave handover...");
+                            seamlessConnectToWaveSearch("Переключение Wi-Fi -> Сотовая связь (волновой подбор)");
                         }
                     } catch (Throwable t) {
                         Log.e(TAG, "Error in Cellular handover: " + t.getMessage(), t);
@@ -2785,6 +2795,10 @@ public class AutoSwitchEngine {
     }
 
     private void seamlessConnectToServer(VpnServer target, String reason) {
+        seamlessConnectToServer(target, reason, false);
+    }
+
+    private void seamlessConnectToServer(VpnServer target, String reason, boolean speculativeWarmStart) {
         if (target == null) return;
         lastSwitchTimestampMs = SystemClock.elapsedRealtime();
         consecutiveDegradationCount = 0;
@@ -2795,6 +2809,9 @@ public class AutoSwitchEngine {
         Intent intent = new Intent(appContext, GoblinVpnService.class);
         intent.setAction(GoblinVpnService.ACTION_CONNECT);
         intent.putExtra(GoblinVpnService.EXTRA_SERVER, target);
+        if (speculativeWarmStart) {
+            intent.putExtra(GoblinVpnService.EXTRA_SPECULATIVE_WARM_START, true);
+        }
 
         NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
         if (prefs.isRestrictedTelegramOnly()) {

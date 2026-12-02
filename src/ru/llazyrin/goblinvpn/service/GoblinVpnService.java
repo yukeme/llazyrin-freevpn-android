@@ -79,6 +79,7 @@ public class GoblinVpnService extends VpnService {
     public static final String EXTRA_ERROR_MESSAGE = "extra_error_message";
     public static final String EXTRA_RESTRICTED_TELEGRAM_ONLY = "extra_restricted_telegram_only";
     public static final String EXTRA_AUTO_WAVE_SELECT = "extra_auto_wave_select";
+    public static final String EXTRA_SPECULATIVE_WARM_START = "extra_speculative_warm_start";
 
     private static final String CHANNEL_ID = "goblin_vpn_channel";
     private static final int NOTIFICATION_ID = 1001;
@@ -872,7 +873,8 @@ public class GoblinVpnService extends VpnService {
             }
             boolean restrictedTelegram = intent.getBooleanExtra(EXTRA_RESTRICTED_TELEGRAM_ONLY, false);
             boolean autoWaveSelect = intent.getBooleanExtra(EXTRA_AUTO_WAVE_SELECT, false);
-            connect(server, restrictedTelegram, autoWaveSelect);
+            boolean speculativeWarmStart = intent.getBooleanExtra(EXTRA_SPECULATIVE_WARM_START, false);
+            connect(server, restrictedTelegram, autoWaveSelect, speculativeWarmStart);
         } else if (ACTION_DISCONNECT.equals(action)) {
             disconnect();
         } else if (ACTION_RESTORE_NOTIFICATION.equals(action)) {
@@ -902,6 +904,10 @@ public class GoblinVpnService extends VpnService {
     }
 
     public synchronized void connect(final VpnServer server, final boolean restrictedTelegramOnly, final boolean autoWaveSelect) {
+        connect(server, restrictedTelegramOnly, autoWaveSelect, false);
+    }
+
+    public synchronized void connect(final VpnServer server, final boolean restrictedTelegramOnly, final boolean autoWaveSelect, final boolean speculativeWarmStart) {
         final long session = activeSessionId.incrementAndGet();
         stopTunnel();
         activeSessionId.set(session);
@@ -1099,23 +1105,42 @@ public class GoblinVpnService extends VpnService {
                     }
 
                     // =========================================================================
-                    // FAST INITIAL HANDSHAKE WATCHDOG (9.5s cellular / 2.6s Wi-Fi)
-                    // Parallelized multi-target in-tunnel verification with retries inside Xray tunnel
+                    // FAST INITIAL HANDSHAKE WATCHDOG + PARALLEL WARM-START CHECK
+                    // On speculative warm start (2.8s cellular / 2.2s Wi-Fi), runs parallel TCP liveness + in-tunnel 204 probes
                     // =========================================================================
                     boolean handshakeOk = false;
                     final long watchdogStartMs = SystemClock.elapsedRealtime();
                     final boolean isCellular = WhitelistPoolManager.isRunningOnCellular(GoblinVpnService.this);
-                    final long watchdogDeadlineMs = isCellular ? 9500L : 2600L;
+                    final boolean isWarmStartDirect = !needWaveResolution && speculativeWarmStart;
+                    final long watchdogDeadlineMs = isCellular
+                            ? (isWarmStartDirect ? 2800L : 6500L)
+                            : (isWarmStartDirect ? 2200L : 2600L);
 
                     AppLogger.i(TAG, "Starting Initial Handshake Watchdog (" + watchdogDeadlineMs + "ms deadline, cellular="
-                            + isCellular + ") on node " + (activeTarget != null ? activeTarget.getDisplayName() + " [" + activeTarget.getHost() + ":" + activeTarget.getPort()
+                            + isCellular + ", warmStart=" + isWarmStartDirect + ") on node " + (activeTarget != null ? activeTarget.getDisplayName() + " [" + activeTarget.getHost() + ":" + activeTarget.getPort()
                             + "] (SNI=" + activeTarget.getSni() + ", Tier=" + activeTarget.getMobileTier() + ")" : "unknown"));
 
                     final AtomicInteger probeDelay = new AtomicInteger(-1);
                     final AtomicBoolean probeConfirmed = new AtomicBoolean(false);
                     final AtomicBoolean globalEgressConfirmed = new AtomicBoolean(false);
+                    final AtomicBoolean fastTcpDead = new AtomicBoolean(false);
 
-                    final ExecutorService probeExecutor = Executors.newFixedThreadPool(3);
+                    final ExecutorService probeExecutor = Executors.newFixedThreadPool(isWarmStartDirect ? 4 : 3);
+                    if (isWarmStartDirect && activeTarget != null && activeTarget.getHost() != null) {
+                        probeExecutor.execute(new Runnable() {
+                            @Override
+                            public void run() {
+                                int tcpRtt = ServerPinger.pingSocketDirectFastWithRtt(
+                                        activeTarget.getHost(), activeTarget.getPort(), isCellular ? 900 : 650);
+                                if (tcpRtt <= 0 && !probeConfirmed.get() && isRunning && activeSessionId.get() == session) {
+                                    AppLogger.w(TAG, "⚡ [WarmStart Parallel Check] TCP unreachable for "
+                                            + activeTarget.getHost() + ":" + activeTarget.getPort()
+                                            + " — triggering immediate auto-selection!");
+                                    fastTcpDead.set(true);
+                                }
+                            }
+                        });
+                    }
                     final String[] cellularTargets = new String[]{
                             ServerPinger.HTTP_204_GSTATIC,
                             ServerPinger.HTTP_204_CLOUDFLARE,
@@ -1191,6 +1216,10 @@ public class GoblinVpnService extends VpnService {
 
                         if (coreController != null && !coreController.getIsRunning()) {
                             AppLogger.w(TAG, "Xray core loop exited during handshake watchdog");
+                            break;
+                        }
+
+                        if (fastTcpDead.get() && !probeConfirmed.get()) {
                             break;
                         }
 

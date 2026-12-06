@@ -839,11 +839,25 @@ public class AppUpdateManager {
 
                 try {
                     // Асимметричная проверка подписи манифеста перед скачиванием
-                    if (!verifyUpdateSignature(info)) {
+                    UpdateInfo currentInfo = info;
+                    if (currentInfo == null || currentInfo.signature == null || currentInfo.signature.isEmpty()) {
+                        AppLogger.w(TAG, "Кэш обновления не содержит цифровой подписи, запрашиваем свежий манифест с сервера...");
+                        try {
+                            UpdateInfo fresh = fetchUpdateInfo(activity);
+                            if (fresh != null && fresh.signature != null && !fresh.signature.isEmpty()) {
+                                currentInfo = fresh;
+                            }
+                        } catch (Exception e) {
+                            AppLogger.w(TAG, "Не удалось обновить манифест на лету: " + e.getMessage());
+                        }
+                    }
+                    final UpdateInfo finalInfo = currentInfo;
+
+                    if (!verifyUpdateSignature(finalInfo)) {
                         throw new SecurityException("ОШИБКА БЕЗОПАСНОСТИ: Манифест обновления не содержит валидной цифровой подписи разработчика!");
                     }
 
-                    URL downloadUrl = new URL(info.apkUrl);
+                    URL downloadUrl = new URL(finalInfo.apkUrl);
 
                     // Anti-Spoofing: проверка протокола и домена
                     if (!"https".equalsIgnoreCase(downloadUrl.getProtocol())) {
@@ -877,7 +891,7 @@ public class AppUpdateManager {
                         throw new IOException("Сервер загрузки вернул код ответа: " + responseCode);
                     }
 
-                    final long totalBytes = conn.getContentLength() > 0 ? conn.getContentLength() : info.fileSize;
+                    final long totalBytes = conn.getContentLength() > 0 ? conn.getContentLength() : currentInfo.fileSize;
                     in = conn.getInputStream();
                     fos = new FileOutputStream(targetApkFile);
 
@@ -946,7 +960,7 @@ public class AppUpdateManager {
                         sb.append(String.format("%02x", b));
                     }
                     final String calculatedSha256 = sb.toString().toLowerCase(Locale.ROOT).trim();
-                    final String expectedSha256 = info.sha256 != null ? info.sha256.toLowerCase(Locale.ROOT).trim() : "";
+                    final String expectedSha256 = finalInfo.sha256 != null ? finalInfo.sha256.toLowerCase(Locale.ROOT).trim() : "";
 
                     AppLogger.i(TAG, "SHA-256 скачанного APK: " + calculatedSha256);
                     AppLogger.i(TAG, "SHA-256 ожидаемый:       " + expectedSha256);
@@ -973,7 +987,7 @@ public class AppUpdateManager {
                     }
 
                     // ПРОВЕРКА РАЗМЕРА ФАЙЛА
-                    if (info.fileSize > 0 && targetApkFile.length() != info.fileSize) {
+                    if (finalInfo.fileSize > 0 && targetApkFile.length() != finalInfo.fileSize) {
                         final long actualSize = targetApkFile.length();
                         if (targetApkFile.exists()) {
                             targetApkFile.delete();
@@ -984,7 +998,7 @@ public class AppUpdateManager {
                                 isDownloading = false;
                                 if (dialog != null && dialog.isShowing()) dialog.dismiss();
                                 showSecurityAlert(activity, "ОШИБКА БЕЗОПАСНОСТИ: Размер файла (" +
-                                        actualSize + " байт) не совпал с сервером (" + info.fileSize + " байт). Файл удален.");
+                                        actualSize + " байт) не совпал с сервером (" + finalInfo.fileSize + " байт). Файл удален.");
                             }
                         });
                         return;
@@ -1002,7 +1016,7 @@ public class AppUpdateManager {
                         }
                     });
 
-                    if (!verifyApkPackageIntegrity(activity, targetApkFile, info, getAppVersionCode(activity))) {
+                    if (!verifyApkPackageIntegrity(activity, targetApkFile, finalInfo, getAppVersionCode(activity))) {
                         if (targetApkFile.exists()) {
                             targetApkFile.delete(); // МГНОВЕННОЕ УНИЧТОЖЕНИЕ СКОМПРОМЕТИРОВАННОГО ФАЙЛА
                         }
@@ -1159,7 +1173,7 @@ public class AppUpdateManager {
     /**
      * Создает SSLSocketFactory с Certificate Pinning и защитой от зацикливания сокетов через VPN.
      */
-    private static SSLSocketFactory getPinnedSSLSocketFactory() throws Exception {
+    public static SSLSocketFactory getPinnedSSLSocketFactory() throws Exception {
         TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         tmf.init((java.security.KeyStore) null);
 
@@ -1394,7 +1408,12 @@ public class AppUpdateManager {
         }
 
         private Socket protect(Socket socket) {
-            if (socket != null) {
+            // Если туннель VPN активен (CONNECTED), разрешаем загрузку через защищенный рабочий туннель
+            // без принудительного вывода на сырой модем (protectSocket),
+            // чтобы на мобильных сетях с белыми списками или блокировками зарубежных IP
+            // скачивание обновления проходило успешно и беспрепятственно.
+            boolean isVpnConnected = ru.llazyrin.goblinvpn.service.GoblinVpnService.getCurrentState() == ru.llazyrin.goblinvpn.service.VpnState.CONNECTED;
+            if (socket != null && !isVpnConnected) {
                 try {
                     GoblinVpnService.protectSocket(socket);
                 } catch (Throwable ignored) {}

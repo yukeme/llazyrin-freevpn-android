@@ -35,6 +35,7 @@ import javax.net.ssl.SSLSocketFactory;
 
 import ru.llazyrin.goblinvpn.model.NetworkPreferences;
 import ru.llazyrin.goblinvpn.model.VpnServer;
+import ru.llazyrin.goblinvpn.security.AppAuthManager;
 import ru.llazyrin.goblinvpn.service.AppLogger;
 import ru.llazyrin.goblinvpn.service.GoblinVpnService;
 import ru.llazyrin.goblinvpn.service.VpnState;
@@ -229,6 +230,12 @@ public class AppTelemetryClient {
                     conn.setDoOutput(true);
                     conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                     conn.setRequestProperty("Accept", "application/json");
+                    conn.setRequestProperty("X-App-Platform", "android");
+                    conn.setRequestProperty("X-App-Version-Code", String.valueOf(AppUpdateManager.getAppVersionCode(currentContext)));
+                    String bearer = AppAuthManager.getAuthToken(currentContext);
+                    if (bearer != null && !bearer.isEmpty()) {
+                        conn.setRequestProperty("Authorization", "Bearer " + bearer);
+                    }
                     conn.setFixedLengthStreamingMode(postData.length);
 
                     try (OutputStream os = conn.getOutputStream()) {
@@ -249,6 +256,9 @@ public class AppTelemetryClient {
                             String respStr = sb.toString();
                             if (!respStr.isEmpty()) {
                                 JSONObject respJson = new JSONObject(respStr);
+                                if (respJson.optBoolean("is_banned", false)) {
+                                    AppAuthManager.markBannedLocally(currentContext, respJson.optString("ban_reason", ""));
+                                }
                                 if (respJson.has("logging_enabled")) {
                                     boolean enabled = respJson.optBoolean("logging_enabled", false);
                                     setRemoteLoggingEnabled(enabled);

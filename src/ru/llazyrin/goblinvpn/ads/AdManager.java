@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Locale;
 
 import ru.llazyrin.goblinvpn.R;
+import ru.llazyrin.goblinvpn.security.AppAuthManager;
 
 /**
  * Modernized Monetization & Ad Manager for Goblin VPN.
@@ -60,13 +61,17 @@ public class AdManager {
     /** Default duration granted by one rewarded video: 2 hours (in milliseconds) */
     public static final long DEFAULT_BOOST_DURATION_MS = 2 * 60 * 60 * 1000L;
 
-    /** Yandex Mobile Ads demo block ID for rewarded ads */
+    /** Yandex Mobile Ads demo block IDs ready for production substitution */
     public static final String DEFAULT_YANDEX_BLOCK_ID = "demo-rewarded-yandex";
+    public static final String YANDEX_LAUNCH_INTERSTITIAL_BLOCK_ID = "demo-interstitial-yandex";
+    public static final String YANDEX_CONNECT_INTERSTITIAL_BLOCK_ID = "demo-interstitial-yandex";
 
     private static AdManager instance;
 
     private boolean isTestMode = true;
     private String yandexBlockId = DEFAULT_YANDEX_BLOCK_ID;
+    private long lastLaunchAdShownMs = 0L;
+    private static final long LAUNCH_AD_COOLDOWN_MS = 15L * 60L * 1000L;
 
     public interface VipBoostListener {
         void onVipBoostStateChanged(boolean isActive, long remainingMillis);
@@ -300,6 +305,162 @@ public class AdManager {
     // =========================================================================
     // Rewarded Ad Dispatcher (Yandex Mobile Ads / Test Simulator)
     // =========================================================================
+
+    /**
+     * Рекламный хук при запуске приложения (только для Free-аккаунтов; на Premium отключено).
+     */
+    public void showAppLaunchAdIfNeeded(final Activity activity, final AdCallback callback) {
+        if (activity == null || activity.isFinishing()) {
+            if (callback != null) callback.onAdCompleted();
+            return;
+        }
+        if (AppAuthManager.isPremiumActive(activity)) {
+            if (callback != null) callback.onAdCompleted();
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastLaunchAdShownMs < LAUNCH_AD_COOLDOWN_MS) {
+            if (callback != null) callback.onAdCompleted();
+            return;
+        }
+        lastLaunchAdShownMs = now;
+        showFreeTierAd(activity, YANDEX_LAUNCH_INTERSTITIAL_BLOCK_ID,
+                "Бесплатный доступ llazyrinVPN",
+                "Отключите рекламу и лимит 3 часа в личном кабинете на llazyrin.online",
+                callback);
+    }
+
+    /**
+     * Рекламный хук перед подключением VPN (только для Free-аккаунтов; на Premium отключено).
+     */
+    public void showPreConnectAdIfNeeded(final Activity activity, final AdCallback callback) {
+        if (activity == null || activity.isFinishing()) {
+            if (callback != null) callback.onAdFailed("Invalid activity");
+            return;
+        }
+        if (AppAuthManager.isPremiumActive(activity)) {
+            if (callback != null) callback.onAdCompleted();
+            return;
+        }
+        showFreeTierAd(activity, YANDEX_CONNECT_INTERSTITIAL_BLOCK_ID,
+                "Запуск бесплатной сессии (3 часа)",
+                "После 3 часов работы VPN отключится. В Premium реклама и таймер отключены.",
+                callback);
+    }
+
+    private void showFreeTierAd(final Activity activity, final String blockId,
+                                final String title, final String subtitle, final AdCallback callback) {
+        if (!isTestMode && tryShowYandexInterstitialAd(activity, blockId, callback)) {
+            return;
+        }
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (activity.isFinishing()) return;
+                LayoutInflater inflater = LayoutInflater.from(activity);
+                View dialogView = inflater.inflate(R.layout.dialog_ad, null);
+
+                final TextView tvTimer = dialogView.findViewById(R.id.tvAdTimer);
+                final TextView tvStatus = dialogView.findViewById(R.id.tvAdStatus);
+                final Button btnAction = dialogView.findViewById(R.id.btnSimulateAdAction);
+                final TextView btnSkip = dialogView.findViewById(R.id.btnSkipAd);
+
+                AlertDialog.Builder builder = new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar);
+                builder.setView(dialogView);
+                builder.setCancelable(false);
+
+                final AlertDialog dialog = builder.create();
+                if (dialog.getWindow() != null) {
+                    dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                    dialog.getWindow().requestFeature(Window.FEATURE_NO_TITLE);
+                }
+                dialog.show();
+
+                btnAction.setEnabled(false);
+                btnAction.setAlpha(0.45f);
+                tvStatus.setText(title + "\n" + subtitle);
+                btnAction.setText("Подождите 3 сек…");
+
+                final CountDownTimer timer = new CountDownTimer(3000, 1000) {
+                    @Override
+                    public void onTick(long ms) {
+                        int sec = (int) (ms / 1000) + 1;
+                        tvTimer.setText(String.valueOf(sec));
+                        btnAction.setText("Продолжить через " + sec + " сек…");
+                    }
+
+                    @Override
+                    public void onFinish() {
+                        tvTimer.setText("✓");
+                        btnAction.setEnabled(true);
+                        btnAction.setAlpha(1.0f);
+                        btnAction.setText("Продолжить →");
+                    }
+                };
+                timer.start();
+
+                btnSkip.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        timer.cancel();
+                        dialog.dismiss();
+                        if (callback != null) callback.onAdSkipped();
+                    }
+                });
+
+                btnAction.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        dialog.dismiss();
+                        if (callback != null) callback.onAdCompleted();
+                    }
+                });
+            }
+        });
+    }
+
+    /**
+     * Yandex Mobile Ads Interstitial hook via reflection (drops cleanly onto InterstitialAdLoader).
+     */
+    private boolean tryShowYandexInterstitialAd(final Activity activity, final String blockId, final AdCallback callback) {
+        try {
+            Class<?> loaderClass = Class.forName("com.yandex.mobile.ads.interstitial.InterstitialAdLoader");
+            Class<?> configClass = Class.forName("com.yandex.mobile.ads.common.AdRequestConfiguration");
+            Class<?> builderClass = Class.forName("com.yandex.mobile.ads.common.AdRequestConfiguration$Builder");
+            Class<?> loadListenerClass = Class.forName("com.yandex.mobile.ads.interstitial.InterstitialAdLoadListener");
+            final Class<?> eventListenerClass = Class.forName("com.yandex.mobile.ads.interstitial.InterstitialAdEventListener");
+
+            Object cfg = builderClass.getMethod("build").invoke(builderClass.getConstructor(String.class).newInstance(blockId));
+            Object loader = loaderClass.getConstructor(Context.class).newInstance(activity);
+            Object loadListener = Proxy.newProxyInstance(activity.getClassLoader(), new Class<?>[]{loadListenerClass},
+                    new InvocationHandler() {
+                        @Override public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                            if ("onAdLoaded".equals(method.getName()) && args != null && args.length > 0) {
+                                Object ad = args[0];
+                                Object evListener = Proxy.newProxyInstance(activity.getClassLoader(), new Class<?>[]{eventListenerClass},
+                                        new InvocationHandler() {
+                                            @Override public Object invoke(Object p, Method m, Object[] a) {
+                                                if ("onAdDismissed".equals(m.getName()) && callback != null) callback.onAdCompleted();
+                                                else if ("onAdFailedToShow".equals(m.getName()) && callback != null) callback.onAdFailed("Interstitial show error");
+                                                return null;
+                                            }
+                                        });
+                                ad.getClass().getMethod("setAdEventListener", eventListenerClass).invoke(ad, evListener);
+                                ad.getClass().getMethod("show", Activity.class).invoke(ad, activity);
+                            } else if ("onAdFailedToLoad".equals(method.getName()) && callback != null) {
+                                callback.onAdFailed("Interstitial load error");
+                            }
+                            return null;
+                        }
+                    });
+            loaderClass.getMethod("setAdLoadListener", loadListenerClass).invoke(loader, loadListener);
+            loaderClass.getMethod("loadAd", configClass).invoke(loader, cfg);
+            return true;
+        } catch (ClassNotFoundException e) {
+            return false;
+        } catch (Throwable t) {
+            Log.w(TAG, "Yandex Interstitial invoke failed: " + t.getMessage());
+            return false;
+        }
+    }
 
     /**
      * Requests and shows a Rewarded Video Ad.

@@ -3,7 +3,11 @@
     android:id="@+id/layoutAuthGatekeeperRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#0D1117">
+    android:background="#080C09">
+
+    <ru.llazyrin.goblinvpn.ui.StarfieldView
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
 
     <ScrollView
         android:layout_width="match_parent"
@@ -17,245 +21,467 @@
             android:layout_height="wrap_content"
             android:gravity="center"
             android:orientation="vertical"
-            android:paddingStart="20dp"
+            android:paddingStart="18dp"
             android:paddingTop="36dp"
-            android:paddingEnd="20dp"
+            android:paddingEnd="18dp"
             android:paddingBottom="36dp">
 
-            <!-- Card Obsidian Frosted Container -->
             <LinearLayout
                 android:id="@+id/cardAuthGatekeeperContainer"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:background="@drawable/bg_auth_gatekeeper_card"
                 android:orientation="vertical"
-                android:paddingStart="22dp"
-                android:paddingTop="26dp"
-                android:paddingEnd="22dp"
-                android:paddingBottom="26dp">
+                android:paddingStart="20dp"
+                android:paddingTop="24dp"
+                android:paddingEnd="20dp"
+                android:paddingBottom="24dp">
 
-                <!-- Glowing Lock Capsule -->
+                <!-- Header Brand Icon -->
                 <FrameLayout
-                    android:layout_width="68dp"
-                    android:layout_height="68dp"
+                    android:id="@+id/frameAuthIcon"
+                    android:layout_width="64dp"
+                    android:layout_height="64dp"
                     android:layout_gravity="center_horizontal"
                     android:background="@drawable/bg_lock_capsule">
 
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
+                    <ImageView
+                        android:layout_width="36dp"
+                        android:layout_height="36dp"
                         android:layout_gravity="center"
-                        android:text="🔒"
-                        android:textSize="30sp" />
+                        android:contentDescription="@string/app_name"
+                        android:src="@drawable/ic_goblin_head" />
                 </FrameLayout>
 
-                <!-- Title: Авторизация -->
                 <TextView
-                    android:id="@+id/tvGatekeeperTitle"
+                    android:id="@+id/tvAuthTitle"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="16dp"
-                    android:text="Авторизация"
-                    android:textColor="#FFFFFF"
-                    android:textSize="20sp"
+                    android:layout_marginTop="14dp"
+                    android:text="llazyrinVPN"
+                    android:textColor="#F8FAFC"
+                    android:textSize="21sp"
                     android:textStyle="bold" />
 
-                <!-- Body text: Подписка на @llazyrin -->
                 <TextView
-                    android:id="@+id/tvGatekeeperBody"
+                    android:id="@+id/tvAuthSubtitle"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
+                    android:layout_marginTop="4dp"
                     android:gravity="center"
-                    android:lineSpacingExtra="3dp"
-                    android:text="Для полноценного использования приложения необходимо подписаться на наш ТГ-канал @llazyrin"
+                    android:text="Войдите или создайте аккаунт по почте"
                     android:textColor="#94A3B8"
-                    android:textSize="14sp" />
+                    android:textSize="13sp" />
 
-                <!-- Mandatory Privacy Consent Checkbox -->
-                <LinearLayout
-                    android:id="@+id/layoutGatekeeperPrivacy"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="20dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <CheckBox
-                        android:id="@+id/cbGatekeeperPrivacy"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:checked="false" />
-
-                    <TextView
-                        android:id="@+id/tvGatekeeperPrivacyLink"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="6dp"
-                        android:clickable="true"
-                        android:focusable="true"
-                        android:text="Согласен с правилами конфиденциальности"
-                        android:textColor="#10B981"
-                        android:textSize="13sp" />
-                </LinearLayout>
-
-                <!-- Action Button 1: Подписаться на канал -->
-                <FrameLayout
-                    android:id="@+id/btnGatekeeperSubscribe"
-                    android:layout_width="match_parent"
-                    android:layout_height="48dp"
-                    android:layout_marginTop="18dp"
-                    android:background="@drawable/bg_btn_emerald_gradient"
-                    android:clickable="true"
-                    android:focusable="true">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_gravity="center"
-                        android:text="✈  Подписаться на канал"
-                        android:textColor="#FFFFFF"
-                        android:textSize="15sp"
-                        android:textStyle="bold" />
-                </FrameLayout>
-
-                <!-- Action Button 2: Я подписался -->
-                <FrameLayout
-                    android:id="@+id/btnGatekeeperCheckSub"
-                    android:layout_width="match_parent"
-                    android:layout_height="48dp"
-                    android:layout_marginTop="10dp"
-                    android:background="@drawable/bg_btn_gatekeeper_frosted"
-                    android:clickable="true"
-                    android:focusable="true">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_gravity="center"
-                        android:text="Я подписался"
-                        android:textColor="#10B981"
-                        android:textSize="15sp"
-                        android:textStyle="bold" />
-                </FrameLayout>
-
-                <!-- Feedback / Status message -->
+                <!-- Status / Error Message Banner -->
                 <TextView
-                    android:id="@+id/tvGatekeeperStatus"
+                    android:id="@+id/tvAuthStatus"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
+                    android:layout_marginTop="12dp"
+                    android:background="#26EF4444"
                     android:gravity="center"
-                    android:textColor="#EF4444"
-                    android:textSize="13sp"
+                    android:padding="10dp"
+                    android:textColor="#FCA5A5"
+                    android:textSize="12.5sp"
                     android:visibility="gone" />
 
-                <!-- Emergency 5-Minute Telegram Access Section -->
+                <!-- PANEL 1: LOGIN & REGISTER -->
                 <LinearLayout
-                    android:id="@+id/cardGatekeeperEmergency"
+                    android:id="@+id/panelAuthForms"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="20dp"
-                    android:background="@drawable/bg_auth_emergency_card"
-                    android:orientation="vertical"
-                    android:paddingStart="16dp"
-                    android:paddingTop="16dp"
-                    android:paddingEnd="16dp"
-                    android:paddingBottom="16dp">
+                    android:layout_marginTop="16dp"
+                    android:orientation="vertical">
 
+                    <!-- Mode Switcher (Вход / Регистрация) -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:background="@drawable/bg_m3_segmented_flat"
+                        android:orientation="horizontal"
+                        android:padding="4dp">
+
+                        <TextView
+                            android:id="@+id/tabAuthLogin"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_m3_segment_active"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:text="Вход"
+                            android:textColor="#34D399"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tabAuthRegister"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_weight="1"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:text="Регистрация"
+                            android:textColor="#94A3B8"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <!-- Email Field -->
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="⚡ Экстренный доступ в Telegram (5 минут)"
-                        android:textColor="#F8FAFC"
-                        android:textSize="14sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="3dp"
-                        android:text="Временный туннель для входа в Telegram и оформления подписки"
+                        android:layout_marginTop="14dp"
+                        android:text="Электронная почта"
                         android:textColor="#94A3B8"
                         android:textSize="12sp" />
 
-                    <!-- Community Server Selector Header -->
+                    <EditText
+                        android:id="@+id/etAuthEmail"
+                        android:layout_width="match_parent"
+                        android:layout_height="46dp"
+                        android:layout_marginTop="5dp"
+                        android:background="@drawable/bg_m3_input_flat"
+                        android:hint="you@example.com"
+                        android:inputType="textEmailAddress"
+                        android:paddingStart="14dp"
+                        android:paddingEnd="14dp"
+                        android:singleLine="true"
+                        android:textColor="#F8FAFC"
+                        android:textColorHint="#64748B"
+                        android:textSize="14.5sp" />
+
+                    <!-- Password Field -->
                     <TextView
-                        android:id="@+id/tvGatekeeperCommunityHeader"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="12dp"
-                        android:text="Лучшее от сообщества:"
-                        android:textColor="#7A8C7D"
+                        android:text="Пароль"
+                        android:textColor="#94A3B8"
                         android:textSize="12sp" />
 
-                    <!-- Horizontal Server Selector Row -->
-                    <HorizontalScrollView
+                    <EditText
+                        android:id="@+id/etAuthPassword"
+                        android:layout_width="match_parent"
+                        android:layout_height="46dp"
+                        android:layout_marginTop="5dp"
+                        android:background="@drawable/bg_m3_input_flat"
+                        android:hint="Минимум 8 символов"
+                        android:inputType="textPassword"
+                        android:paddingStart="14dp"
+                        android:paddingEnd="14dp"
+                        android:singleLine="true"
+                        android:textColor="#F8FAFC"
+                        android:textColorHint="#64748B"
+                        android:textSize="14.5sp" />
+
+                    <!-- Register-only extra fields -->
+                    <LinearLayout
+                        android:id="@+id/layoutRegisterExtra"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="6dp"
-                        android:overScrollMode="never"
-                        android:scrollbars="none">
+                        android:orientation="vertical"
+                        android:visibility="gone">
 
-                        <LinearLayout
-                            android:id="@+id/layoutGatekeeperServerChips"
+                        <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal" />
-                    </HorizontalScrollView>
+                            android:layout_marginTop="12dp"
+                            android:text="Повторите пароль"
+                            android:textColor="#94A3B8"
+                            android:textSize="12sp" />
 
-                    <!-- Timer + Emergency Connect Action Row -->
-                    <LinearLayout
+                        <EditText
+                            android:id="@+id/etAuthConfirmPassword"
+                            android:layout_width="match_parent"
+                            android:layout_height="46dp"
+                            android:layout_marginTop="5dp"
+                            android:background="@drawable/bg_m3_input_flat"
+                            android:hint="Повторите пароль"
+                            android:inputType="textPassword"
+                            android:paddingStart="14dp"
+                            android:paddingEnd="14dp"
+                            android:singleLine="true"
+                            android:textColor="#F8FAFC"
+                            android:textColorHint="#64748B"
+                            android:textSize="14.5sp" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:text="Реферальный код друга (необязательно)"
+                            android:textColor="#94A3B8"
+                            android:textSize="12sp" />
+
+                        <EditText
+                            android:id="@+id/etAuthReferralCode"
+                            android:layout_width="match_parent"
+                            android:layout_height="44dp"
+                            android:layout_marginTop="5dp"
+                            android:background="@drawable/bg_m3_input_flat"
+                            android:hint="Например: k7m9p2x4q"
+                            android:inputType="text"
+                            android:paddingStart="14dp"
+                            android:paddingEnd="14dp"
+                            android:singleLine="true"
+                            android:textColor="#34D399"
+                            android:textColorHint="#64748B"
+                            android:textSize="14sp" />
+
+                        <!-- Checkbox 1: Privacy Policy (Required) -->
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="14dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <CheckBox
+                                android:id="@+id/cbRegPrivacy"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:button="@drawable/ic_checkbox_brand_selector"
+                                android:checked="false" />
+
+                            <TextView
+                                android:id="@+id/tvRegPrivacyLabel"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="10dp"
+                                android:layout_weight="1"
+                                android:clickable="true"
+                                android:focusable="true"
+                                android:text="Принимаю политику конфиденциальности (нажмите для чтения)"
+                                android:textColor="#CBD5E1"
+                                android:textSize="12.5sp" />
+                        </LinearLayout>
+
+                        <!-- Checkbox 2: Marketing Consent -->
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <CheckBox
+                                android:id="@+id/cbRegMarketing"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:button="@drawable/ic_checkbox_brand_selector"
+                                android:checked="false" />
+
+                            <TextView
+                                android:id="@+id/tvRegMarketingLabel"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="10dp"
+                                android:layout_weight="1"
+                                android:text="Разрешаю получать рекламную рассылку"
+                                android:textColor="#CBD5E1"
+                                android:textSize="12.5sp" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/tvForgotPasswordLink"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="end"
+                        android:layout_marginTop="10dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:text="Забыли пароль?"
+                        android:textColor="#94A3B8"
+                        android:textSize="12.5sp" />
+
+                    <FrameLayout
+                        android:id="@+id/btnAuthPrimarySubmit"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:layout_marginTop="16dp"
+                        android:background="@drawable/bg_btn_emerald_gradient"
+                        android:clickable="true"
+                        android:focusable="true">
+
+                        <TextView
+                            android:id="@+id/tvAuthSubmitText"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center"
+                            android:text="Войти в аккаунт"
+                            android:textColor="#052A15"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+                    </FrameLayout>
+                </LinearLayout>
+
+                <!-- PANEL 2: EMAIL VERIFICATION WAITING SCREEN -->
+                <LinearLayout
+                    android:id="@+id/panelVerifyEmail"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/tvVerifyDesc"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="14dp"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
+                        android:gravity="center"
+                        android:lineSpacingExtra="3dp"
+                        android:text="На вашу почту отправлена ссылка подтверждения. Перейдите по ней (откроется личный кабинет llazyrin.online), затем нажмите кнопку ниже."
+                        android:textColor="#CBD5E1"
+                        android:textSize="13.5sp" />
 
-                        <!-- Timer Monospace Display -->
-                        <FrameLayout
+                    <FrameLayout
+                        android:id="@+id/btnVerifyCheck"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:layout_marginTop="18dp"
+                        android:background="@drawable/bg_btn_emerald_gradient"
+                        android:clickable="true"
+                        android:focusable="true">
+
+                        <TextView
                             android:layout_width="wrap_content"
-                            android:layout_height="44dp"
-                            android:background="@drawable/bg_gatekeeper_timer_badge"
-                            android:paddingStart="12dp"
-                            android:paddingEnd="12dp">
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center"
+                            android:text="✓ Я подтвердил почту — войти"
+                            android:textColor="#052A15"
+                            android:textSize="14.5sp"
+                            android:textStyle="bold" />
+                    </FrameLayout>
 
-                            <TextView
-                                android:id="@+id/tvGatekeeperTimer"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:layout_gravity="center"
-                                android:text="05:00"
-                                android:textColor="#10B981"
-                                android:textSize="20sp"
-                                android:textStyle="bold"
-                                android:typeface="monospace" />
-                        </FrameLayout>
+                    <FrameLayout
+                        android:id="@+id/btnVerifyResend"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:layout_marginTop="10dp"
+                        android:background="@drawable/bg_btn_gatekeeper_frosted"
+                        android:clickable="true"
+                        android:focusable="true">
 
-                        <!-- Start 5 Min / Extend button -->
-                        <FrameLayout
-                            android:id="@+id/btnGatekeeperEmergencyVpn"
-                            android:layout_width="0dp"
-                            android:layout_height="44dp"
-                            android:layout_marginStart="10dp"
-                            android:layout_weight="1"
-                            android:background="@drawable/bg_btn_emerald_gradient"
-                            android:clickable="true"
-                            android:focusable="true">
+                        <TextView
+                            android:id="@+id/tvVerifyResendText"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center"
+                            android:text="Отправить письмо повторно"
+                            android:textColor="#34D399"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold" />
+                    </FrameLayout>
 
-                            <TextView
-                                android:id="@+id/tvGatekeeperEmergencyBtnText"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:layout_gravity="center"
-                                android:text="Запустить 5 мин"
-                                android:textColor="#FFFFFF"
-                                android:textSize="14sp"
-                                android:textStyle="bold" />
-                        </FrameLayout>
-                    </LinearLayout>
+                    <TextView
+                        android:id="@+id/btnVerifyBackToAuth"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:padding="8dp"
+                        android:text="← Вернуться ко входу / другой email"
+                        android:textColor="#94A3B8"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <!-- PANEL 3: MAX 3 DEVICES LIMIT SWAP -->
+                <LinearLayout
+                    android:id="@+id/panelDeviceLimit"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center"
+                        android:text="На аккаунте уже активно 3 устройства. Выберите устройство, чтобы отвязать его и войти на текущем:"
+                        android:textColor="#CBD5E1"
+                        android:textSize="13.5sp" />
+
+                    <LinearLayout
+                        android:id="@+id/layoutSwapDeviceList"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:orientation="vertical" />
+
+                    <TextView
+                        android:id="@+id/btnSwapCancel"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:padding="8dp"
+                        android:text="← Отмена"
+                        android:textColor="#94A3B8"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <!-- PANEL 4: BANNED LOCK SCREEN -->
+                <LinearLayout
+                    android:id="@+id/panelBanned"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/tvBannedReason"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="#26EF4444"
+                        android:gravity="center"
+                        android:padding="14dp"
+                        android:text="Доступ к приложению полностью заблокирован администратором."
+                        android:textColor="#FCA5A5"
+                        android:textSize="14sp" />
+
+                    <FrameLayout
+                        android:id="@+id/btnBannedSupport"
+                        android:layout_width="match_parent"
+                        android:layout_height="46dp"
+                        android:layout_marginTop="14dp"
+                        android:background="@drawable/bg_btn_gatekeeper_frosted"
+                        android:clickable="true"
+                        android:focusable="true">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center"
+                            android:text="Связаться с поддержкой (@llazyrin)"
+                            android:textColor="#34D399"
+                            android:textSize="14sp"
+                            android:textStyle="bold" />
+                    </FrameLayout>
+
+                    <TextView
+                        android:id="@+id/btnBannedLogout"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:padding="8dp"
+                        android:text="Выйти из заблокированного аккаунта"
+                        android:textColor="#94A3B8"
+                        android:textSize="12.5sp" />
                 </LinearLayout>
 
             </LinearLayout>

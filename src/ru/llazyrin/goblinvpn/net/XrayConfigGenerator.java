@@ -284,6 +284,25 @@ public class XrayConfigGenerator {
             routing.put("domainStrategy", "AsIs");
             JSONArray rules = new JSONArray();
 
+            // Permanent direct route for llazyrin.online (cabinet, API & updates work even while VPN is active)
+            JSONObject ownSiteDomainRule = new JSONObject();
+            ownSiteDomainRule.put("type", "field");
+            ownSiteDomainRule.put("outboundTag", "direct");
+            JSONArray ownDomains = new JSONArray();
+            ownDomains.put("domain:llazyrin.online");
+            ownDomains.put("full:llazyrin.online");
+            ownDomains.put("full:cdn.llazyrin.online");
+            ownSiteDomainRule.put("domain", ownDomains);
+            rules.put(ownSiteDomainRule);
+
+            JSONObject ownSiteIpRule = new JSONObject();
+            ownSiteIpRule.put("type", "field");
+            ownSiteIpRule.put("outboundTag", "direct");
+            JSONArray ownIps = new JSONArray();
+            ownIps.put("193.233.199.233/32");
+            ownSiteIpRule.put("ip", ownIps);
+            rules.put(ownSiteIpRule);
+
             // Bypass private / LAN
             JSONObject privateRule = new JSONObject();
             privateRule.put("type", "field");

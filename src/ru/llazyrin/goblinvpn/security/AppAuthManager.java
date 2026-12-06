@@ -1,0 +1,628 @@
+package ru.llazyrin.goblinvpn.security;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.util.Base64;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import javax.net.ssl.HttpsURLConnection;
+
+import ru.llazyrin.goblinvpn.net.AppUpdateManager;
+import ru.llazyrin.goblinvpn.service.AppLogger;
+
+/**
+ * AppAuthManager — Центральный клиент аккаунта, RSA-подписанной подписки,
+ * защиты от подделки APK и управления лимитом устройств (до 3-х на аккаунт).
+ */
+public class AppAuthManager {
+    private static final String TAG = "AppAuthManager";
+    private static final String BASE_API = "https://llazyrin.online/api/app";
+    private static final String PREF_NAME = "goblin_account_vault";
+
+    private static final String KEY_TOKEN = "jwt_token";
+    private static final String KEY_ACCOUNT_ID = "account_id";
+    private static final String KEY_EMAIL = "email";
+    private static final String KEY_EMAIL_VERIFIED = "email_verified";
+    private static final String KEY_REF_CODE = "referral_code";
+    private static final String KEY_REF_URL = "referral_url";
+    private static final String KEY_ENT_JSON = "entitlement_json";
+    private static final String KEY_ENT_SIG = "entitlement_signature";
+    private static final String KEY_IS_BANNED = "is_banned";
+    private static final String KEY_BAN_REASON = "ban_reason";
+    private static final String KEY_PREM_HUMAN = "premium_until_human";
+    private static final String KEY_DEVICES_JSON = "devices_json";
+    private static final String KEY_REF_STATS_JSON = "referral_stats_json";
+    private static final String KEY_DEVICE_ID = "stable_device_id";
+    private static final String KEY_PENDING_EMAIL = "pending_verify_email";
+    private static final String KEY_BONUS_DAYS = "days_per_paid_referral";
+
+    public static final String OFFICIAL_CERT_SHA256 =
+            "04f156e07d3e025be7f6ee0993646b18f85bb6c6736cbbe424af6ba223f968cb";
+
+    public static final String ENTITLEMENT_PUBLIC_KEY_PEM =
+            "-----BEGIN PUBLIC KEY-----\n" +
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw58qX8K2kpG29WNibXaV\n" +
+            "6NmB5HtI6OiPKowt4fXmMmyPsa7ADAt2LjOCSVAhA5yb9c86VPXstzcncZEetrbq\n" +
+            "NiaOlGAWhTVjmBv1FbKmCzbSXbngVxurCN4VbhIOyvVCsM0LjnJvZmS7t0USHZ+m\n" +
+            "oYrfnLZz+fFmFONpYYZBW4nGdPKw+rg72SUemrwqXGjmfwUoxoAizPFtMjcS7hwg\n" +
+            "I19490bKCsCZVvycoAwbmvuwjG1Q/W7NnwKOP3xFKWyBLy5OnjsONgSOlIsUDwIH\n" +
+            "repa0MSGmMC2e4ZRL/wGwb+6jhHNcgKke0jj2bE9yf7a23bdSlzCElYXfO58GihP\n" +
+            "EQIDAQAB\n" +
+            "-----END PUBLIC KEY-----";
+
+    public static final long FREE_SESSION_LIMIT_MS = 3L * 3600L * 1000L; // 3 hours
+
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final ExecutorService EXEC = Executors.newCachedThreadPool();
+
+    public static class AuthResult {
+        public boolean ok;
+        public int httpCode;
+        public String errorCode = "";
+        public String message = "";
+        public boolean requiresVerification;
+        public boolean isBanned;
+        public String banReason = "";
+        public boolean isPremium;
+        public boolean adsEnabled = true;
+        public long maxSessionSec = 10800L;
+        public String swapToken = "";
+        public JSONArray devices;
+    }
+
+    public interface AuthCallback {
+        void onResult(AuthResult result);
+    }
+
+    private static SharedPreferences prefs(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static synchronized String getDeviceId(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        String existing = sp.getString(KEY_DEVICE_ID, "");
+        if (existing != null && !existing.isEmpty()) {
+            return existing;
+        }
+        String raw = "";
+        try {
+            String aid = Settings.Secure.getString(ctx.getContentResolver(), Settings.Secure.ANDROID_ID);
+            raw = (aid != null ? aid : "") + ":" + Build.MODEL + ":" + UUID.randomUUID().toString();
+        } catch (Exception e) {
+            raw = UUID.randomUUID().toString();
+        }
+        String hashed = "and-" + sha256Hex(raw).substring(0, 24);
+        sp.edit().putString(KEY_DEVICE_ID, hashed).apply();
+        return hashed;
+    }
+
+    public static boolean isApkSignatureValid(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            String pkg = ctx.getPackageName();
+            byte[] certBytes = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageInfo pi = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES);
+                if (pi.signingInfo != null) {
+                    Signature[] sigs = pi.signingInfo.hasMultipleSigners()
+                            ? pi.signingInfo.getApkContentsSigners()
+                            : pi.signingInfo.getSigningCertificateHistory();
+                    if (sigs != null && sigs.length > 0) {
+                        certBytes = sigs[0].toByteArray();
+                    }
+                }
+            } else {
+                PackageInfo pi = pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES);
+                if (pi.signatures != null && pi.signatures.length > 0) {
+                    certBytes = pi.signatures[0].toByteArray();
+                }
+            }
+            if (certBytes == null) return false;
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(certBytes);
+            StringBuilder sb = new StringBuilder();
+            for (byte b : digest) sb.append(String.format("%02x", b));
+            return OFFICIAL_CERT_SHA256.equalsIgnoreCase(sb.toString());
+        } catch (Throwable t) {
+            AppLogger.w(TAG, "Signature verification error: " + t.getMessage());
+            return false;
+        }
+    }
+
+    public static boolean verifyEntitlementSignature(String payloadJson, String sigB64) {
+        if (payloadJson == null || payloadJson.isEmpty() || sigB64 == null || sigB64.isEmpty()) {
+            return false;
+        }
+        try {
+            String pem = ENTITLEMENT_PUBLIC_KEY_PEM
+                    .replace("-----BEGIN PUBLIC KEY-----", "")
+                    .replace("-----END PUBLIC KEY-----", "")
+                    .replaceAll("\\s+", "");
+            byte[] keyBytes = Base64.decode(pem, Base64.DEFAULT);
+            PublicKey pub = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(keyBytes));
+            java.security.Signature sig = java.security.Signature.getInstance("SHA256withRSA");
+            sig.initVerify(pub);
+            sig.update(payloadJson.getBytes(StandardCharsets.UTF_8));
+            return sig.verify(Base64.decode(sigB64, Base64.DEFAULT));
+        } catch (Throwable t) {
+            AppLogger.e(TAG, "RSA entitlement check failed: " + t.getMessage());
+            return false;
+        }
+    }
+
+    public static JSONObject getVerifiedEntitlement(Context ctx) {
+        if (ctx == null) return null;
+        if (!isApkSignatureValid(ctx)) {
+            AppLogger.e(TAG, "APK tamper detected: invalid signing certificate!");
+            return null;
+        }
+        SharedPreferences sp = prefs(ctx);
+        String jsonStr = sp.getString(KEY_ENT_JSON, "");
+        String sigStr = sp.getString(KEY_ENT_SIG, "");
+        if (!verifyEntitlementSignature(jsonStr, sigStr)) {
+            return null;
+        }
+        try {
+            JSONObject obj = new JSONObject(jsonStr);
+            int expectedUid = sp.getInt(KEY_ACCOUNT_ID, 0);
+            String expectedDid = getDeviceId(ctx);
+            if (obj.optInt("uid", -1) != expectedUid) return null;
+            if (!expectedDid.equals(obj.optString("did", ""))) return null;
+            long expSec = obj.optLong("exp", 0L);
+            if (expSec > 0 && (System.currentTimeMillis() / 1000L) > expSec) {
+                return null;
+            }
+            return obj;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static boolean isLoggedInAndVerified(Context ctx) {
+        if (ctx == null) return false;
+        SharedPreferences sp = prefs(ctx);
+        String tok = sp.getString(KEY_TOKEN, "");
+        boolean verified = sp.getBoolean(KEY_EMAIL_VERIFIED, false);
+        return tok != null && !tok.isEmpty() && verified;
+    }
+
+    public static boolean isAccountBanned(Context ctx) {
+        if (ctx == null) return false;
+        if (prefs(ctx).getBoolean(KEY_IS_BANNED, false)) return true;
+        JSONObject ent = getVerifiedEntitlement(ctx);
+        return ent != null && ent.optInt("ban", 0) == 1;
+    }
+
+    public static String getBanReason(Context ctx) {
+        return prefs(ctx).getString(KEY_BAN_REASON, "Нарушение правил сервиса");
+    }
+
+    public static boolean isPremiumActive(Context ctx) {
+        JSONObject ent = getVerifiedEntitlement(ctx);
+        if (ent == null) return false;
+        if (ent.optInt("ban", 0) == 1 || ent.optInt("ev", 0) != 1) return false;
+        return ent.optInt("prem", 0) == 1;
+    }
+
+    public static long getMaxSessionLimitMs(Context ctx) {
+        return isPremiumActive(ctx) ? 0L : FREE_SESSION_LIMIT_MS;
+    }
+
+    public static boolean shouldShowAds(Context ctx) {
+        return !isPremiumActive(ctx);
+    }
+
+    public static int getAccountId(Context ctx) { return prefs(ctx).getInt(KEY_ACCOUNT_ID, 0); }
+    public static String getEmail(Context ctx) { return prefs(ctx).getString(KEY_EMAIL, ""); }
+    public static String getPendingVerifyEmail(Context ctx) { return prefs(ctx).getString(KEY_PENDING_EMAIL, ""); }
+    public static void setPendingVerifyEmail(Context ctx, String email) { prefs(ctx).edit().putString(KEY_PENDING_EMAIL, email != null ? email : "").apply(); }
+    public static String getAuthToken(Context ctx) { return prefs(ctx).getString(KEY_TOKEN, ""); }
+    public static String getReferralCode(Context ctx) { return prefs(ctx).getString(KEY_REF_CODE, ""); }
+    public static String getReferralUrl(Context ctx) { return prefs(ctx).getString(KEY_REF_URL, ""); }
+    public static String getPremiumUntilHuman(Context ctx) { return prefs(ctx).getString(KEY_PREM_HUMAN, ""); }
+    public static int getBonusDaysPerReferral(Context ctx) { return prefs(ctx).getInt(KEY_BONUS_DAYS, 7); }
+
+    public static List<String> getDevicesSummary(Context ctx) {
+        List<String> list = new ArrayList<>();
+        try {
+            JSONArray arr = new JSONArray(prefs(ctx).getString(KEY_DEVICES_JSON, "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                list.add("Слот #" + o.optInt("slot_index", i + 1) + ": " + o.optString("device_model", "Android"));
+            }
+        } catch (Exception ignored) {}
+        return list;
+    }
+
+    public static String getDevicesJson(Context ctx) {
+        return prefs(ctx).getString(KEY_DEVICES_JSON, "[]");
+    }
+
+    public static JSONObject getReferralStats(Context ctx) {
+        try {
+            return new JSONObject(prefs(ctx).getString(KEY_REF_STATS_JSON, "{}"));
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    public static void logout(Context ctx) {
+        if (ctx == null) return;
+        final String tok = getAuthToken(ctx);
+        prefs(ctx).edit()
+                .remove(KEY_TOKEN)
+                .remove(KEY_ACCOUNT_ID)
+                .remove(KEY_EMAIL)
+                .remove(KEY_EMAIL_VERIFIED)
+                .remove(KEY_REF_CODE)
+                .remove(KEY_REF_URL)
+                .remove(KEY_ENT_JSON)
+                .remove(KEY_ENT_SIG)
+                .remove(KEY_IS_BANNED)
+                .remove(KEY_BAN_REASON)
+                .remove(KEY_PREM_HUMAN)
+                .remove(KEY_DEVICES_JSON)
+                .remove(KEY_REF_STATS_JSON)
+                .remove(KEY_PENDING_EMAIL)
+                .apply();
+        if (tok != null && !tok.isEmpty()) {
+            EXEC.execute(new Runnable() {
+                @Override public void run() {
+                    try { postJson(ctx, "/auth/logout", new JSONObject(), tok); } catch (Exception ignored) {}
+                }
+            });
+        }
+    }
+
+    public static void markBannedLocally(Context ctx, String reason) {
+        prefs(ctx).edit()
+                .putBoolean(KEY_IS_BANNED, true)
+                .putString(KEY_BAN_REASON, reason != null && !reason.isEmpty() ? reason : "Доступ закрыт администратором")
+                .remove(KEY_ENT_JSON)
+                .remove(KEY_ENT_SIG)
+                .apply();
+    }
+
+    private static void saveAccountBundle(Context ctx, JSONObject d, String newToken) {
+        SharedPreferences.Editor ed = prefs(ctx).edit();
+        if (newToken != null && !newToken.isEmpty()) ed.putString(KEY_TOKEN, newToken);
+        if (d.has("account_id")) ed.putInt(KEY_ACCOUNT_ID, d.optInt("account_id", 0));
+        if (d.has("email")) ed.putString(KEY_EMAIL, d.optString("email", ""));
+        if (d.has("email_verified")) ed.putBoolean(KEY_EMAIL_VERIFIED, d.optBoolean("email_verified", false));
+        if (d.has("referral_code")) ed.putString(KEY_REF_CODE, d.optString("referral_code", ""));
+        if (d.has("referral_url")) ed.putString(KEY_REF_URL, d.optString("referral_url", ""));
+        if (d.has("entitlement_json")) ed.putString(KEY_ENT_JSON, d.optString("entitlement_json", ""));
+        if (d.has("entitlement_signature")) ed.putString(KEY_ENT_SIG, d.optString("entitlement_signature", ""));
+        ed.putBoolean(KEY_IS_BANNED, d.optBoolean("is_banned", false));
+        ed.putString(KEY_BAN_REASON, d.optString("ban_reason", ""));
+        ed.putString(KEY_PREM_HUMAN, d.optString("premium_until_human", ""));
+        ed.putInt(KEY_BONUS_DAYS, d.optInt("days_per_paid_referral", 7));
+        if (d.optJSONArray("devices") != null) ed.putString(KEY_DEVICES_JSON, d.optJSONArray("devices").toString());
+        if (d.optJSONObject("referral_stats") != null) ed.putString(KEY_REF_STATS_JSON, d.optJSONObject("referral_stats").toString());
+        if (d.optBoolean("email_verified", false)) ed.remove(KEY_PENDING_EMAIL);
+        ed.apply();
+    }
+
+    public static void register(final Context ctx, final String email, final String password, final String confirmPassword,
+                                final String referralCode, final boolean privacyAccepted, final boolean marketingConsent,
+                                final AuthCallback cb) {
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                AuthResult res = new AuthResult();
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("email", email);
+                    body.put("password", password);
+                    body.put("confirm_password", confirmPassword);
+                    body.put("referral_code", referralCode != null ? referralCode : "");
+                    body.put("privacy_accepted", privacyAccepted);
+                    body.put("marketing_consent", marketingConsent);
+                    body.put("device_id", getDeviceId(ctx));
+                    body.put("device_model", Build.MANUFACTURER + " " + Build.MODEL);
+                    body.put("app_version", AppUpdateManager.getAppVersionName(ctx));
+                    body.put("version_code", AppUpdateManager.getAppVersionCode(ctx));
+
+                    JSONObject d = postJson(ctx, "/auth/register", body, null);
+                    res.httpCode = d.optInt("_http", 500);
+                    res.ok = d.optBoolean("ok", false);
+                    res.errorCode = d.optString("error", "");
+                    res.message = d.optString("message", "");
+                    res.requiresVerification = d.optBoolean("requires_verification", res.ok);
+                    if (res.ok) {
+                        setPendingVerifyEmail(ctx, email);
+                    }
+                } catch (Exception e) {
+                    res.ok = false;
+                    res.message = "Ошибка сети: " + e.getMessage();
+                }
+                dispatch(cb, res);
+            }
+        });
+    }
+
+    public static void login(final Context ctx, final String email, final String password, final AuthCallback cb) {
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                AuthResult res = new AuthResult();
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("email", email);
+                    body.put("password", password);
+                    body.put("device_id", getDeviceId(ctx));
+                    body.put("device_model", Build.MANUFACTURER + " " + Build.MODEL);
+                    body.put("app_version", AppUpdateManager.getAppVersionName(ctx));
+                    body.put("version_code", AppUpdateManager.getAppVersionCode(ctx));
+
+                    JSONObject d = postJson(ctx, "/auth/login", body, null);
+                    parseResponseIntoResult(ctx, d, res);
+                    if ("ERR_EMAIL_NOT_VERIFIED".equals(res.errorCode)) {
+                        res.requiresVerification = true;
+                        setPendingVerifyEmail(ctx, email);
+                    }
+                } catch (Exception e) {
+                    res.ok = false;
+                    res.message = "Ошибка сети: " + e.getMessage();
+                }
+                dispatch(cb, res);
+            }
+        });
+    }
+
+    public static void swapDevice(final Context ctx, final String swapToken, final int slotIndex, final String deviceIdToRemove, final AuthCallback cb) {
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                AuthResult res = new AuthResult();
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("swap_token", swapToken);
+                    if (slotIndex > 0) body.put("slot_index", slotIndex);
+                    if (deviceIdToRemove != null && !deviceIdToRemove.isEmpty()) body.put("device_id_to_remove", deviceIdToRemove);
+                    JSONObject d = postJson(ctx, "/auth/swap-device", body, null);
+                    parseResponseIntoResult(ctx, d, res);
+                } catch (Exception e) {
+                    res.ok = false;
+                    res.message = "Ошибка сети: " + e.getMessage();
+                }
+                dispatch(cb, res);
+            }
+        });
+    }
+
+    public static void resendVerification(final Context ctx, final String email, final AuthCallback cb) {
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                AuthResult res = new AuthResult();
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("email", email);
+                    JSONObject d = postJson(ctx, "/auth/resend-verification", body, null);
+                    res.httpCode = d.optInt("_http", 500);
+                    res.ok = d.optBoolean("ok", false);
+                    res.message = d.optString("message", "");
+                } catch (Exception e) {
+                    res.ok = false;
+                    res.message = "Ошибка сети: " + e.getMessage();
+                }
+                dispatch(cb, res);
+            }
+        });
+    }
+
+    public static void forgotPassword(final Context ctx, final String email, final AuthCallback cb) {
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                AuthResult res = new AuthResult();
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("email", email);
+                    JSONObject d = postJson(ctx, "/auth/forgot-password", body, null);
+                    res.httpCode = d.optInt("_http", 500);
+                    res.ok = d.optBoolean("ok", false);
+                    res.message = d.optString("message", "");
+                } catch (Exception e) {
+                    res.ok = false;
+                    res.message = "Ошибка сети: " + e.getMessage();
+                }
+                dispatch(cb, res);
+            }
+        });
+    }
+
+    public static void syncEntitlement(final Context ctx, final AuthCallback cb) {
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                AuthResult res = new AuthResult();
+                try {
+                    String tok = getAuthToken(ctx);
+                    if (tok == null || tok.isEmpty()) {
+                        res.ok = false;
+                        res.errorCode = "ERR_SESSION_INVALID";
+                        dispatch(cb, res);
+                        return;
+                    }
+                    JSONObject d = getJson(ctx, "/account/entitlement", tok);
+                    parseResponseIntoResult(ctx, d, res);
+                } catch (Exception e) {
+                    res.ok = false;
+                    res.message = e.getMessage();
+                }
+                dispatch(cb, res);
+            }
+        });
+    }
+
+    public static void redeemPromo(final Context ctx, final String code, final AuthCallback cb) {
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                AuthResult res = new AuthResult();
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("code", code);
+                    body.put("device_id", getDeviceId(ctx));
+                    JSONObject d = postJson(ctx, "/promo/redeem", body, getAuthToken(ctx));
+                    parseResponseIntoResult(ctx, d, res);
+                } catch (Exception e) {
+                    res.ok = false;
+                    res.message = "Ошибка сети: " + e.getMessage();
+                }
+                dispatch(cb, res);
+            }
+        });
+    }
+
+    public static void removeDevice(final Context ctx, final String deviceIdToRemove, final AuthCallback cb) {
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                AuthResult res = new AuthResult();
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("device_id", deviceIdToRemove);
+                    JSONObject d = postJson(ctx, "/account/devices/remove", body, getAuthToken(ctx));
+                    res.httpCode = d.optInt("_http", 500);
+                    res.ok = d.optBoolean("ok", false);
+                    res.message = d.optString("message", d.optString("error", ""));
+                } catch (Exception e) {
+                    res.ok = false;
+                    res.message = "Ошибка сети: " + e.getMessage();
+                }
+                dispatch(cb, res);
+            }
+        });
+    }
+
+    private static void parseResponseIntoResult(Context ctx, JSONObject d, AuthResult res) {
+        res.httpCode = d.optInt("_http", 500);
+        res.ok = d.optBoolean("ok", false);
+        res.errorCode = d.optString("error", "");
+        res.message = d.optString("message", res.errorCode);
+        res.isBanned = d.optBoolean("is_banned", false) || "ERR_ACCOUNT_BANNED".equals(res.errorCode);
+        res.banReason = d.optString("ban_reason", "");
+        res.swapToken = d.optString("swap_token", "");
+        res.devices = d.optJSONArray("devices");
+
+        if (res.isBanned) {
+            markBannedLocally(ctx, res.banReason);
+            return;
+        }
+        if ("ERR_SESSION_INVALID".equals(res.errorCode) || "ERR_DEVICE_REVOKED".equals(res.errorCode)) {
+            logout(ctx);
+            return;
+        }
+        if (res.ok) {
+            saveAccountBundle(ctx, d, d.optString("token", ""));
+            res.isPremium = isPremiumActive(ctx);
+            res.adsEnabled = !res.isPremium;
+            res.maxSessionSec = res.isPremium ? 0L : 10800L;
+        }
+    }
+
+    private static JSONObject postJson(Context ctx, String path, JSONObject body, String bearer) throws Exception {
+        return requestJson(ctx, "POST", path, body, bearer);
+    }
+
+    private static JSONObject getJson(Context ctx, String path, String bearer) throws Exception {
+        return requestJson(ctx, "GET", path, null, bearer);
+    }
+
+    private static JSONObject requestJson(Context ctx, String method, String path, JSONObject body, String bearer) throws Exception {
+        URL url = new URL(BASE_API + path);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(12000);
+        conn.setRequestMethod(method);
+        conn.setRequestProperty("Accept", "application/json");
+        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+        conn.setRequestProperty("X-App-Platform", "android");
+        conn.setRequestProperty("X-App-Version-Code", String.valueOf(AppUpdateManager.getAppVersionCode(ctx)));
+        conn.setRequestProperty("X-Device-Id", getDeviceId(ctx));
+        conn.setRequestProperty("User-Agent", "llazyrinVPN/" + AppUpdateManager.getAppVersionName(ctx) + " (Android)");
+        if (bearer != null && !bearer.isEmpty()) {
+            conn.setRequestProperty("Authorization", "Bearer " + bearer);
+        }
+        if (conn instanceof HttpsURLConnection) {
+            try {
+                ((HttpsURLConnection) conn).setSSLSocketFactory(AppUpdateManager.getPinnedSSLSocketFactory());
+            } catch (Throwable ignored) {}
+        }
+        if (body != null) {
+            conn.setDoOutput(true);
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+            }
+        }
+        int code = conn.getResponseCode();
+        InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+        StringBuilder sb = new StringBuilder();
+        if (is != null) {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+        }
+        conn.disconnect();
+        JSONObject out;
+        try {
+            out = new JSONObject(sb.length() > 0 ? sb.toString() : "{}");
+        } catch (Exception e) {
+            out = new JSONObject();
+        }
+        out.put("_http", code);
+        return out;
+    }
+
+    private static void dispatch(final AuthCallback cb, final AuthResult res) {
+        if (cb == null) return;
+        MAIN.post(new Runnable() {
+            @Override public void run() { cb.onResult(res); }
+        });
+    }
+
+    private static String sha256Hex(String input) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format(Locale.ROOT, "%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return Long.toHexString(System.nanoTime());
+        }
+    }
+}

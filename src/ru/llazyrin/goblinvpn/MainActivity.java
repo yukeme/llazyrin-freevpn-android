@@ -64,6 +64,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Random;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import ru.llazyrin.goblinvpn.ads.AdCallback;
 import ru.llazyrin.goblinvpn.ads.AdManager;
 import ru.llazyrin.goblinvpn.model.NetworkPreferences;
@@ -75,6 +78,7 @@ import ru.llazyrin.goblinvpn.net.ServerPenaltyManager;
 import ru.llazyrin.goblinvpn.net.ServerPinger;
 import ru.llazyrin.goblinvpn.net.VpnSubscriptionClient;
 import ru.llazyrin.goblinvpn.net.WhitelistPoolManager;
+import ru.llazyrin.goblinvpn.security.AppAuthManager;
 import ru.llazyrin.goblinvpn.security.EmergencyConfigStorage;
 import ru.llazyrin.goblinvpn.security.MobileProvenConfigStorage;
 import ru.llazyrin.goblinvpn.service.GoblinVpnService;
@@ -218,6 +222,19 @@ public class MainActivity extends Activity {
     private TextView btnResetSettings;
     private TextView tvSettingsAppVersion;
 
+    // Account, Promo & Referral Settings Views
+    private TextView tvAccountEmail;
+    private LinearLayout rowOpenCabinet;
+    private TextView tvSubscriptionTier;
+    private LinearLayout rowManageDevices;
+    private TextView tvDevicesSummary;
+    private LinearLayout rowPromoCode;
+    private TextView tvReferralStatsSummary;
+    private TextView tvReferralLinkValue;
+    private TextView btnCopyReferral;
+    private TextView btnShareReferral;
+    private boolean launchAdTriggeredThisSession = false;
+
     // VIP Ticker
     private final Handler vipTickerHandler = new Handler(Looper.getMainLooper());
     private final Runnable vipTickerRunnable = new Runnable() {
@@ -314,6 +331,13 @@ public class MainActivity extends Activity {
     private final BroadcastReceiver vpnStateReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (GoblinVpnService.ACTION_FREE_LIMIT_REACHED.equals(intent.getAction())) {
+                currentState = VpnState.DISCONNECTED;
+                pendingWaveSelectUi = false;
+                updateUi();
+                showFreeLimitExpiredDialog();
+                return;
+            }
             if (GoblinVpnService.ACTION_STATE_CHANGED.equals(intent.getAction())) {
                 String stateName = intent.getStringExtra(GoblinVpnService.EXTRA_STATE);
                 String errMsg = intent.getStringExtra(GoblinVpnService.EXTRA_ERROR_MESSAGE);
@@ -712,6 +736,17 @@ public class MainActivity extends Activity {
         rowPrivacyPolicy = findViewById(R.id.rowPrivacyPolicy);
         btnResetSettings = findViewById(R.id.btnResetSettings);
         tvSettingsAppVersion = findViewById(R.id.tvSettingsAppVersion);
+
+        tvAccountEmail = findViewById(R.id.tvAccountEmail);
+        rowOpenCabinet = findViewById(R.id.rowOpenCabinet);
+        tvSubscriptionTier = findViewById(R.id.tvSubscriptionTier);
+        rowManageDevices = findViewById(R.id.rowManageDevices);
+        tvDevicesSummary = findViewById(R.id.tvDevicesSummary);
+        rowPromoCode = findViewById(R.id.rowPromoCode);
+        tvReferralStatsSummary = findViewById(R.id.tvReferralStatsSummary);
+        tvReferralLinkValue = findViewById(R.id.tvReferralLinkValue);
+        btnCopyReferral = findViewById(R.id.btnCopyReferral);
+        btnShareReferral = findViewById(R.id.btnShareReferral);
     }
 
     private void setupListeners() {
@@ -1040,6 +1075,87 @@ public class MainActivity extends Activity {
                 public void onClick(View v) {
                     HapticFeedbackHelper.performButtonClick(v);
                     showPrivacyPolicyDialog();
+                }
+            });
+        }
+
+        if (rowOpenCabinet != null) {
+            rowOpenCabinet.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performButtonClick(v);
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://llazyrin.online/cabinet")));
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this, "Откройте https://llazyrin.online/cabinet", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+        }
+
+        if (rowManageDevices != null) {
+            rowManageDevices.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performButtonClick(v);
+                    showManageDevicesDialog();
+                }
+            });
+        }
+
+        if (rowPromoCode != null) {
+            rowPromoCode.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performButtonClick(v);
+                    showPromoCodeDialog();
+                }
+            });
+        }
+
+        if (btnCopyReferral != null) {
+            btnCopyReferral.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performButtonClick(v);
+                    String url = AppAuthManager.getReferralUrl(MainActivity.this);
+                    if (url == null || url.isEmpty()) {
+                        Toast.makeText(MainActivity.this, "Войдите в аккаунт для получения ссылки", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    try {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText("Referral Link", url));
+                            Toast.makeText(MainActivity.this, "Ссылка скопирована: " + url, Toast.LENGTH_SHORT).show();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
+
+        if (btnShareReferral != null) {
+            btnShareReferral.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performButtonClick(v);
+                    String url = AppAuthManager.getReferralUrl(MainActivity.this);
+                    if (url == null || url.isEmpty()) {
+                        Toast.makeText(MainActivity.this, "Войдите в аккаунт для получения ссылки", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    int bDays = AppAuthManager.getBonusDaysPerReferral(MainActivity.this);
+                    String text = "Быстрый и простой VPN в один клик — llazyrinVPN! Скачивай по моей ссылке: " + url
+                            + " (при покупке подписки друг получает +" + bDays + " дн. Premium)";
+                    Intent share = new Intent(Intent.ACTION_SEND);
+                    share.setType("text/plain");
+                    share.putExtra(Intent.EXTRA_SUBJECT, "Приглашение в llazyrinVPN");
+                    share.putExtra(Intent.EXTRA_TEXT, text);
+                    try {
+                        startActivity(Intent.createChooser(share, "Поделиться ссылкой"));
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this, "Не удалось открыть меню отправки", Toast.LENGTH_SHORT).show();
+                    }
                 }
             });
         }
@@ -1528,6 +1644,43 @@ public class MainActivity extends Activity {
             int verCode = AppUpdateManager.getAppVersionCode(this);
             tvSettingsAppVersion.setText("Версия " + verName + " (Build " + verCode + ")");
         }
+
+        if (tvAccountEmail != null) {
+            String em = AppAuthManager.getEmail(this);
+            int accId = AppAuthManager.getAccountId(this);
+            if (em != null && !em.isEmpty()) {
+                tvAccountEmail.setText(em + " (ID #" + accId + ")");
+            } else {
+                tvAccountEmail.setText("Не выполнен вход");
+            }
+        }
+        if (tvSubscriptionTier != null) {
+            boolean isPrem = AppAuthManager.isPremiumActive(this);
+            if (isPrem) {
+                String until = AppAuthManager.getPremiumUntilHuman(this);
+                tvSubscriptionTier.setText("⚡ PREMIUM" + (until != null && !until.isEmpty() ? " (" + until + ")" : "") + " ↗");
+                tvSubscriptionTier.setTextColor(Color.parseColor("#34D399"));
+            } else {
+                tvSubscriptionTier.setText("Бесплатный (3ч • Реклама) ↗");
+                tvSubscriptionTier.setTextColor(Color.parseColor("#94A3B8"));
+            }
+        }
+        if (tvDevicesSummary != null) {
+            int cnt = AppAuthManager.getDevicesSummary(this).size();
+            tvDevicesSummary.setText(cnt + " / 3 активно ↗");
+        }
+        if (tvReferralLinkValue != null) {
+            String refUrl = AppAuthManager.getReferralUrl(this);
+            tvReferralLinkValue.setText(refUrl != null && !refUrl.isEmpty() ? refUrl : "https://llazyrin.online/...");
+        }
+        if (tvReferralStatsSummary != null) {
+            JSONObject st = AppAuthManager.getReferralStats(this);
+            int bDays = AppAuthManager.getBonusDaysPerReferral(this);
+            tvReferralStatsSummary.setText("Скачиваний: " + st.optInt("downloads", 0)
+                    + " • Регистраций: " + st.optInt("registrations", 0)
+                    + " • Оплат: " + st.optInt("paid_conversions", 0)
+                    + " • Бонус: +" + st.optInt("bonus_days_earned", 0) + " дн. (по +" + bDays + " дн.)");
+        }
     }
 
     private void showSubscriptionKeyDialog() {
@@ -1609,11 +1762,12 @@ public class MainActivity extends Activity {
 
     private void showResetConfirmationDialog() {
         new AlertDialog.Builder(this)
-                .setTitle("Сбросить настройки?")
-                .setMessage("Все пользовательские ключи, список доменов и конфигурации туннеля будут возвращены к исходным значениям.")
-                .setPositiveButton("Сбросить", new DialogInterface.OnClickListener() {
+                .setTitle("Выйти из аккаунта и сбросить?")
+                .setMessage("Текущая сессия аккаунта будет завершена, VPN отключён, а локальные настройки сброшены.")
+                .setPositiveButton("Выйти", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
+                        AppAuthManager.logout(MainActivity.this);
                         NetworkPreferences prefs = NetworkPreferences.getInstance(MainActivity.this);
                         prefs.resetAllPreferences();
                         if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING) {
@@ -1621,11 +1775,115 @@ public class MainActivity extends Activity {
                         }
                         updateSettingsTabValues();
                         updateUi();
-                        Toast.makeText(MainActivity.this, "Настройки сброшены", Toast.LENGTH_SHORT).show();
+                        AuthGatekeeperDialog.checkAndShowIfNeeded(MainActivity.this);
                     }
                 })
                 .setNegativeButton("Отмена", null)
                 .show();
+    }
+
+    public void onAccountAuthenticated() {
+        updateSettingsTabValues();
+        updateUi();
+        if (!launchAdTriggeredThisSession && AppAuthManager.isLoggedInAndVerified(this) && !AppAuthManager.isAccountBanned(this)) {
+            launchAdTriggeredThisSession = true;
+            AdManager.getInstance().showAppLaunchAdIfNeeded(this, null);
+        }
+    }
+
+    public void onAccountEntitlementRefreshed() {
+        updateSettingsTabValues();
+        updateUi();
+        if (!launchAdTriggeredThisSession && AppAuthManager.isLoggedInAndVerified(this) && !AppAuthManager.isAccountBanned(this)) {
+            launchAdTriggeredThisSession = true;
+            AdManager.getInstance().showAppLaunchAdIfNeeded(this, null);
+        }
+    }
+
+    private void showFreeLimitExpiredDialog() {
+        if (isFinishing()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("⏱️ Лимит 3 часа завершён")
+                .setMessage("Время бесплатной VPN-сессии (3 часа) закончилось, соединение отключено.\n\nВы можете подключиться заново или оформить Premium в личном кабинете на llazyrin.online (без рекламы, таймера и ограничений).")
+                .setPositiveButton("В кабинет", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        try {
+                            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://llazyrin.online/cabinet")));
+                        } catch (Exception ignored) {}
+                    }
+                })
+                .setNegativeButton("Закрыть", null)
+                .show();
+    }
+
+    private void showPromoCodeDialog() {
+        final EditText input = new EditText(this);
+        input.setHint("Введите промокод");
+        input.setSingleLine(true);
+        int pad = (int) (16 * getResources().getDisplayMetrics().density);
+        input.setPadding(pad, pad, pad, pad);
+
+        new AlertDialog.Builder(this)
+                .setTitle("🎟️ Активация промокода")
+                .setMessage("Введите промокод на бесплатные дни Premium или скидку на подписку:")
+                .setView(input)
+                .setPositiveButton("Применить", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        String code = input.getText().toString().trim();
+                        if (code.isEmpty()) {
+                            Toast.makeText(MainActivity.this, "Введите промокод", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        AppAuthManager.redeemPromo(MainActivity.this, code, new AppAuthManager.AuthCallback() {
+                            @Override public void onResult(AppAuthManager.AuthResult res) {
+                                Toast.makeText(MainActivity.this, res.message, Toast.LENGTH_LONG).show();
+                                if (res.ok) {
+                                    updateSettingsTabValues();
+                                    updateUi();
+                                }
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void showManageDevicesDialog() {
+        try {
+            JSONArray arr = new JSONArray(AppAuthManager.getDevicesJson(this));
+            if (arr.length() == 0) {
+                Toast.makeText(this, "Активные устройства не найдены. Синхронизируйте аккаунт.", Toast.LENGTH_SHORT).show();
+                AppAuthManager.syncEntitlement(this, null);
+                return;
+            }
+            final String[] labels = new String[arr.length()];
+            final String[] ids = new String[arr.length()];
+            String myDid = AppAuthManager.getDeviceId(this);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                ids[i] = o.optString("device_id", "");
+                String suffix = ids[i].equals(myDid) ? " (Это устройство)" : "";
+                labels[i] = "Слот #" + o.optInt("slot_index", i + 1) + " • " + o.optString("device_model", "Android") + suffix;
+            }
+            new AlertDialog.Builder(this)
+                    .setTitle("Устройства (" + arr.length() + " / 3) — нажмите для отвязки")
+                    .setItems(labels, new DialogInterface.OnClickListener() {
+                        @Override public void onClick(DialogInterface dialog, final int which) {
+                            final String targetDid = ids[which];
+                            AppAuthManager.removeDevice(MainActivity.this, targetDid, new AppAuthManager.AuthCallback() {
+                                @Override public void onResult(AppAuthManager.AuthResult res) {
+                                    Toast.makeText(MainActivity.this, res.message, Toast.LENGTH_SHORT).show();
+                                    AuthGatekeeperDialog.checkAndShowIfNeeded(MainActivity.this);
+                                }
+                            });
+                        }
+                    })
+                    .setNegativeButton("Закрыть", null)
+                    .show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Ошибка списка устройств", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void testEmergencyReserve() {
@@ -1694,6 +1952,7 @@ public class MainActivity extends Activity {
         isActivityPaused = false;
 
         IntentFilter filter = new IntentFilter(GoblinVpnService.ACTION_STATE_CHANGED);
+        filter.addAction(GoblinVpnService.ACTION_FREE_LIMIT_REACHED);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(vpnStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
@@ -1780,14 +2039,12 @@ public class MainActivity extends Activity {
         autoCheckHandler.removeCallbacks(autoCheckRunnable);
         autoCheckHandler.postDelayed(autoCheckRunnable, 900000L); // 15 минут
 
-        // Check Telegram Auth Gatekeeper (временно закомментировано)
-        /*
+        // Mandatory Email+Password Auth, Ban Lock & Signed Subscription Check
         try {
             AuthGatekeeperDialog.checkAndShowIfNeeded(this);
         } catch (Throwable t) {
             AppLogger.e("MainActivity", "Error in AuthGatekeeper check: " + t.getMessage(), t);
         }
-        */
     }
 
     @Override
@@ -2268,14 +2525,39 @@ public class MainActivity extends Activity {
             dcIntent.setAction(GoblinVpnService.ACTION_DISCONNECT);
             startService(dcIntent);
         } else {
-            // User explicitly clicked connect: clear temporary failure states and cooldowns
-            try {
-                AutoSwitchEngine.getInstance(this).notifyUserInitiatedConnect();
-            } catch (Throwable ignored) {}
+            if (AppAuthManager.isAccountBanned(this) || !AppAuthManager.isLoggedInAndVerified(this)) {
+                AuthGatekeeperDialog.checkAndShowIfNeeded(this);
+                return;
+            }
+            if (!AppAuthManager.isApkSignatureValid(this)) {
+                Toast.makeText(this, "Ошибка проверки подлинности приложения", Toast.LENGTH_LONG).show();
+                return;
+            }
+            AdManager.getInstance().showPreConnectAdIfNeeded(this, new AdCallback() {
+                @Override
+                public void onAdCompleted() {
+                    if (isFinishing()) return;
+                    // User explicitly clicked connect: clear temporary failure states and cooldowns
+                    try {
+                        AutoSwitchEngine.getInstance(MainActivity.this).notifyUserInitiatedConnect();
+                    } catch (Throwable ignored) {}
 
-            currentState = VpnState.CONNECTING;
-            updateUi();
-            requestVpnPermissionAndStart();
+                    currentState = VpnState.CONNECTING;
+                    updateUi();
+                    requestVpnPermissionAndStart();
+                }
+
+                @Override
+                public void onAdSkipped() {
+                    Toast.makeText(MainActivity.this, "Для бесплатного запуска досмотрите рекламу или подключите Premium", Toast.LENGTH_SHORT).show();
+                }
+
+                @Override
+                public void onAdFailed(String reason) {
+                    // Fail open if ad failed to load so VPN remains usable
+                    onAdCompleted();
+                }
+            });
         }
     }
 

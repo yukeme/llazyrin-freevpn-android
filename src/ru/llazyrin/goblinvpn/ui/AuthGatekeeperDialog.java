@@ -1,536 +1,590 @@
 package ru.llazyrin.goblinvpn.ui;
 
+import android.app.AlertDialog;
 import android.app.Dialog;
-import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
-import android.net.VpnService;
 import android.os.Build;
-import android.os.Handler;
-import android.os.Looper;
 import android.os.Bundle;
 import android.os.CountDownTimer;
-import android.util.DisplayMetrics;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.Gravity;
-import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
-import android.view.animation.Animation;
-import android.view.animation.CycleInterpolator;
-import android.view.animation.TranslateAnimation;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.List;
-import java.util.Locale;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import ru.llazyrin.goblinvpn.MainActivity;
 import ru.llazyrin.goblinvpn.R;
-import ru.llazyrin.goblinvpn.model.NetworkPreferences;
-import ru.llazyrin.goblinvpn.model.VpnServer;
-import ru.llazyrin.goblinvpn.net.AppTelemetryClient;
-import ru.llazyrin.goblinvpn.net.VpnSubscriptionClient;
-import ru.llazyrin.goblinvpn.security.EmergencyConfigStorage;
+import ru.llazyrin.goblinvpn.security.AppAuthManager;
 import ru.llazyrin.goblinvpn.service.AppLogger;
 import ru.llazyrin.goblinvpn.service.GoblinVpnService;
-import ru.llazyrin.goblinvpn.service.VpnState;
 
 /**
- * AuthGatekeeperDialog — Обязательное модальное окно авторизации/подписки на канал @llazyrin.
- * Включает строгий неблокируемый экран, проверку подписки через API, соглашение о конфиденциальности,
- * а также экстренный 5-минутный доступ в Telegram со счетчиком и выбором серверов сообщества.
+ * AuthGatekeeperDialog — Обязательная регистрация и вход по Email + Пароль,
+ * подтверждение по ссылке на почте (с редиректом в личный кабинет llazyrin.online),
+ * выбор устройства при лимите 3/3 и полная блокировка при бане аккаунта.
  */
 public class AuthGatekeeperDialog extends Dialog {
     private static final String TAG = "AuthGatekeeperDialog";
-    private static final long EMERGENCY_DURATION_MS = 300000L; // 5 минут
-    private static final long TWO_DAYS_MS = 2 * 24 * 3600 * 1000L; // 48 часов
-
     private static volatile AuthGatekeeperDialog currentDialog = null;
 
     private final MainActivity activity;
-    private final NetworkPreferences prefs;
 
-    private CheckBox cbPrivacy;
-    private TextView tvPrivacyLink;
-    private FrameLayout btnSubscribe;
-    private FrameLayout btnCheckSub;
-    private TextView tvStatus;
+    private TextView tvAuthTitle;
+    private TextView tvAuthSubtitle;
+    private TextView tvAuthStatus;
 
-    private TextView tvTimer;
-    private FrameLayout btnEmergencyVpn;
-    private TextView tvEmergencyBtnText;
-    private LinearLayout layoutServerChips;
+    private LinearLayout panelAuthForms;
+    private TextView tabAuthLogin;
+    private TextView tabAuthRegister;
+    private EditText etEmail;
+    private EditText etPassword;
+    private LinearLayout layoutRegisterExtra;
+    private EditText etConfirmPassword;
+    private EditText etReferralCode;
+    private CheckBox cbRegPrivacy;
+    private TextView tvRegPrivacyLabel;
+    private CheckBox cbRegMarketing;
+    private TextView tvForgotPassword;
+    private FrameLayout btnSubmit;
+    private TextView tvSubmitText;
 
-    private CountDownTimer emergencyTimer = null;
-    private boolean isEmergencyActive = false;
-    private VpnServer selectedEmergencyServer = null;
-    private final List<VpnServer> communityServers = new ArrayList<>();
-    private final List<View> chipViews = new ArrayList<>();
+    private LinearLayout panelVerifyEmail;
+    private TextView tvVerifyDesc;
+    private FrameLayout btnVerifyCheck;
+    private FrameLayout btnVerifyResend;
+    private TextView tvVerifyResendText;
+    private TextView btnVerifyBackToAuth;
+
+    private LinearLayout panelDeviceLimit;
+    private LinearLayout layoutSwapDeviceList;
+    private TextView btnSwapCancel;
+
+    private LinearLayout panelBanned;
+    private TextView tvBannedReason;
+    private FrameLayout btnBannedSupport;
+    private TextView btnBannedLogout;
+
+    private boolean isRegisterMode = false;
+    private String lastEnteredEmail = "";
+    private String lastEnteredPassword = "";
+    private String pendingSwapToken = "";
+    private CountDownTimer resendTimer = null;
 
     public AuthGatekeeperDialog(MainActivity activity) {
         super(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
         this.activity = activity;
-        this.prefs = NetworkPreferences.getInstance(activity);
     }
 
-    /**
-     * Основная точка входа: проверка статуса подписки и показ диалога при необходимости.
-     */
     public static synchronized void checkAndShowIfNeeded(final MainActivity activity) {
-        if (activity == null || activity.isFinishing()) {
-            return;
-        }
-
-        final NetworkPreferences prefs = NetworkPreferences.getInstance(activity);
-        boolean isSubscribed = prefs.isTelegramSubscribed();
-        long lastCheck = prefs.getLastSubscriptionCheckTimestamp();
-        long now = System.currentTimeMillis();
-
-        if (!isSubscribed) {
-            AppLogger.i(TAG, "Пользователь не подписан на канал @llazyrin. Показ диалога авторизации.");
-            showDialog(activity);
-        } else if (now - lastCheck > TWO_DAYS_MS) {
-            AppLogger.i(TAG, "Прошло более 2 дней с последней проверки подписки. Фоновая верификация...");
-            AppTelemetryClient.checkSubscriptionAsync(activity, null, new AppTelemetryClient.SubscriptionCheckCallback() {
-                @Override
-                public void onResult(boolean subscribed, String message) {
-                    if (activity.isFinishing()) return;
-                    if (!subscribed) {
-                        AppLogger.w(TAG, "Подписка не подтверждена сервером (" + message + "). Сброс флага подписки.");
-                        prefs.setTelegramSubscribed(false);
-                        showDialog(activity);
-                    } else {
-                        AppLogger.i(TAG, "Фоновая верификация успешна: подписка активна.");
-                        prefs.setLastSubscriptionCheckTimestamp(System.currentTimeMillis());
-                    }
-                }
-
-                @Override
-                public void onError(Exception error) {
-                    AppLogger.w(TAG, "Ошибка фоновой верификации подписки: " + error.getMessage() + ". Доступ сохранен.");
-                }
-            });
-        }
-    }
-
-    public static synchronized void showDialog(final MainActivity activity) {
         if (activity == null || activity.isFinishing()) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && activity.isDestroyed()) return;
 
-        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+        if (AppAuthManager.isAccountBanned(activity)) {
+            forceDisconnectVpn(activity);
+            showDialog(activity, true);
+            return;
+        }
+
+        if (!AppAuthManager.isLoggedInAndVerified(activity)) {
+            forceDisconnectVpn(activity);
+            showDialog(activity, false);
+            return;
+        }
+
+        // Sync fresh entitlement & ban status in background
+        AppAuthManager.syncEntitlement(activity, new AppAuthManager.AuthCallback() {
+            @Override
+            public void onResult(AppAuthManager.AuthResult result) {
+                if (activity.isFinishing()) return;
+                if (result.isBanned) {
+                    forceDisconnectVpn(activity);
+                    showDialog(activity, true);
+                } else if ("ERR_SESSION_INVALID".equals(result.errorCode)
+                        || "ERR_DEVICE_REVOKED".equals(result.errorCode)
+                        || "ERR_EMAIL_NOT_VERIFIED".equals(result.errorCode)) {
+                    forceDisconnectVpn(activity);
+                    showDialog(activity, false);
+                } else {
+                    activity.onAccountEntitlementRefreshed();
+                }
+            }
+        });
+    }
+
+    private static void forceDisconnectVpn(MainActivity activity) {
+        try {
+            Intent dc = new Intent(activity, GoblinVpnService.class);
+            dc.setAction(GoblinVpnService.ACTION_DISCONNECT);
+            activity.startService(dc);
+        } catch (Throwable ignored) {}
+    }
+
+    public static synchronized void showDialog(final MainActivity activity, final boolean forceBanMode) {
+        if (activity == null || activity.isFinishing()) return;
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
             @Override
             public void run() {
-                if (activity == null || activity.isFinishing()) return;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && activity.isDestroyed()) return;
+                if (activity.isFinishing()) return;
                 try {
                     if (currentDialog != null && currentDialog.isShowing()) {
+                        if (forceBanMode) currentDialog.showBannedPanel(AppAuthManager.getBanReason(activity));
                         return;
                     }
                     currentDialog = new AuthGatekeeperDialog(activity);
                     currentDialog.show();
+                    if (forceBanMode || AppAuthManager.isAccountBanned(activity)) {
+                        currentDialog.showBannedPanel(AppAuthManager.getBanReason(activity));
+                    }
                 } catch (Throwable t) {
                     Log.e(TAG, "Error showing AuthGatekeeperDialog: " + t.getMessage(), t);
                 }
             }
-        }, 500);
+        });
+    }
+
+    public static boolean isDialogShowing() {
+        return currentDialog != null && currentDialog.isShowing();
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        try {
-            setContentView(R.layout.dialog_auth_gatekeeper);
+        setContentView(R.layout.dialog_auth_gatekeeper);
+        setCancelable(false);
+        setCanceledOnTouchOutside(false);
 
-            setCancelable(false);
-            setCanceledOnTouchOutside(false);
+        Window window = getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.setGravity(Gravity.CENTER);
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
 
-            Window window = getWindow();
-            if (window != null) {
-                window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-                window.setGravity(Gravity.CENTER);
-                window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-                window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-                window.setDimAmount(0.75f);
+        initViews();
+        setupListeners();
 
-                // Android 12+ hardware blur
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    try {
-                        window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
-                        WindowManager.LayoutParams lp = window.getAttributes();
-                        lp.setBlurBehindRadius(35);
-                        window.setAttributes(lp);
-                    } catch (Throwable ignored) {}
-                }
+        if (AppAuthManager.isAccountBanned(activity)) {
+            showBannedPanel(AppAuthManager.getBanReason(activity));
+        } else {
+            String pending = AppAuthManager.getPendingVerifyEmail(activity);
+            if (pending != null && !pending.isEmpty()) {
+                lastEnteredEmail = pending;
+                showVerifyPanel(pending);
+            } else {
+                setAuthTabMode(false);
             }
-
-            initViews();
-            loadCommunityServers();
-            setupListeners();
-        } catch (Throwable t) {
-            Log.e(TAG, "Fatal error in AuthGatekeeperDialog onCreate: " + t.getMessage(), t);
         }
     }
 
     private void initViews() {
-        cbPrivacy = findViewById(R.id.cbGatekeeperPrivacy);
-        tvPrivacyLink = findViewById(R.id.tvGatekeeperPrivacyLink);
-        btnSubscribe = findViewById(R.id.btnGatekeeperSubscribe);
-        btnCheckSub = findViewById(R.id.btnGatekeeperCheckSub);
-        tvStatus = findViewById(R.id.tvGatekeeperStatus);
+        tvAuthTitle = findViewById(R.id.tvAuthTitle);
+        tvAuthSubtitle = findViewById(R.id.tvAuthSubtitle);
+        tvAuthStatus = findViewById(R.id.tvAuthStatus);
 
-        tvTimer = findViewById(R.id.tvGatekeeperTimer);
-        btnEmergencyVpn = findViewById(R.id.btnGatekeeperEmergencyVpn);
-        tvEmergencyBtnText = findViewById(R.id.tvGatekeeperEmergencyBtnText);
-        layoutServerChips = findViewById(R.id.layoutGatekeeperServerChips);
+        panelAuthForms = findViewById(R.id.panelAuthForms);
+        tabAuthLogin = findViewById(R.id.tabAuthLogin);
+        tabAuthRegister = findViewById(R.id.tabAuthRegister);
+        etEmail = findViewById(R.id.etAuthEmail);
+        etPassword = findViewById(R.id.etAuthPassword);
+        layoutRegisterExtra = findViewById(R.id.layoutRegisterExtra);
+        etConfirmPassword = findViewById(R.id.etAuthConfirmPassword);
+        etReferralCode = findViewById(R.id.etAuthReferralCode);
+        cbRegPrivacy = findViewById(R.id.cbRegPrivacy);
+        tvRegPrivacyLabel = findViewById(R.id.tvRegPrivacyLabel);
+        cbRegMarketing = findViewById(R.id.cbRegMarketing);
+        tvForgotPassword = findViewById(R.id.tvForgotPasswordLink);
+        btnSubmit = findViewById(R.id.btnAuthPrimarySubmit);
+        tvSubmitText = findViewById(R.id.tvAuthSubmitText);
 
-        // Pre-check if already consent was given
-        if (prefs.isUserLoggingConsentGranted()) {
-            cbPrivacy.setChecked(true);
-        }
+        panelVerifyEmail = findViewById(R.id.panelVerifyEmail);
+        tvVerifyDesc = findViewById(R.id.tvVerifyDesc);
+        btnVerifyCheck = findViewById(R.id.btnVerifyCheck);
+        btnVerifyResend = findViewById(R.id.btnVerifyResend);
+        tvVerifyResendText = findViewById(R.id.tvVerifyResendText);
+        btnVerifyBackToAuth = findViewById(R.id.btnVerifyBackToAuth);
+
+        panelDeviceLimit = findViewById(R.id.panelDeviceLimit);
+        layoutSwapDeviceList = findViewById(R.id.layoutSwapDeviceList);
+        btnSwapCancel = findViewById(R.id.btnSwapCancel);
+
+        panelBanned = findViewById(R.id.panelBanned);
+        tvBannedReason = findViewById(R.id.tvBannedReason);
+        btnBannedSupport = findViewById(R.id.btnBannedSupport);
+        btnBannedLogout = findViewById(R.id.btnBannedLogout);
     }
 
     private void setupListeners() {
-        // Privacy link click
-        tvPrivacyLink.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                HapticFeedbackHelper.performButtonClick(v);
+        tabAuthLogin.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setAuthTabMode(false); }
+        });
+        tabAuthRegister.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setAuthTabMode(true); }
+        });
+
+        tvRegPrivacyLabel.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
                 new PrivacyPolicyDialog(activity).show();
             }
         });
 
-        cbPrivacy.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                HapticFeedbackHelper.performButtonClick(v);
-                prefs.setUserLoggingConsentGranted(cbPrivacy.isChecked());
+        tvForgotPassword.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showForgotPasswordPrompt(); }
+        });
+
+        btnSubmit.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { handleSubmit(); }
+        });
+
+        btnVerifyCheck.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { handleVerifyCheck(); }
+        });
+
+        btnVerifyResend.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { handleResendVerification(); }
+        });
+
+        btnVerifyBackToAuth.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                AppAuthManager.setPendingVerifyEmail(activity, "");
+                showPanel(panelAuthForms);
+                setAuthTabMode(false);
             }
         });
 
-        // "Подписаться на канал" button -> open Telegram
-        btnSubscribe.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                HapticFeedbackHelper.performButtonClick(v);
-                openTelegramChannel();
+        btnSwapCancel.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                pendingSwapToken = "";
+                showPanel(panelAuthForms);
             }
         });
 
-        // "Я подписался" button -> check subscription
-        btnCheckSub.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                HapticFeedbackHelper.performButtonClick(v);
-                handleCheckSubscription();
-            }
-        });
-
-        // "Запустить 5 мин" / "Продлить время" button
-        btnEmergencyVpn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                HapticFeedbackHelper.performButtonClick(v);
-                handleEmergencyVpnClick();
-            }
-        });
-    }
-
-    private void openTelegramChannel() {
-        try {
-            Intent tgIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("tg://resolve?domain=llazyrin"));
-            tgIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            activity.startActivity(tgIntent);
-        } catch (Exception e) {
-            try {
-                Intent webIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/llazyrin"));
-                webIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                activity.startActivity(webIntent);
-            } catch (Exception ex) {
-                Toast.makeText(activity, "Не удалось открыть Telegram: https://t.me/llazyrin", Toast.LENGTH_LONG).show();
-            }
-        }
-    }
-
-    private void handleCheckSubscription() {
-        if (!cbPrivacy.isChecked()) {
-            shakeView(cbPrivacy);
-            Toast.makeText(activity, "Необходимо принять правила конфиденциальности", Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        btnCheckSub.setEnabled(false);
-        tvStatus.setVisibility(View.VISIBLE);
-        tvStatus.setTextColor(0xFF38BDF8);
-        tvStatus.setText("⏳ Проверка подписки на канал @llazyrin...");
-
-        AppTelemetryClient.checkSubscriptionAsync(activity, null, new AppTelemetryClient.SubscriptionCheckCallback() {
-            @Override
-            public void onResult(boolean subscribed, String message) {
-                if (activity.isFinishing()) return;
-                btnCheckSub.setEnabled(true);
-
-                if (subscribed) {
-                    prefs.setTelegramSubscribed(true);
-                    prefs.setLastSubscriptionCheckTimestamp(System.currentTimeMillis());
-
-                    // Cancel emergency timer & lift restricted routing
-                    cancelEmergencyTimer();
-                    prefs.setRestrictedTelegramOnly(false);
-
-                    Toast.makeText(activity, "✅ Подписка подтверждена! Полный доступ разблокирован.", Toast.LENGTH_LONG).show();
-                    dismiss();
-                } else {
-                    HapticFeedbackHelper.performErrorFeedback(btnCheckSub);
-                    tvStatus.setVisibility(View.VISIBLE);
-                    tvStatus.setTextColor(0xFFEF4444);
-                    tvStatus.setText("❌ Подписка на @llazyrin не обнаружена. Пожалуйста, подпишитесь на канал и нажмите 'Я подписался'.");
-                }
-            }
-
-            @Override
-            public void onError(Exception error) {
-                if (activity.isFinishing()) return;
-                btnCheckSub.setEnabled(true);
-                HapticFeedbackHelper.performErrorFeedback(btnCheckSub);
-                tvStatus.setVisibility(View.VISIBLE);
-                tvStatus.setTextColor(0xFFFBBF24);
-                tvStatus.setText("⚠️ Не удалось связаться с сервером проверки. Проверьте интернет или запустите 5 мин VPN.");
-            }
-        });
-    }
-
-    private void handleEmergencyVpnClick() {
-        if (!cbPrivacy.isChecked()) {
-            shakeView(cbPrivacy);
-            Toast.makeText(activity, "Необходимо принять правила конфиденциальности", Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        // Start or Extend 5-Minute Emergency VPN
-        startOrExtendEmergencyVpn();
-    }
-
-    private void startOrExtendEmergencyVpn() {
-        // Set restricted mode: only Telegram
-        prefs.setRestrictedTelegramOnly(true);
-
-        // Check VPN preparation permission
-        Intent prepareIntent = VpnService.prepare(activity);
-        if (prepareIntent != null) {
-            Toast.makeText(activity, "Требуется подтвердить VPN-подключение Android", Toast.LENGTH_LONG).show();
-            activity.startActivityForResult(prepareIntent, 42);
-            return;
-        }
-
-        // Connect VPN in restricted mode
-        VpnServer targetServer = (selectedEmergencyServer != null) ? selectedEmergencyServer : getDefaultServer();
-        Intent vpnIntent = new Intent(activity, GoblinVpnService.class);
-        vpnIntent.setAction(GoblinVpnService.ACTION_CONNECT);
-        vpnIntent.putExtra(GoblinVpnService.EXTRA_SERVER, targetServer);
-        vpnIntent.putExtra(GoblinVpnService.EXTRA_RESTRICTED_TELEGRAM_ONLY, true);
-
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                activity.startForegroundService(vpnIntent);
-            } else {
-                activity.startService(vpnIntent);
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to start emergency VPN: " + e.getMessage(), e);
-        }
-
-        // Setup 5-Minute Timer
-        if (emergencyTimer != null) {
-            emergencyTimer.cancel();
-        }
-
-        isEmergencyActive = true;
-        tvEmergencyBtnText.setText("Продлить время");
-        tvStatus.setVisibility(View.VISIBLE);
-        tvStatus.setTextColor(0xFF10B981);
-        tvStatus.setText("⚡ Экстренный доступ в Telegram активен (" + (targetServer != null ? targetServer.getCountry() : "VPN") + ")");
-
-        emergencyTimer = new CountDownTimer(EMERGENCY_DURATION_MS, 1000) {
-            @Override
-            public void onTick(long millisUntilFinished) {
-                long minutes = (millisUntilFinished / 1000) / 60;
-                long seconds = (millisUntilFinished / 1000) % 60;
-                tvTimer.setText(String.format(Locale.US, "%02d:%02d", minutes, seconds));
-            }
-
-            @Override
-            public void onFinish() {
-                isEmergencyActive = false;
-                tvTimer.setText("00:00");
-                tvEmergencyBtnText.setText("Запустить 5 мин");
-
-                // Stop emergency VPN
-                prefs.setRestrictedTelegramOnly(false);
-                Intent stopIntent = new Intent(activity, GoblinVpnService.class);
-                stopIntent.setAction(GoblinVpnService.ACTION_DISCONNECT);
+        btnBannedSupport.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
                 try {
-                    activity.startService(stopIntent);
+                    activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/llazyrin")));
                 } catch (Exception ignored) {}
-
-                tvStatus.setVisibility(View.VISIBLE);
-                tvStatus.setTextColor(0xFFFBBF24);
-                tvStatus.setText("Время истекло. Нажмите 'Продлить', если нужно еще 5 минут.");
-                HapticFeedbackHelper.performErrorFeedback(btnEmergencyVpn);
-            }
-        };
-        emergencyTimer.start();
-    }
-
-    private void cancelEmergencyTimer() {
-        if (emergencyTimer != null) {
-            emergencyTimer.cancel();
-            emergencyTimer = null;
-        }
-        isEmergencyActive = false;
-    }
-
-    private void loadCommunityServers() {
-        communityServers.clear();
-
-        // 1. Try servers loaded by MainActivity
-        if (activity.getServerList() != null && !activity.getServerList().isEmpty()) {
-            communityServers.addAll(activity.getServerList());
-        }
-
-        // 2. Fallback to EmergencyConfigStorage
-        if (communityServers.isEmpty()) {
-            communityServers.addAll(EmergencyConfigStorage.loadEmergencyReserve(activity));
-        }
-
-        // 3. Fallback to built-in fallback servers
-        if (communityServers.isEmpty()) {
-            communityServers.addAll(VpnSubscriptionClient.getBuiltinFallbackServers());
-        }
-
-        // Sort by ping / latency to prioritize best community servers
-        Collections.sort(communityServers, new Comparator<VpnServer>() {
-            @Override
-            public int compare(VpnServer a, VpnServer b) {
-                int pA = a.getPingMs() > 0 ? a.getPingMs() : 999;
-                int pB = b.getPingMs() > 0 ? b.getPingMs() : 999;
-                return Integer.compare(pA, pB);
             }
         });
 
-        if (!communityServers.isEmpty()) {
-            selectedEmergencyServer = communityServers.get(0);
-        }
-
-        populateServerChips();
+        btnBannedLogout.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                AppAuthManager.logout(activity);
+                showPanel(panelAuthForms);
+                setAuthTabMode(false);
+                tvAuthTitle.setText("llazyrinVPN");
+                tvAuthSubtitle.setText("Войдите под другим аккаунтом");
+            }
+        });
     }
 
-    private void populateServerChips() {
-        if (layoutServerChips == null) return;
-        layoutServerChips.removeAllViews();
-        chipViews.clear();
+    private void showPanel(View target) {
+        panelAuthForms.setVisibility(target == panelAuthForms ? View.VISIBLE : View.GONE);
+        panelVerifyEmail.setVisibility(target == panelVerifyEmail ? View.VISIBLE : View.GONE);
+        panelDeviceLimit.setVisibility(target == panelDeviceLimit ? View.VISIBLE : View.GONE);
+        panelBanned.setVisibility(target == panelBanned ? View.VISIBLE : View.GONE);
+        tvAuthStatus.setVisibility(View.GONE);
+    }
 
-        LayoutInflater inflater = LayoutInflater.from(activity);
-        int maxChips = Math.min(communityServers.size(), 8);
+    private void setAuthTabMode(boolean register) {
+        isRegisterMode = register;
+        showPanel(panelAuthForms);
+        if (register) {
+            tabAuthRegister.setBackgroundResource(R.drawable.bg_m3_segment_active);
+            tabAuthRegister.setTextColor(Color.parseColor("#34D399"));
+            tabAuthLogin.setBackground(null);
+            tabAuthLogin.setTextColor(Color.parseColor("#94A3B8"));
+            layoutRegisterExtra.setVisibility(View.VISIBLE);
+            tvForgotPassword.setVisibility(View.GONE);
+            tvSubmitText.setText("Создать аккаунт");
+            tvAuthSubtitle.setText("Регистрация за 15 секунд • Подтвердите почту");
+        } else {
+            tabAuthLogin.setBackgroundResource(R.drawable.bg_m3_segment_active);
+            tabAuthLogin.setTextColor(Color.parseColor("#34D399"));
+            tabAuthRegister.setBackground(null);
+            tabAuthRegister.setTextColor(Color.parseColor("#94A3B8"));
+            layoutRegisterExtra.setVisibility(View.GONE);
+            tvForgotPassword.setVisibility(View.VISIBLE);
+            tvSubmitText.setText("Войти в аккаунт");
+            tvAuthSubtitle.setText("Вход в ваш аккаунт llazyrinVPN");
+        }
+    }
 
-        for (int i = 0; i < maxChips; i++) {
-            final VpnServer server = communityServers.get(i);
-            View chipView = inflater.inflate(R.layout.item_gatekeeper_server_chip, layoutServerChips, false);
+    private void showStatus(String msg, boolean isSuccess) {
+        tvAuthStatus.setVisibility(View.VISIBLE);
+        tvAuthStatus.setText(msg);
+        if (isSuccess) {
+            tvAuthStatus.setBackgroundColor(Color.parseColor("#2410B981"));
+            tvAuthStatus.setTextColor(Color.parseColor("#6EE7B7"));
+        } else {
+            tvAuthStatus.setBackgroundColor(Color.parseColor("#26EF4444"));
+            tvAuthStatus.setTextColor(Color.parseColor("#FCA5A5"));
+        }
+    }
 
-            TextView tvFlag = chipView.findViewById(R.id.tvChipFlag);
-            TextView tvTitle = chipView.findViewById(R.id.tvChipTitle);
-            TextView tvPing = chipView.findViewById(R.id.tvChipPing);
+    private void handleSubmit() {
+        final String email = etEmail.getText().toString().trim();
+        final String password = etPassword.getText().toString();
 
-            if (tvFlag != null) {
-                tvFlag.setText(server.getFlag() != null ? server.getFlag() : "🌐");
+        if (email.isEmpty() || !email.contains("@")) {
+            showStatus("Введите корректный адрес электронной почты", false);
+            return;
+        }
+        if (password.length() < 8) {
+            showStatus("Пароль должен содержать минимум 8 символов", false);
+            return;
+        }
+
+        lastEnteredEmail = email;
+        lastEnteredPassword = password;
+
+        if (isRegisterMode) {
+            String confirm = etConfirmPassword.getText().toString();
+            String ref = etReferralCode.getText().toString().trim();
+            if (!password.equals(confirm)) {
+                showStatus("Пароли не совпадают", false);
+                return;
             }
-            if (tvTitle != null) {
-                tvTitle.setText(server.getCountry() != null ? server.getCountry() : "Сервер");
-            }
-            if (tvPing != null) {
-                int ping = server.getPingMs();
-                if (ping > 0) {
-                    tvPing.setText(ping + "ms");
-                    tvPing.setTextColor(ping < 120 ? 0xFF10B981 : 0xFFFBBF24);
-                } else {
-                    tvPing.setText("⚡ Top");
-                    tvPing.setTextColor(0xFF10B981);
-                }
+            if (!cbRegPrivacy.isChecked()) {
+                showStatus("Необходимо принять политику конфиденциальности", false);
+                return;
             }
 
-            chipView.setOnClickListener(new View.OnClickListener() {
+            btnSubmit.setEnabled(false);
+            tvSubmitText.setText("Регистрация...");
+            AppAuthManager.register(activity, email, password, confirm, ref, true, cbRegMarketing.isChecked(),
+                    new AppAuthManager.AuthCallback() {
+                        @Override
+                        public void onResult(AppAuthManager.AuthResult res) {
+                            btnSubmit.setEnabled(true);
+                            tvSubmitText.setText("Создать аккаунт");
+                            if (res.isBanned) {
+                                showBannedPanel(res.banReason);
+                                return;
+                            }
+                            if (res.ok) {
+                                showVerifyPanel(email);
+                                startResendCooldown();
+                            } else {
+                                showStatus(res.message, false);
+                            }
+                        }
+                    });
+        } else {
+            btnSubmit.setEnabled(false);
+            tvSubmitText.setText("Вход...");
+            AppAuthManager.login(activity, email, password, new AppAuthManager.AuthCallback() {
                 @Override
-                public void onClick(View v) {
-                    HapticFeedbackHelper.performButtonClick(v);
-                    selectedEmergencyServer = server;
-                    updateChipSelection();
+                public void onResult(AppAuthManager.AuthResult res) {
+                    btnSubmit.setEnabled(true);
+                    tvSubmitText.setText("Войти в аккаунт");
+                    handleLoginOutcome(email, res);
                 }
             });
-
-            chipViews.add(chipView);
-            layoutServerChips.addView(chipView);
         }
-
-        updateChipSelection();
     }
 
-    private void updateChipSelection() {
-        for (int i = 0; i < chipViews.size(); i++) {
-            View view = chipViews.get(i);
-            if (i >= communityServers.size()) break;
-            VpnServer server = communityServers.get(i);
+    private void handleLoginOutcome(String email, AppAuthManager.AuthResult res) {
+        if (res.isBanned) {
+            showBannedPanel(res.banReason);
+            return;
+        }
+        if ("ERR_EMAIL_NOT_VERIFIED".equals(res.errorCode) || res.requiresVerification) {
+            showVerifyPanel(email);
+            return;
+        }
+        if ("ERR_MAX_DEVICES_EXCEEDED".equals(res.errorCode) && res.swapToken != null && !res.swapToken.isEmpty()) {
+            showDeviceSwapPanel(res.swapToken, res.devices);
+            return;
+        }
+        if (res.ok) {
+            completeAuthSuccess();
+        } else {
+            showStatus(res.message, false);
+        }
+    }
 
-            boolean isSelected = (selectedEmergencyServer != null
-                    && selectedEmergencyServer.getHost() != null
-                    && selectedEmergencyServer.getHost().equals(server.getHost()));
+    private void showVerifyPanel(String email) {
+        showPanel(panelVerifyEmail);
+        tvAuthTitle.setText("Подтвердите почту");
+        tvAuthSubtitle.setText(email);
+        tvVerifyDesc.setText("Мы отправили письмо со ссылкой подтверждения на " + email
+                + ".\n\nПерейдите по ссылке из письма (откроется личный кабинет llazyrin.online), а затем нажмите кнопку ниже.");
+    }
 
-            view.setBackgroundResource(isSelected ? R.drawable.bg_m3_chip_active : R.drawable.bg_m3_chip);
-            TextView tvTitle = view.findViewById(R.id.tvChipTitle);
-            if (tvTitle != null) {
-                tvTitle.setTextColor(isSelected ? 0xFFFFFFFF : 0xFF94A3B8);
+    private void handleVerifyCheck() {
+        if (lastEnteredEmail == null || lastEnteredEmail.isEmpty()) {
+            lastEnteredEmail = AppAuthManager.getPendingVerifyEmail(activity);
+        }
+        if (lastEnteredPassword == null || lastEnteredPassword.isEmpty()) {
+            showPanel(panelAuthForms);
+            setAuthTabMode(false);
+            if (lastEnteredEmail != null) etEmail.setText(lastEnteredEmail);
+            showStatus("Почта подтверждена? Введите пароль для входа.", true);
+            return;
+        }
+        btnVerifyCheck.setEnabled(false);
+        AppAuthManager.login(activity, lastEnteredEmail, lastEnteredPassword, new AppAuthManager.AuthCallback() {
+            @Override
+            public void onResult(AppAuthManager.AuthResult res) {
+                btnVerifyCheck.setEnabled(true);
+                if (res.ok) {
+                    completeAuthSuccess();
+                } else if ("ERR_EMAIL_NOT_VERIFIED".equals(res.errorCode)) {
+                    showStatus("Почта ещё не подтверждена. Проверьте папку «Входящие» и «Спам».", false);
+                } else {
+                    handleLoginOutcome(lastEnteredEmail, res);
+                }
             }
+        });
+    }
+
+    private void handleResendVerification() {
+        final String targetEmail = (lastEnteredEmail != null && !lastEnteredEmail.isEmpty())
+                ? lastEnteredEmail : etEmail.getText().toString().trim();
+        if (targetEmail.isEmpty()) {
+            showStatus("Укажите email для повторной отправки", false);
+            return;
+        }
+        btnVerifyResend.setEnabled(false);
+        AppAuthManager.resendVerification(activity, targetEmail, new AppAuthManager.AuthCallback() {
+            @Override
+            public void onResult(AppAuthManager.AuthResult res) {
+                if (res.ok) {
+                    showStatus(res.message, true);
+                    startResendCooldown();
+                } else {
+                    btnVerifyResend.setEnabled(true);
+                    showStatus(res.message, false);
+                }
+            }
+        });
+    }
+
+    private void startResendCooldown() {
+        if (resendTimer != null) resendTimer.cancel();
+        btnVerifyResend.setEnabled(false);
+        resendTimer = new CountDownTimer(60000L, 1000L) {
+            @Override public void onTick(long ms) {
+                tvVerifyResendText.setText("Повторно через " + ((ms / 1000L) + 1) + " сек.");
+            }
+            @Override public void onFinish() {
+                btnVerifyResend.setEnabled(true);
+                tvVerifyResendText.setText("Отправить письмо повторно");
+            }
+        };
+        resendTimer.start();
+    }
+
+    private void showDeviceSwapPanel(final String swapToken, JSONArray devices) {
+        pendingSwapToken = swapToken;
+        showPanel(panelDeviceLimit);
+        tvAuthTitle.setText("Лимит 3 устройства");
+        tvAuthSubtitle.setText("Замените одно из старых устройств");
+        layoutSwapDeviceList.removeAllViews();
+
+        if (devices == null) return;
+        float d = activity.getResources().getDisplayMetrics().density;
+        for (int i = 0; i < devices.length(); i++) {
+            final JSONObject dev = devices.optJSONObject(i);
+            if (dev == null) continue;
+            final int slot = dev.optInt("slot_index", i + 1);
+            final String devId = dev.optString("device_id", "");
+            String model = dev.optString("device_model", "Android");
+
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setBackgroundResource(R.drawable.bg_settings_glass_card);
+            int pad = (int) (12 * d);
+            row.setPadding(pad, pad, pad, pad);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = (int) (8 * d);
+            row.setLayoutParams(lp);
+
+            TextView tv = new TextView(activity);
+            tv.setText("Слот #" + slot + " • " + model + "\nЗаменить и войти →");
+            tv.setTextColor(Color.parseColor("#34D399"));
+            tv.setTextSize(13.5f);
+            row.addView(tv);
+
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    AppAuthManager.swapDevice(activity, pendingSwapToken, slot, devId, new AppAuthManager.AuthCallback() {
+                        @Override public void onResult(AppAuthManager.AuthResult res) {
+                            if (res.ok) {
+                                completeAuthSuccess();
+                            } else {
+                                showStatus(res.message, false);
+                            }
+                        }
+                    });
+                }
+            });
+            layoutSwapDeviceList.addView(row);
         }
     }
 
-    private VpnServer getDefaultServer() {
-        if (!communityServers.isEmpty()) {
-            return communityServers.get(0);
-        }
-        return new VpnServer(null, "127.0.0.1", 443, "🇩🇪", "Германия", "Community Top", 45);
+    private void showBannedPanel(String reason) {
+        showPanel(panelBanned);
+        tvAuthTitle.setText("Доступ закрыт");
+        tvAuthSubtitle.setText("Аккаунт заблокирован");
+        tvBannedReason.setText("Доступ к приложению полностью закрыт администратором.\n\nПричина: "
+                + (reason != null && !reason.isEmpty() ? reason : "Нарушение правил"));
     }
 
-    private void shakeView(View view) {
-        if (view == null) return;
-        HapticFeedbackHelper.performErrorFeedback(view);
-        Animation shake = new TranslateAnimation(0, 15, 0, 0);
-        shake.setDuration(300);
-        shake.setInterpolator(new CycleInterpolator(3));
-        view.startAnimation(shake);
+    private void showForgotPasswordPrompt() {
+        final EditText input = new EditText(activity);
+        input.setHint("you@example.com");
+        input.setText(etEmail.getText().toString().trim());
+        new AlertDialog.Builder(activity)
+                .setTitle("Сброс пароля")
+                .setMessage("Введите почту аккаунта — отправим ссылку для смены пароля:")
+                .setView(input)
+                .setPositiveButton("Отправить", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        String em = input.getText().toString().trim();
+                        AppAuthManager.forgotPassword(activity, em, new AppAuthManager.AuthCallback() {
+                            @Override public void onResult(AppAuthManager.AuthResult res) {
+                                Toast.makeText(activity, res.message, Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void completeAuthSuccess() {
+        try {
+            if (resendTimer != null) resendTimer.cancel();
+            dismiss();
+            currentDialog = null;
+            Toast.makeText(activity, "✓ Добро пожаловать в llazyrinVPN!", Toast.LENGTH_SHORT).show();
+            activity.onAccountAuthenticated();
+        } catch (Throwable t) {
+            Log.e(TAG, "Error completing auth: " + t.getMessage(), t);
+        }
     }
 
     @Override
     public void onBackPressed() {
-        // Intercept back button: user cannot dismiss without authorization
-        HapticFeedbackHelper.performErrorFeedback(btnSubscribe);
-        Toast.makeText(activity, "Для продолжения необходимо подтвердить подписку на @llazyrin", Toast.LENGTH_SHORT).show();
-    }
-
-    @Override
-    public void dismiss() {
-        cancelEmergencyTimer();
-        if (currentDialog == this) {
-            currentDialog = null;
-        }
-        super.dismiss();
+        // Non-dismissible: user must authenticate / verify / cannot bypass ban screen
     }
 }

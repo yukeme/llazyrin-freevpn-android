@@ -42,6 +42,12 @@ public final class HapticFeedbackHelper {
     private static volatile long sLastSuccessMs = 0;
     private static final long SUCCESS_DEBOUNCE_MS = 500;
 
+    private static volatile long sLastSoftTapMs = 0;
+    private static final long SOFT_TAP_DEBOUNCE_MS = 45;
+
+    private static volatile long sLastDoubleTapMs = 0;
+    private static final long DOUBLE_TAP_DEBOUNCE_MS = 350;
+
     private static volatile long sLastToggleMs = 0;
     private static final long TOGGLE_DEBOUNCE_MS = 50;
 
@@ -463,6 +469,164 @@ public final class HapticFeedbackHelper {
 
     public static void performErrorFeedback(View view) {
         performButtonClick(view);
+    }
+
+    // =========================================================================
+    // 4B. SOFT PLEASANT TAP (Auth Primary Actions) & DOUBLE TAP (Speedtest)
+    // =========================================================================
+
+    public static void performSoftTap(View view) {
+        performSoftTap(view != null ? view.getContext() : null, view);
+    }
+
+    public static void performSoftTap(Context context) {
+        performSoftTap(context, null);
+    }
+
+    /**
+     * Gentle, crisp tactile tap for primary account actions (Login / Create Account).
+     */
+    public static void performSoftTap(Context context, View view) {
+        long now = SystemClock.uptimeMillis();
+        if (now - sLastSoftTapMs < SOFT_TAP_DEBOUNCE_MS) {
+            return;
+        }
+        sLastSoftTapMs = now;
+
+        if (context == null && view != null) {
+            context = view.getContext();
+        }
+
+        boolean vibrated = false;
+
+        if (hasVibrator(context)) {
+            Vibrator vibrator = getVibrator(context);
+            if (vibrator != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    try {
+                        if (vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)) {
+                            VibrationEffect effect = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.70f)
+                                    .compose();
+                            vibrator.vibrate(effect);
+                            vibrated = true;
+                        } else if (vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_CLICK)) {
+                            VibrationEffect effect = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.55f)
+                                    .compose();
+                            vibrator.vibrate(effect);
+                            vibrated = true;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                if (!vibrated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    try {
+                        vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK));
+                        vibrated = true;
+                    } catch (Throwable ignored) {}
+                }
+
+                if (!vibrated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try {
+                        vibrator.vibrate(VibrationEffect.createOneShot(12, 115));
+                        vibrated = true;
+                    } catch (Throwable ignored) {}
+                }
+
+                if (!vibrated && Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    try {
+                        vibrator.vibrate(12);
+                        vibrated = true;
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+
+        if (!vibrated && view != null) {
+            try {
+                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static void performDoubleTap(View view) {
+        performDoubleTap(view != null ? view.getContext() : null, view);
+    }
+
+    public static void performDoubleTap(Context context) {
+        performDoubleTap(context, null);
+    }
+
+    /**
+     * Distinct crisp double-tap haptic confirmation when a long-hold action (e.g. logo speed test) fires.
+     */
+    public static void performDoubleTap(Context context, View view) {
+        long now = SystemClock.uptimeMillis();
+        if (now - sLastDoubleTapMs < DOUBLE_TAP_DEBOUNCE_MS) {
+            return;
+        }
+        sLastDoubleTapMs = now;
+
+        if (context == null && view != null) {
+            context = view.getContext();
+        }
+
+        boolean vibrated = false;
+
+        if (hasVibrator(context)) {
+            Vibrator vibrator = getVibrator(context);
+            if (vibrator != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    try {
+                        if (vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_CLICK)) {
+                            VibrationEffect effect = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.72f)
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.95f, 65)
+                                    .compose();
+                            vibrator.vibrate(effect);
+                            vibrated = true;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                if (!vibrated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    try {
+                        vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK));
+                        vibrated = true;
+                    } catch (Throwable ignored) {}
+                }
+
+                if (!vibrated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try {
+                        VibrationEffect effect = VibrationEffect.createWaveform(
+                                new long[]{0, 14, 55, 18},
+                                new int[]{0, 165, 0, 220},
+                                -1
+                        );
+                        vibrator.vibrate(effect);
+                        vibrated = true;
+                    } catch (Throwable ignored) {}
+                }
+
+                if (!vibrated && Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    try {
+                        vibrator.vibrate(new long[]{0, 14, 55, 18}, -1);
+                        vibrated = true;
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+
+        if (!vibrated && view != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    view.performHapticFeedback(HapticFeedbackConstants.CONFIRM, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+                } else {
+                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     // =========================================================================

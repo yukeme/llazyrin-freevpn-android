@@ -19,6 +19,7 @@ import android.provider.Settings;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.net.VpnService;
@@ -32,6 +33,7 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.TouchDelegate;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -333,7 +335,7 @@ public class MainActivity extends Activity {
             if (isFinishing() || btnGoblinBadge == null) return;
             logoHoldTriggered = true;
             btnGoblinBadge.animate().scaleX(1.0f).scaleY(1.0f).setDuration(120L).start();
-            HapticFeedbackHelper.performPowerButton(btnGoblinBadge);
+            HapticFeedbackHelper.performDoubleTap(btnGoblinBadge);
             startLogoSpeedTest();
         }
     };
@@ -694,6 +696,23 @@ public class MainActivity extends Activity {
 
         headerBar = findViewById(R.id.headerBar);
         btnGoblinBadge = findViewById(R.id.btnGoblinBadge);
+        if (btnGoblinBadge != null && btnGoblinBadge.getParent() instanceof View) {
+            final View headerRow = (View) btnGoblinBadge.getParent();
+            headerRow.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (btnGoblinBadge == null) return;
+                    Rect delegateArea = new Rect();
+                    btnGoblinBadge.getHitRect(delegateArea);
+                    int pad = dpToPx(14);
+                    delegateArea.top = Math.max(0, delegateArea.top - pad);
+                    delegateArea.bottom = Math.min(headerRow.getHeight(), delegateArea.bottom + pad);
+                    delegateArea.left = Math.max(0, delegateArea.left - pad);
+                    delegateArea.right = Math.min(headerRow.getWidth(), delegateArea.right + pad);
+                    headerRow.setTouchDelegate(new TouchDelegate(delegateArea, btnGoblinBadge));
+                }
+            });
+        }
         ivGoblinLogo = findViewById(R.id.ivGoblinLogo);
         statusPill = findViewById(R.id.statusPill);
         viewStatusDot = findViewById(R.id.viewStatusDot);
@@ -1874,6 +1893,33 @@ public class MainActivity extends Activity {
         dialog.show();
     }
 
+    private void configureBrandedDialogWindow(Dialog dialog, int maxWidthDp) {
+        Window window = dialog.getWindow();
+        if (window == null) return;
+        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        window.setGravity(Gravity.CENTER);
+        window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        window.setDimAmount(0.76f);
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        int maxWidth = dpToPx(maxWidthDp);
+        int screenWidth = (int) (getResources().getDisplayMetrics().widthPixels * 0.90f);
+        window.setLayout(Math.min(maxWidth, screenWidth), ViewGroup.LayoutParams.WRAP_CONTENT);
+
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                WindowManager.LayoutParams lp = window.getAttributes();
+                lp.flags |= WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
+                try {
+                    lp.getClass().getMethod("setBlurBehindRadius", int.class).invoke(lp, 28);
+                } catch (Throwable ignored) {}
+                window.setAttributes(lp);
+                try {
+                    window.getClass().getMethod("setBackgroundBlurRadius", int.class).invoke(window, 28);
+                } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private void showResetConfirmationDialog() {
         if (isFinishing()) return;
         final Dialog dialog = new Dialog(this);
@@ -1881,31 +1927,7 @@ public class MainActivity extends Activity {
         dialog.setContentView(R.layout.dialog_logout_confirm);
         dialog.setCancelable(true);
         dialog.setCanceledOnTouchOutside(true);
-
-        Window window = dialog.getWindow();
-        if (window != null) {
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            window.setGravity(Gravity.CENTER);
-            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            window.setDimAmount(0.76f);
-            int maxWidth = dpToPx(360);
-            int screenWidth = (int) (getResources().getDisplayMetrics().widthPixels * 0.90f);
-            window.setLayout(Math.min(maxWidth, screenWidth), ViewGroup.LayoutParams.WRAP_CONTENT);
-
-            if (Build.VERSION.SDK_INT >= 31) {
-                try {
-                    WindowManager.LayoutParams lp = window.getAttributes();
-                    lp.flags |= WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
-                    try {
-                        lp.getClass().getMethod("setBlurBehindRadius", int.class).invoke(lp, 28);
-                    } catch (Throwable ignored) {}
-                    window.setAttributes(lp);
-                    try {
-                        window.getClass().getMethod("setBackgroundBlurRadius", int.class).invoke(window, 28);
-                    } catch (Throwable ignored) {}
-                } catch (Throwable ignored) {}
-            }
-        }
+        configureBrandedDialogWindow(dialog, 360);
 
         View btnConfirmLogout = dialog.findViewById(R.id.btnConfirmLogout);
         View btnCancelLogout = dialog.findViewById(R.id.btnCancelLogout);
@@ -2003,36 +2025,95 @@ public class MainActivity extends Activity {
     }
 
     private void showPromoCodeDialog() {
-        final EditText input = new EditText(this);
-        input.setHint("Введите промокод");
-        input.setSingleLine(true);
-        int pad = (int) (16 * getResources().getDisplayMetrics().density);
-        input.setPadding(pad, pad, pad, pad);
+        if (isFinishing()) return;
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setContentView(R.layout.dialog_promo_redeem);
+        dialog.setCancelable(true);
+        dialog.setCanceledOnTouchOutside(true);
+        configureBrandedDialogWindow(dialog, 360);
 
-        new AlertDialog.Builder(this)
-                .setTitle("🎟️ Активация промокода")
-                .setMessage("Введите промокод на бесплатные дни Premium или скидку на подписку:")
-                .setView(input)
-                .setPositiveButton("Применить", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface dialog, int which) {
-                        String code = input.getText().toString().trim();
-                        if (code.isEmpty()) {
-                            Toast.makeText(MainActivity.this, "Введите промокод", Toast.LENGTH_SHORT).show();
-                            return;
+        final EditText etPromoCodeInput = dialog.findViewById(R.id.etPromoCodeInput);
+        final TextView tvPromoStatus = dialog.findViewById(R.id.tvPromoStatus);
+        final View btnPromoApply = dialog.findViewById(R.id.btnPromoApply);
+        final TextView tvPromoApplyText = dialog.findViewById(R.id.tvPromoApplyText);
+        final View btnPromoCancel = dialog.findViewById(R.id.btnPromoCancel);
+
+        if (btnPromoApply != null) {
+            btnPromoApply.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performSoftTap(v);
+                    String code = etPromoCodeInput != null ? etPromoCodeInput.getText().toString().trim() : "";
+                    if (code.isEmpty()) {
+                        if (tvPromoStatus != null) {
+                            tvPromoStatus.setText("Введите промокод");
+                            tvPromoStatus.setBackgroundColor(Color.parseColor("#26EF4444"));
+                            tvPromoStatus.setTextColor(Color.parseColor("#FCA5A5"));
+                            tvPromoStatus.setVisibility(View.VISIBLE);
                         }
-                        AppAuthManager.redeemPromo(MainActivity.this, code, new AppAuthManager.AuthCallback() {
-                            @Override public void onResult(AppAuthManager.AuthResult res) {
-                                Toast.makeText(MainActivity.this, res.message, Toast.LENGTH_LONG).show();
-                                if (res.ok) {
-                                    updateSettingsTabValues();
-                                    updateUi();
-                                }
-                            }
-                        });
+                        return;
                     }
-                })
-                .setNegativeButton("Отмена", null)
-                .show();
+                    if (tvPromoStatus != null) {
+                        tvPromoStatus.setVisibility(View.GONE);
+                    }
+                    btnPromoApply.setEnabled(false);
+                    if (tvPromoApplyText != null) {
+                        tvPromoApplyText.setText("Проверка...");
+                    }
+                    AppAuthManager.redeemPromo(MainActivity.this, code, new AppAuthManager.AuthCallback() {
+                        @Override
+                        public void onResult(AppAuthManager.AuthResult res) {
+                            if (isFinishing()) return;
+                            btnPromoApply.setEnabled(true);
+                            if (tvPromoApplyText != null) {
+                                tvPromoApplyText.setText("Применить");
+                            }
+                            if (res.ok) {
+                                HapticFeedbackHelper.performSuccess(MainActivity.this);
+                                if (dialog.isShowing()) {
+                                    dialog.dismiss();
+                                }
+                                Toast.makeText(MainActivity.this, res.message, Toast.LENGTH_LONG).show();
+                                updateSettingsTabValues();
+                                updateUi();
+                            } else if (tvPromoStatus != null) {
+                                tvPromoStatus.setText(res.message != null ? res.message : "Не удалось активировать промокод");
+                                tvPromoStatus.setBackgroundColor(Color.parseColor("#26EF4444"));
+                                tvPromoStatus.setTextColor(Color.parseColor("#FCA5A5"));
+                                tvPromoStatus.setVisibility(View.VISIBLE);
+                            } else {
+                                Toast.makeText(MainActivity.this, res.message, Toast.LENGTH_LONG).show();
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        if (btnPromoCancel != null) {
+            btnPromoCancel.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performTick(v);
+                    dialog.dismiss();
+                }
+            });
+        }
+
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface d) {
+                hideDialogScrim();
+            }
+        });
+
+        showDialogScrim();
+        try {
+            dialog.show();
+        } catch (Throwable t) {
+            hideDialogScrim();
+        }
     }
 
     private void showManageDevicesDialog() {
@@ -4072,7 +4153,7 @@ public class MainActivity extends Activity {
 
     private boolean isTouchInsideWithSlop(View v, MotionEvent event) {
         if (v == null || event == null) return false;
-        float slop = dpToPx(24);
+        float slop = dpToPx(36);
         float x = event.getX();
         float y = event.getY();
         return x >= -slop && x <= v.getWidth() + slop && y >= -slop && y <= v.getHeight() + slop;

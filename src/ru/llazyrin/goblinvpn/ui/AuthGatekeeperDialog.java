@@ -2,11 +2,11 @@ package ru.llazyrin.goblinvpn.ui;
 
 import android.animation.ArgbEvaluator;
 import android.animation.ValueAnimator;
-import android.app.AlertDialog;
 import android.app.Dialog;
-import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.Outline;
+import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Build;
@@ -14,18 +14,30 @@ import android.os.Bundle;
 import android.os.CountDownTimer;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Layout;
+import android.text.SpannableString;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.TextPaint;
+import android.text.style.ClickableSpan;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
 import android.transition.AutoTransition;
 import android.transition.TransitionManager;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -53,7 +65,9 @@ public class AuthGatekeeperDialog extends Dialog {
 
     private final MainActivity activity;
 
-    private LinearLayout cardAuthGatekeeperContainer;
+    private AdaptiveContainer cardAuthGatekeeperContainer;
+    private LinearLayout layoutAuthScrollContent;
+    private ImageView ivAuthBrandLogo;
     private TextView tvAuthTitle;
     private TextView tvAuthSubtitle;
     private TextView tvAuthStatus;
@@ -72,9 +86,16 @@ public class AuthGatekeeperDialog extends Dialog {
     private CheckBox cbRegPrivacy;
     private TextView tvRegPrivacyLabel;
     private CheckBox cbRegMarketing;
+    private TextView tvRegMarketingLabel;
     private TextView tvForgotPassword;
     private FrameLayout btnSubmit;
     private TextView tvSubmitText;
+
+    private LinearLayout panelForgotPassword;
+    private EditText etForgotEmail;
+    private FrameLayout btnForgotSubmit;
+    private TextView tvForgotSubmitText;
+    private FrameLayout btnForgotBack;
 
     private LinearLayout panelVerifyEmail;
     private TextView tvVerifyDesc;
@@ -99,7 +120,7 @@ public class AuthGatekeeperDialog extends Dialog {
     private CountDownTimer resendTimer = null;
 
     public AuthGatekeeperDialog(MainActivity activity) {
-        super(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        super(activity, R.style.AppTheme);
         this.activity = activity;
     }
 
@@ -183,13 +204,35 @@ public class AuthGatekeeperDialog extends Dialog {
 
         Window window = getWindow();
         if (window != null) {
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.setBackgroundDrawable(new ColorDrawable(Color.parseColor("#080C09")));
             window.setGravity(Gravity.CENTER);
             window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                        | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
+                        | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+                window.setStatusBarColor(Color.TRANSPARENT);
+                window.setNavigationBarColor(Color.TRANSPARENT);
+                window.getDecorView().setSystemUiVisibility(
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.getAttributes().layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    window.setDecorFitsSystemWindows(false);
+                } catch (Throwable ignored) {}
+            }
         }
 
         initViews();
+        applyEdgeToEdgeInsets();
         setupListeners();
 
         if (AppAuthManager.isAccountBanned(activity)) {
@@ -206,8 +249,24 @@ public class AuthGatekeeperDialog extends Dialog {
     }
 
     private void initViews() {
+        layoutAuthScrollContent = findViewById(R.id.layoutAuthScrollContent);
         cardAuthGatekeeperContainer = findViewById(R.id.cardAuthGatekeeperContainer);
+        if (cardAuthGatekeeperContainer != null) {
+            cardAuthGatekeeperContainer.setMaxWidthDp(440);
+        }
+        ivAuthBrandLogo = findViewById(R.id.ivAuthBrandLogo);
+        if (ivAuthBrandLogo != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            final float cornerPx = 10f * activity.getResources().getDisplayMetrics().density;
+            ivAuthBrandLogo.setOutlineProvider(new ViewOutlineProvider() {
+                @Override
+                public void getOutline(View view, Outline outline) {
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), cornerPx);
+                }
+            });
+            ivAuthBrandLogo.setClipToOutline(true);
+        }
         tvAuthTitle = findViewById(R.id.tvAuthTitle);
+        setBrandAuthTitle();
         tvAuthSubtitle = findViewById(R.id.tvAuthSubtitle);
         tvAuthStatus = findViewById(R.id.tvAuthStatus);
 
@@ -224,9 +283,16 @@ public class AuthGatekeeperDialog extends Dialog {
         cbRegPrivacy = findViewById(R.id.cbRegPrivacy);
         tvRegPrivacyLabel = findViewById(R.id.tvRegPrivacyLabel);
         cbRegMarketing = findViewById(R.id.cbRegMarketing);
+        tvRegMarketingLabel = findViewById(R.id.tvRegMarketingLabel);
         tvForgotPassword = findViewById(R.id.tvForgotPasswordLink);
         btnSubmit = findViewById(R.id.btnAuthPrimarySubmit);
         tvSubmitText = findViewById(R.id.tvAuthSubmitText);
+
+        panelForgotPassword = findViewById(R.id.panelForgotPassword);
+        etForgotEmail = findViewById(R.id.etForgotEmail);
+        btnForgotSubmit = findViewById(R.id.btnForgotSubmit);
+        tvForgotSubmitText = findViewById(R.id.tvForgotSubmitText);
+        btnForgotBack = findViewById(R.id.btnForgotBack);
 
         panelVerifyEmail = findViewById(R.id.panelVerifyEmail);
         tvVerifyDesc = findViewById(R.id.tvVerifyDesc);
@@ -245,26 +311,192 @@ public class AuthGatekeeperDialog extends Dialog {
         btnBannedLogout = findViewById(R.id.btnBannedLogout);
     }
 
+    private void setBrandAuthTitle() {
+        if (tvAuthTitle == null) return;
+        SpannableStringBuilder sb = new SpannableStringBuilder("llazyrinVPN");
+        sb.setSpan(new ForegroundColorSpan(Color.parseColor("#F8FAFC")), 0, 8, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(new ForegroundColorSpan(Color.parseColor("#34D399")), 8, 11, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        tvAuthTitle.setText(sb);
+    }
+
+    private void applyEdgeToEdgeInsets() {
+        final View root = findViewById(R.id.layoutAuthGatekeeperRoot);
+        if (layoutAuthScrollContent == null) return;
+        final float d = activity.getResources().getDisplayMetrics().density;
+        final int sidePad = (int) (16f * d);
+        final int baseVert = (int) (24f * d);
+
+        int fallbackStatusBar = 0;
+        int resId = activity.getResources().getIdentifier("status_bar_height", "dimen", "android");
+        if (resId > 0) {
+            fallbackStatusBar = activity.getResources().getDimensionPixelSize(resId);
+        }
+        final int minTop = fallbackStatusBar + baseVert;
+        layoutAuthScrollContent.setPadding(sidePad, minTop, sidePad, baseVert);
+
+        if (root != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
+            root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override
+                public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                    int top = minTop;
+                    int bottom = baseVert;
+                    int left = sidePad;
+                    int right = sidePad;
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        android.graphics.Insets sys = insets.getInsets(
+                                WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                        top = Math.max(minTop, sys.top + baseVert);
+                        bottom = Math.max(baseVert, sys.bottom + baseVert);
+                        left = Math.max(sidePad, sys.left + sidePad);
+                        right = Math.max(sidePad, sys.right + sidePad);
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        top = Math.max(minTop, insets.getSystemWindowInsetTop() + baseVert);
+                        bottom = Math.max(baseVert, insets.getSystemWindowInsetBottom() + baseVert);
+                        left = Math.max(sidePad, insets.getSystemWindowInsetLeft() + sidePad);
+                        right = Math.max(sidePad, insets.getSystemWindowInsetRight() + sidePad);
+                    }
+                    layoutAuthScrollContent.setPadding(left, top, right, bottom);
+                    return insets;
+                }
+            });
+            root.requestApplyInsets();
+        }
+    }
+
+    private void setupPrivacyPolicySpan() {
+        if (tvRegPrivacyLabel == null) return;
+        final String fullText = "Принимаю политику конфиденциальности";
+        final String target = "политику конфиденциальности";
+        final int start = fullText.indexOf(target);
+        final int end = start + target.length();
+
+        SpannableString span = new SpannableString(fullText);
+        if (start >= 0) {
+            span.setSpan(new ClickableSpan() {
+                @Override
+                public void onClick(View widget) {
+                    HapticFeedbackHelper.performTick(widget);
+                    new PrivacyPolicyDialog(activity).show();
+                }
+
+                @Override
+                public void updateDrawState(TextPaint ds) {
+                    ds.setColor(Color.parseColor("#34D399"));
+                    ds.setUnderlineText(true);
+                }
+            }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            span.setSpan(new ForegroundColorSpan(Color.parseColor("#34D399")), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            span.setSpan(new StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        tvRegPrivacyLabel.setText(span);
+        tvRegPrivacyLabel.setHighlightColor(Color.TRANSPARENT);
+        tvRegPrivacyLabel.setOnTouchListener(new View.OnTouchListener() {
+            private float downX, downY;
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                int act = event.getActionMasked();
+                if (act == MotionEvent.ACTION_DOWN) {
+                    downX = event.getX();
+                    downY = event.getY();
+                    return true;
+                }
+                if (act == MotionEvent.ACTION_UP) {
+                    float dx = Math.abs(event.getX() - downX);
+                    float dy = Math.abs(event.getY() - downY);
+                    if (dx > 36 || dy > 36) {
+                        return false;
+                    }
+                    TextView tv = (TextView) v;
+                    Layout layout = tv.getLayout();
+                    if (layout != null) {
+                        int x = (int) event.getX() - tv.getTotalPaddingLeft() + tv.getScrollX();
+                        int y = (int) event.getY() - tv.getTotalPaddingTop() + tv.getScrollY();
+                        int line = layout.getLineForVertical(y);
+                        int off = layout.getOffsetForHorizontal(line, x);
+                        if (start >= 0 && off >= start && off <= end) {
+                            HapticFeedbackHelper.performTick(tv);
+                            new PrivacyPolicyDialog(activity).show();
+                            return true;
+                        }
+                    }
+                    if (cbRegPrivacy != null) {
+                        cbRegPrivacy.toggle();
+                        HapticFeedbackHelper.performToggle(cbRegPrivacy, cbRegPrivacy.isChecked());
+                    }
+                    return true;
+                }
+                return false;
+            }
+        });
+    }
+
     private void setupListeners() {
         tabAuthLogin.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { setAuthTabMode(false, true); }
+            @Override public void onClick(View v) {
+                HapticFeedbackHelper.performTick(v);
+                setAuthTabMode(false, true);
+            }
         });
         tabAuthRegister.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { setAuthTabMode(true, true); }
-        });
-
-        tvRegPrivacyLabel.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                new PrivacyPolicyDialog(activity).show();
+                HapticFeedbackHelper.performTick(v);
+                setAuthTabMode(true, true);
             }
         });
 
+        setupPrivacyPolicySpan();
+        if (cbRegPrivacy != null) {
+            cbRegPrivacy.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    HapticFeedbackHelper.performToggle(v, cbRegPrivacy.isChecked());
+                }
+            });
+        }
+        if (tvRegMarketingLabel != null && cbRegMarketing != null) {
+            tvRegMarketingLabel.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    cbRegMarketing.toggle();
+                    HapticFeedbackHelper.performToggle(cbRegMarketing, cbRegMarketing.isChecked());
+                }
+            });
+            cbRegMarketing.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    HapticFeedbackHelper.performToggle(v, cbRegMarketing.isChecked());
+                }
+            });
+        }
+
         tvForgotPassword.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { showForgotPasswordPrompt(); }
+            @Override public void onClick(View v) {
+                HapticFeedbackHelper.performTick(v);
+                showForgotPasswordPrompt();
+            }
         });
 
+        if (btnForgotSubmit != null) {
+            btnForgotSubmit.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    HapticFeedbackHelper.performSoftTap(v);
+                    handleForgotPasswordSubmit();
+                }
+            });
+        }
+        if (btnForgotBack != null) {
+            btnForgotBack.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    HapticFeedbackHelper.performTick(v);
+                    beginCardTransition();
+                    showPanel(panelAuthForms);
+                    setAuthTabMode(false, false);
+                }
+            });
+        }
+
         btnSubmit.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { handleSubmit(); }
+            @Override public void onClick(View v) {
+                HapticFeedbackHelper.performSoftTap(v);
+                handleSubmit();
+            }
         });
 
         btnVerifyCheck.setOnClickListener(new View.OnClickListener() {
@@ -300,13 +532,25 @@ public class AuthGatekeeperDialog extends Dialog {
 
         btnBannedLogout.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
+                HapticFeedbackHelper.performTick(v);
                 AppAuthManager.logout(activity);
                 showPanel(panelAuthForms);
                 setAuthTabMode(false, false);
-                tvAuthTitle.setText("llazyrinVPN");
+                setBrandAuthTitle();
                 tvAuthSubtitle.setText("Войдите под другим аккаунтом");
             }
         });
+    }
+
+    private void beginCardTransition() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT && cardAuthGatekeeperContainer != null) {
+            try {
+                AutoTransition transition = new AutoTransition();
+                transition.setDuration(220L);
+                transition.setInterpolator(new DecelerateInterpolator());
+                TransitionManager.beginDelayedTransition(cardAuthGatekeeperContainer, transition);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private void showPanel(View target) {
@@ -314,6 +558,9 @@ public class AuthGatekeeperDialog extends Dialog {
         panelVerifyEmail.setVisibility(target == panelVerifyEmail ? View.VISIBLE : View.GONE);
         panelDeviceLimit.setVisibility(target == panelDeviceLimit ? View.VISIBLE : View.GONE);
         panelBanned.setVisibility(target == panelBanned ? View.VISIBLE : View.GONE);
+        if (panelForgotPassword != null) {
+            panelForgotPassword.setVisibility(target == panelForgotPassword ? View.VISIBLE : View.GONE);
+        }
         tvAuthStatus.setVisibility(View.GONE);
     }
 
@@ -334,6 +581,7 @@ public class AuthGatekeeperDialog extends Dialog {
         }
 
         isRegisterMode = register;
+        setBrandAuthTitle();
         showPanel(panelAuthForms);
         updateAuthCapsulePosition(register, animate && modeChanged);
         animateAuthTabColors(register, animate && modeChanged);
@@ -647,25 +895,52 @@ public class AuthGatekeeperDialog extends Dialog {
     }
 
     private void showForgotPasswordPrompt() {
-        final EditText input = new EditText(activity);
-        input.setHint("you@example.com");
-        input.setText(etEmail.getText().toString().trim());
-        new AlertDialog.Builder(activity)
-                .setTitle("Сброс пароля")
-                .setMessage("Введите почту аккаунта — отправим ссылку для смены пароля:")
-                .setView(input)
-                .setPositiveButton("Отправить", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface dialog, int which) {
-                        String em = input.getText().toString().trim();
-                        AppAuthManager.forgotPassword(activity, em, new AppAuthManager.AuthCallback() {
-                            @Override public void onResult(AppAuthManager.AuthResult res) {
-                                Toast.makeText(activity, res.message, Toast.LENGTH_LONG).show();
-                            }
-                        });
-                    }
-                })
-                .setNegativeButton("Отмена", null)
-                .show();
+        beginCardTransition();
+        if (panelForgotPassword != null) {
+            showPanel(panelForgotPassword);
+            tvAuthTitle.setText("Сброс пароля");
+            tvAuthSubtitle.setText("Восстановление доступа к аккаунту");
+            if (etForgotEmail != null && etEmail != null) {
+                String currentEmail = etEmail.getText().toString().trim();
+                if (!currentEmail.isEmpty()) {
+                    etForgotEmail.setText(currentEmail);
+                    etForgotEmail.setSelection(currentEmail.length());
+                }
+            }
+            if (tvForgotSubmitText != null) {
+                tvForgotSubmitText.setText("Отправить ссылку");
+            }
+            if (btnForgotSubmit != null) {
+                btnForgotSubmit.setEnabled(true);
+            }
+        }
+    }
+
+    private void handleForgotPasswordSubmit() {
+        if (etForgotEmail == null) return;
+        final String em = etForgotEmail.getText().toString().trim();
+        if (em.isEmpty() || !em.contains("@")) {
+            showStatus("Введите корректный адрес электронной почты", false);
+            return;
+        }
+        if (btnForgotSubmit != null) btnForgotSubmit.setEnabled(false);
+        if (tvForgotSubmitText != null) tvForgotSubmitText.setText("Отправка...");
+
+        AppAuthManager.forgotPassword(activity, em, new AppAuthManager.AuthCallback() {
+            @Override
+            public void onResult(AppAuthManager.AuthResult res) {
+                if (btnForgotSubmit != null) btnForgotSubmit.setEnabled(true);
+                if (tvForgotSubmitText != null) tvForgotSubmitText.setText("Отправить ссылку");
+                if (res.ok) {
+                    HapticFeedbackHelper.performSuccess(activity);
+                    showStatus(res.message != null && !res.message.isEmpty()
+                            ? res.message
+                            : "Ссылка для сброса пароля отправлена на " + em, true);
+                } else {
+                    showStatus(res.message != null ? res.message : "Не удалось отправить письмо", false);
+                }
+            }
+        });
     }
 
     private void completeAuthSuccess() {
@@ -683,6 +958,13 @@ public class AuthGatekeeperDialog extends Dialog {
 
     @Override
     public void onBackPressed() {
+        if (panelForgotPassword != null && panelForgotPassword.getVisibility() == View.VISIBLE) {
+            HapticFeedbackHelper.performTick(panelForgotPassword);
+            beginCardTransition();
+            showPanel(panelAuthForms);
+            setAuthTabMode(false, false);
+            return;
+        }
         // Non-dismissible: user must authenticate / verify / cannot bypass ban screen
     }
 }

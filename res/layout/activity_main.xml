@@ -40,18 +40,19 @@
             android:paddingEnd="16dp"
             android:paddingBottom="8dp">
 
-            <!-- Content Row (h = 48dp) cleanly separated from top status padding -->
+            <!-- Content Row (h = 56dp on 8dp grid) cleanly separated from top status padding -->
             <RelativeLayout
+                android:id="@+id/headerContentRow"
                 android:layout_width="match_parent"
-                android:layout_height="48dp"
+                android:layout_height="56dp"
                 android:clipChildren="false"
                 android:clipToPadding="false">
 
-                <!-- Left Info / Goblin Icon Button (38x38dp) -->
+                <!-- Left Info / Goblin Icon Button (48x48dp touch target + TouchDelegate expansion) -->
                 <FrameLayout
                     android:id="@+id/btnGoblinBadge"
-                    android:layout_width="38dp"
-                    android:layout_height="38dp"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
                     android:layout_alignParentStart="true"
                     android:layout_centerVertical="true"
                     android:background="@drawable/bg_m3_icon_btn"
@@ -60,8 +61,8 @@
 
                     <ImageView
                         android:id="@+id/ivGoblinLogo"
-                        android:layout_width="28dp"
-                        android:layout_height="28dp"
+                        android:layout_width="32dp"
+                        android:layout_height="32dp"
                         android:layout_gravity="center"
                         android:contentDescription="@string/app_name"
                         android:scaleType="fitCenter"

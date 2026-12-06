@@ -10,6 +10,7 @@
         android:layout_height="match_parent" />
 
     <ScrollView
+        android:id="@+id/scrollAuthGatekeeper"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:fillViewport="true"
@@ -17,6 +18,7 @@
         android:scrollbars="none">
 
         <LinearLayout
+            android:id="@+id/layoutAuthScrollContent"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center"
@@ -26,7 +28,7 @@
             android:paddingEnd="16dp"
             android:paddingBottom="32dp">
 
-            <LinearLayout
+            <ru.llazyrin.goblinvpn.ui.AdaptiveContainer
                 android:id="@+id/cardAuthGatekeeperContainer"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -34,42 +36,58 @@
                 android:orientation="vertical"
                 android:padding="24dp">
 
-                <!-- Header Brand Icon -->
-                <FrameLayout
-                    android:id="@+id/frameAuthIcon"
-                    android:layout_width="64dp"
-                    android:layout_height="64dp"
-                    android:layout_gravity="center_horizontal"
-                    android:background="@drawable/bg_lock_capsule">
-
-                    <ImageView
-                        android:layout_width="36dp"
-                        android:layout_height="36dp"
-                        android:layout_gravity="center"
-                        android:contentDescription="@string/app_name"
-                        android:src="@drawable/ic_goblin_head" />
-                </FrameLayout>
-
-                <TextView
-                    android:id="@+id/tvAuthTitle"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="16dp"
-                    android:text="llazyrinVPN"
-                    android:textColor="#F8FAFC"
-                    android:textSize="21sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/tvAuthSubtitle"
+                <!-- Website-Style Header: Rounded Square Logo Left + Bold Brand Title Right -->
+                <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:gravity="center"
-                    android:text="Войдите или создайте аккаунт по почте"
-                    android:textColor="#94A3B8"
-                    android:textSize="13sp" />
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <FrameLayout
+                        android:id="@+id/frameAuthIcon"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:background="@drawable/bg_auth_brand_square"
+                        android:padding="2dp">
+
+                        <ImageView
+                            android:id="@+id/ivAuthBrandLogo"
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent"
+                            android:contentDescription="@string/app_name"
+                            android:scaleType="centerCrop"
+                            android:src="@drawable/ic_goblin_head" />
+                    </FrameLayout>
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="12dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:id="@+id/tvAuthTitle"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:gravity="start"
+                            android:letterSpacing="-0.02"
+                            android:text="llazyrinVPN"
+                            android:textColor="#F8FAFC"
+                            android:textSize="22sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvAuthSubtitle"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:gravity="start"
+                            android:text="Вход и регистрация по почте"
+                            android:textColor="#94A3B8"
+                            android:textSize="12.5sp" />
+                    </LinearLayout>
+                </LinearLayout>
 
                 <!-- Status / Error Message Banner -->
                 <TextView
@@ -267,7 +285,8 @@
                                 android:layout_weight="1"
                                 android:clickable="true"
                                 android:focusable="true"
-                                android:text="Принимаю политику конфиденциальности (нажмите для чтения)"
+                                android:lineSpacingExtra="2dp"
+                                android:text="Принимаю политику конфиденциальности"
                                 android:textColor="#CBD5E1"
                                 android:textSize="12.5sp" />
                         </LinearLayout>
@@ -495,7 +514,87 @@
                         android:textSize="12.5sp" />
                 </LinearLayout>
 
-            </LinearLayout>
+                <!-- PANEL 5: FORGOT PASSWORD (Branded 8dp Grid) -->
+                <LinearLayout
+                    android:id="@+id/panelForgotPassword"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:lineSpacingExtra="3dp"
+                        android:text="Введите электронную почту аккаунта — мы отправим ссылку для создания нового пароля."
+                        android:textColor="#CBD5E1"
+                        android:textSize="13.5sp" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:text="Электронная почта"
+                        android:textColor="#94A3B8"
+                        android:textSize="12sp" />
+
+                    <EditText
+                        android:id="@+id/etForgotEmail"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:layout_marginTop="4dp"
+                        android:background="@drawable/bg_m3_input_flat"
+                        android:hint="you@example.com"
+                        android:inputType="textEmailAddress"
+                        android:paddingStart="16dp"
+                        android:paddingEnd="16dp"
+                        android:singleLine="true"
+                        android:textColor="#F8FAFC"
+                        android:textColorHint="#64748B"
+                        android:textSize="14.5sp" />
+
+                    <FrameLayout
+                        android:id="@+id/btnForgotSubmit"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:layout_marginTop="24dp"
+                        android:background="@drawable/bg_btn_emerald_gradient"
+                        android:clickable="true"
+                        android:focusable="true">
+
+                        <TextView
+                            android:id="@+id/tvForgotSubmitText"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center"
+                            android:text="Отправить ссылку"
+                            android:textColor="#052A15"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+                    </FrameLayout>
+
+                    <FrameLayout
+                        android:id="@+id/btnForgotBack"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:layout_marginTop="12dp"
+                        android:background="@drawable/bg_btn_gatekeeper_frosted"
+                        android:clickable="true"
+                        android:focusable="true">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center"
+                            android:text="← Вернуться ко входу"
+                            android:textColor="#34D399"
+                            android:textSize="14.5sp"
+                            android:textStyle="bold" />
+                    </FrameLayout>
+                </LinearLayout>
+
+            </ru.llazyrin.goblinvpn.ui.AdaptiveContainer>
         </LinearLayout>
     </ScrollView>
 </FrameLayout>

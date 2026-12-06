@@ -42,7 +42,9 @@ import ru.llazyrin.goblinvpn.model.NetworkPreferences;
 import ru.llazyrin.goblinvpn.model.VpnServer;
 import ru.llazyrin.goblinvpn.nodes.NodeId;
 import ru.llazyrin.goblinvpn.nodes.NodeRegistry;
+import ru.llazyrin.goblinvpn.nodes.routing.CellularConfigScorer;
 import ru.llazyrin.goblinvpn.nodes.routing.DegradationPredictor;
+import ru.llazyrin.goblinvpn.nodes.routing.OnlineCalibrationLayer;
 import ru.llazyrin.goblinvpn.nodes.routing.PredictiveRoutingNode;
 import ru.llazyrin.goblinvpn.nodes.routing.QualitySnapshot;
 import ru.llazyrin.goblinvpn.nodes.routing.SwitchExecutor;
@@ -213,6 +215,10 @@ public class AutoSwitchEngine {
     private long lastTrafficRxBytes = 0;
     private long lastTrafficTxBytes = 0;
     private long lastTrafficTimestampMs = 0;
+    private volatile long connectedSessionStartMs = 0L;
+    private volatile long connectAttemptStartMs = 0L;
+    private volatile boolean pendingPredictiveFeedback = false;
+    private volatile long pendingPredictiveFeedbackMs = 0L;
     private volatile long lastKeepAliveRxBytes = 0L;
     private volatile long lastKeepAlivePingMs = 0L;
     private final Map<String, Long> lastCommunityReportMs = new ConcurrentHashMap<>();
@@ -254,6 +260,8 @@ public class AutoSwitchEngine {
 
                 @Override
                 public boolean onRequestPreemptiveSwitch(DegradationPredictor.PredictionResult prediction, QualitySnapshot snapshot) {
+                    pendingPredictiveFeedback = true;
+                    pendingPredictiveFeedbackMs = SystemClock.elapsedRealtime();
                     triggerAutoSwitch("Предиктивная маршрутизация: " + (prediction != null ? prediction.reason : "DEGRADATION"));
                     return true;
                 }
@@ -455,6 +463,12 @@ public class AutoSwitchEngine {
         sessionHandshakeFailedKeys.clear();
         sessionWaveFailedKeys.clear();
         currentConnectedServer = server;
+        if (server != null) {
+            boolean cellular = WhitelistPoolManager.isRunningOnCellular(appContext);
+            long hsMs = connectAttemptStartMs > 0L ? Math.max(100L, SystemClock.elapsedRealtime() - connectAttemptStartMs) : 600L;
+            CellularConfigScorer.recordHandshakeAttempt(appContext, cfgId(server), cellular, true, hsMs);
+            connectAttemptStartMs = 0L;
+        }
         AppLogger.i(TAG, "✅ AutoSwitchEngine: Handshake verified on "
                 + (server != null ? server.getDisplayName() : "node") + ". Failover attempts reset.");
     }
@@ -1008,6 +1022,10 @@ public class AutoSwitchEngine {
         List<VpnServer> orderedCandidates = new ArrayList<>(candidates.size());
         orderedCandidates.addAll(diversifyBySubnet24(healthyRaw));
         orderedCandidates.addAll(diversifyBySubnet24(penalizedRaw));
+        if (NodeRegistry.isNodeEnabled(NodeId.PREDICTIVE_ROUTING)) {
+            orderedCandidates = CellularConfigScorer.rankCandidates(appContext, orderedCandidates, true);
+        }
+        connectAttemptStartMs = SystemClock.elapsedRealtime();
 
         // Identify valid non-failing sticky node so it is TCP-checked and placed at Slot #1 of Wave 1 if reachable
         VpnServer sticky = null;
@@ -1281,11 +1299,21 @@ public class AutoSwitchEngine {
             recordSwitchedServer(failedServer.getServerKey());
             failedServer.setAlive(false);
             sessionHandshakeFailedKeys.add(isCellular ? cfgId(failedServer) : failedServer.getServerKey().toLowerCase(Locale.ROOT));
+            CellularConfigScorer.recordHandshakeAttempt(appContext, cfgId(failedServer), isCellular, false, 0L);
             if (!isCellular) {
                 MobileProvenConfigStorage.getInstance(appContext).recordWifiFailure(failedServer.getServerKey());
             }
             AppLogger.w(TAG, "⚡ Initial handshake failed on [" + failedServer.getDisplayName()
                     + " (" + failedServer.getHost() + ")]. Failure attempt #" + attempt);
+        }
+        if (pendingPredictiveFeedback && (SystemClock.elapsedRealtime() - pendingPredictiveFeedbackMs) < 35_000L) {
+            pendingPredictiveFeedback = false;
+            try {
+                PredictiveRoutingNode pr = PredictiveRoutingNode.getInstance();
+                if (pr.isInitialized()) {
+                    pr.recordOnlineOutcome(OnlineCalibrationLayer.OutcomeType.FALSE_POSITIVE_SWITCH, isCellular ? "cellular" : "wifi");
+                }
+            } catch (Throwable ignored) {}
         }
 
         int maxAttempts = isCellular ? 4 : (prefs.isAutoSwitchServerEnabled() ? 8 : 4);
@@ -1876,6 +1904,7 @@ public class AutoSwitchEngine {
     public synchronized void onVpnConnected(VpnServer server) {
         this.currentConnectedServer = server;
         this.lastSwitchTimestampMs = SystemClock.elapsedRealtime();
+        this.connectedSessionStartMs = this.lastSwitchTimestampMs;
         this.consecutiveDegradationCount = 0;
         this.consecutiveDropCount = 0;
         this.lastTrafficRxBytes = TrafficStats.getUidRxBytes(Process.myUid());
@@ -1892,6 +1921,13 @@ public class AutoSwitchEngine {
     }
 
     public synchronized void onVpnDisconnected() {
+        VpnServer prev = this.currentConnectedServer;
+        if (prev != null && this.connectedSessionStartMs > 0L) {
+            long durMs = Math.max(0L, SystemClock.elapsedRealtime() - this.connectedSessionStartMs);
+            boolean cellular = WhitelistPoolManager.isRunningOnCellular(appContext);
+            CellularConfigScorer.recordSessionStability(appContext, cfgId(prev), cellular, durMs);
+        }
+        this.connectedSessionStartMs = 0L;
         this.currentConnectedServer = null;
         this.consecutiveSwitchCount = 0;
         this.consecutiveDropCount = 0;
@@ -1924,11 +1960,29 @@ public class AutoSwitchEngine {
             recordServerFailure(failedServer.getServerKey());
             recordSwitchedServer(failedServer.getServerKey());
             ServerPenaltyManager.getInstance(appContext).recordFailure(failedServer.getServerKey());
+            if (connectedSessionStartMs > 0L) {
+                long durMs = Math.max(0L, SystemClock.elapsedRealtime() - connectedSessionStartMs);
+                CellularConfigScorer.recordSessionStability(appContext, cfgId(failedServer), isCellular, durMs);
+            }
             if (isCellular) {
                 MobileProvenConfigStorage.getInstance(appContext).recordFailure(failedServer.getServerKey());
             } else {
                 MobileProvenConfigStorage.getInstance(appContext).recordWifiFailure(failedServer.getServerKey());
             }
+        }
+        if (NodeRegistry.isNodeEnabled(NodeId.PREDICTIVE_ROUTING)) {
+            try {
+                PredictiveRoutingNode pr = PredictiveRoutingNode.getInstance();
+                if (pr.isInitialized()) {
+                    long elapsedSinceSwitch = SystemClock.elapsedRealtime() - pendingPredictiveFeedbackMs;
+                    if (pendingPredictiveFeedback && elapsedSinceSwitch < 25_000L) {
+                        pendingPredictiveFeedback = false;
+                        pr.recordOnlineOutcome(OnlineCalibrationLayer.OutcomeType.FALSE_POSITIVE_SWITCH, isCellular ? "cellular" : "wifi");
+                    } else {
+                        pr.recordOnlineOutcome(OnlineCalibrationLayer.OutcomeType.MISSED_DEGRADATION, isCellular ? "cellular" : "wifi");
+                    }
+                }
+            } catch (Throwable ignored) {}
         }
         AppLogger.w(TAG, "⚡ Unexpected tunnel drop detected: " + reason);
 
@@ -2694,6 +2748,16 @@ public class AutoSwitchEngine {
 
         // Сброс экспоненциального бэкоффа кулдауна при стабильной работе соединения (2 минуты)
         if (livePing > 0 || hasDataFlowImmunity) {
+            if (pendingPredictiveFeedback && (now - pendingPredictiveFeedbackMs >= 45_000L)
+                    && NodeRegistry.isNodeEnabled(NodeId.PREDICTIVE_ROUTING)) {
+                pendingPredictiveFeedback = false;
+                try {
+                    PredictiveRoutingNode pr = PredictiveRoutingNode.getInstance();
+                    if (pr.isInitialized()) {
+                        pr.recordOnlineOutcome(OnlineCalibrationLayer.OutcomeType.HELPFUL_SWITCH, isCellular ? "cellular" : "wifi");
+                    }
+                } catch (Throwable ignored) {}
+            }
             if (now - lastSwitchTimestampMs >= HEALTHY_STABILITY_WINDOW_MS) {
                 if (consecutiveSwitchCount > 0) {
                     AppLogger.d(TAG, "Tunnel stable for " + (HEALTHY_STABILITY_WINDOW_MS / 1000) + "s, resetting switch backoff.");

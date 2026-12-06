@@ -1,7 +1,8 @@
 # GoblinVPN Android — Agent Guide
 
 ## Build & Constraints
-- **Build APK**: `python D:\build_b81.py` (outputs `dist\llazyrinVPN_v3.0.0_b81.apk`)
+- **Build APK**: `python D:\build_b83.py` (outputs `dist\llazyrinVPN_v3.1.1_b83.apk`)
+- **Release Strategy**: Release **patches** (`v3.1.x` / incremental `versionCode`) rather than jumping major/minor versions unless explicitly requested.
 - **Toolchain**: Pure **Java 8** (`javac -encoding UTF-8 -source 8 -target 8`), **minSdk 21**, **NO Gradle**, **NO AndroidX**, **NO Java 9+ APIs** (`List.of`, `var`, `isBlank`, etc.).
 - **Node Registry**: `nodes/NodeRegistry.java` (`goblin_node_flags` prefs, ~1ns `isEnabled(NodeId)`, remote overrides via `/heartbeat` `"node_flags"`).
 

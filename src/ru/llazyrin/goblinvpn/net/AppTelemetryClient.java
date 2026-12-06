@@ -61,6 +61,7 @@ public class AppTelemetryClient {
     public static final String LOGS_URL = "https://llazyrin.online/api/app/logs";
     public static final String COMMUNITY_SERVERS_SHARE_URL = "https://llazyrin.online/api/app/community/servers/share";
     public static final String AUTH_CHECK_SUBSCRIPTION_URL = "https://llazyrin.online/api/app/auth/check-subscription";
+    public static final String ROUTING_FEEDBACK_URL = "https://llazyrin.online/api/app/routing/feedback";
 
     private static final String PREF_NAME = "goblin_vpn_telemetry";
     private static final String PREF_REMOTE_LOGGING = "remote_logging_enabled";
@@ -104,6 +105,25 @@ public class AppTelemetryClient {
 
     public static boolean isRemoteLoggingEnabled() {
         return remoteLoggingEnabled;
+    }
+
+    /**
+     * Checks whether anonymous diagnostics/routing telemetry is enabled by the user.
+     */
+    public static boolean isLoggingEnabled(Context context) {
+        if (context == null) {
+            return false;
+        }
+        init(context);
+        Context targetCtx = context.getApplicationContext();
+        if (targetCtx == null) {
+            targetCtx = context;
+        }
+        try {
+            return NetworkPreferences.getInstance(targetCtx).isUserLoggingConsentGranted();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public static void setRemoteLoggingEnabled(final boolean enabled) {
@@ -612,6 +632,89 @@ public class AppTelemetryClient {
                             }
                         });
                     }
+                } finally {
+                    if (conn != null) {
+                        try {
+                            conn.disconnect();
+                        } catch (Exception ignored) {}
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * Sends anonymous, zero-PII predictive routing outcome & window telemetry to
+     * https://llazyrin.online/api/app/routing/feedback strictly when isLoggingEnabled(ctx) is true.
+     */
+    public static void sendRoutingFeedbackAsync(final Context context, final JSONObject samplePayload) {
+        if (context == null || samplePayload == null || !isLoggingEnabled(context)) {
+            return;
+        }
+        init(context);
+        final Context currentContext = (appContext != null) ? appContext : context.getApplicationContext();
+        final String payloadSnapshot = samplePayload.toString();
+
+        EXECUTOR.execute(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                try {
+                    if (!isLoggingEnabled(currentContext)) {
+                        return;
+                    }
+                    JSONObject src = new JSONObject(payloadSnapshot);
+                    String rawNet = src.optString("network_type", "cellular").trim().toLowerCase(Locale.US);
+                    String networkType = rawNet.contains("wifi") ? "wifi" : "cellular";
+                    String outcome = src.optString("outcome", "").trim().toUpperCase(Locale.US);
+                    if (outcome.isEmpty()) {
+                        return;
+                    }
+
+                    double predictedRisk = src.optDouble("predicted_risk", 0.0);
+                    double calibratedRisk = src.optDouble("calibrated_risk", predictedRisk);
+                    if (Double.isNaN(predictedRisk) || Double.isInfinite(predictedRisk)) predictedRisk = 0.0;
+                    if (Double.isNaN(calibratedRisk) || Double.isInfinite(calibratedRisk)) calibratedRisk = predictedRisk;
+                    predictedRisk = Math.max(0.0, Math.min(1.0, predictedRisk));
+                    calibratedRisk = Math.max(0.0, Math.min(1.0, calibratedRisk));
+
+                    Object windowFeatures = src.opt("window_features");
+                    if (windowFeatures == null) {
+                        windowFeatures = new JSONObject();
+                    }
+
+                    String appVersion = src.optString("app_version", "").trim();
+                    if (appVersion.isEmpty()) {
+                        appVersion = getAppVersion(currentContext);
+                    }
+
+                    // Strict zero-PII whitelist payload
+                    JSONObject sanitized = new JSONObject();
+                    sanitized.put("network_type", networkType);
+                    sanitized.put("outcome", outcome);
+                    sanitized.put("predicted_risk", predictedRisk);
+                    sanitized.put("calibrated_risk", calibratedRisk);
+                    sanitized.put("window_features", windowFeatures);
+                    sanitized.put("app_version", appVersion);
+
+                    byte[] postData = sanitized.toString().getBytes(StandardCharsets.UTF_8);
+
+                    conn = openHttpsConnection(ROUTING_FEEDBACK_URL);
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                    conn.setRequestProperty("Accept", "application/json");
+                    conn.setFixedLengthStreamingMode(postData.length);
+
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(postData);
+                        os.flush();
+                    }
+
+                    int code = conn.getResponseCode();
+                    Log.d(TAG, "sendRoutingFeedbackAsync outcome=" + outcome + ", net=" + networkType + ", code=" + code);
+                } catch (Exception e) {
+                    Log.w(TAG, "sendRoutingFeedbackAsync failed gracefully: " + e.getMessage());
                 } finally {
                     if (conn != null) {
                         try {

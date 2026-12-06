@@ -6,8 +6,10 @@ import android.os.Build;
 import android.os.PowerManager;
 import android.os.SystemClock;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
+import ru.llazyrin.goblinvpn.net.AppTelemetryClient;
 import ru.llazyrin.goblinvpn.nodes.AppNode;
 import ru.llazyrin.goblinvpn.nodes.NodeId;
 import ru.llazyrin.goblinvpn.service.AppLogger;
@@ -27,6 +29,7 @@ public class PredictiveRoutingNode implements AppNode {
     private static final String KEY_ENABLED = "predictive_routing_enabled";
     private static final String KEY_SWITCH_THRESHOLD = "adaptive_switch_threshold";
     private static final long ACTIVE_TX_GATING_MIN_BYTES = 512L;
+    private static final long HEALTHY_SURVIVAL_INTERVAL_MS = 120_000L;
 
     private static volatile PredictiveRoutingNode instance;
 
@@ -39,6 +42,10 @@ public class PredictiveRoutingNode implements AppNode {
     private volatile boolean initialized = false;
     private volatile boolean enabled = true;
     private volatile long lastTickTimestampMs = 0L;
+    private volatile long healthyStreakStartMs = -1L;
+    private volatile QualitySnapshot lastSnapshot = null;
+    private volatile float[] lastFeatureVector = new float[QualitySnapshot.FEATURE_COUNT];
+    private volatile byte[][] lastQuantizedWindow = null;
     private volatile DegradationPredictor.PredictionResult lastPrediction = null;
     private volatile SwitchExecutor.ExecutionDecision lastDecision = SwitchExecutor.ExecutionDecision.NO_ACTION;
 
@@ -101,6 +108,7 @@ public class PredictiveRoutingNode implements AppNode {
         this.enabled = prefs.getBoolean(KEY_ENABLED, true);
         float savedThreshold = prefs.getFloat(KEY_SWITCH_THRESHOLD, (float) DegradationPredictor.DEFAULT_SWITCH_THRESHOLD);
         predictor.setSwitchThreshold(savedThreshold);
+        predictor.initCalibration(appContext);
 
         boolean loaded = model.loadFromAsset(appContext, TFLiteDegradationModel.DEFAULT_ASSET_NAME);
         initialized = true;
@@ -116,6 +124,9 @@ public class PredictiveRoutingNode implements AppNode {
             monitor.resetWindow();
             predictor.resetState();
             executor.reset();
+            healthyStreakStartMs = -1L;
+            lastSnapshot = null;
+            lastQuantizedWindow = null;
         }
         Context ctx = this.appContext;
         if (ctx != null) {
@@ -194,8 +205,24 @@ public class PredictiveRoutingNode implements AppNode {
         DegradationPredictor.PredictionResult prediction = predictor.predict(snapshot);
         SwitchExecutor.ExecutionDecision decision = executor.execute(prediction, snapshot, sample.timestampMs);
 
+        this.lastSnapshot = snapshot;
+        this.lastFeatureVector = snapshot.getLatestFeaturesCopy();
+        this.lastQuantizedWindow = snapshot.getQuantizedWindow2D();
         this.lastPrediction = prediction;
         this.lastDecision = decision;
+
+        if (snapshot.windowReady && prediction.riskLevel == DegradationPredictor.RiskLevel.HEALTHY) {
+            if (healthyStreakStartMs < 0L || sample.timestampMs < healthyStreakStartMs) {
+                healthyStreakStartMs = sample.timestampMs;
+            } else if ((sample.timestampMs - healthyStreakStartMs) >= HEALTHY_SURVIVAL_INTERVAL_MS) {
+                healthyStreakStartMs = sample.timestampMs;
+                recordOnlineOutcome(
+                        OnlineCalibrationLayer.OutcomeType.HEALTHY_SURVIVAL,
+                        resolveNetworkBucket(snapshot.transportType, snapshot.networkKey));
+            }
+        } else {
+            healthyStreakStartMs = -1L;
+        }
 
         if (decision == SwitchExecutor.ExecutionDecision.SWITCH_EXECUTED
                 || decision == SwitchExecutor.ExecutionDecision.PRE_WARM_TRIGGERED) {
@@ -224,6 +251,116 @@ public class PredictiveRoutingNode implements AppNode {
                 + ", adaptedThreshold=" + String.format(java.util.Locale.US, "%.2f", updatedThreshold));
     }
 
+    /**
+     * Applies on-device online calibration SGD for the observed outcome and dispatches
+     * anonymous zero-PII window telemetry when user diagnostics logging is enabled.
+     */
+    public synchronized float[] recordOnlineOutcome(
+            OnlineCalibrationLayer.OutcomeType outcome,
+            String networkKey) {
+        if (outcome == null) {
+            return predictor.getCalibrationLayer().getWeightsCopy(networkKey);
+        }
+
+        QualitySnapshot snap = this.lastSnapshot;
+        String effectiveNetKey = (networkKey != null && !networkKey.trim().isEmpty())
+                ? OnlineCalibrationLayer.normalizeNetworkKey(networkKey)
+                : (snap != null
+                        ? resolveNetworkBucket(snap.transportType, snap.networkKey)
+                        : OnlineCalibrationLayer.NETWORK_CELLULAR);
+
+        float[] features = (snap != null)
+                ? snap.latestFeatures
+                : this.lastFeatureVector;
+
+        DegradationPredictor.PredictionResult pred = this.lastPrediction;
+        float calibratedRisk = (pred != null) ? (float) pred.riskScore : 0.5f;
+        float rawPredictedRisk = (pred != null) ? (float) pred.rawRiskScore : calibratedRisk;
+
+        float[] updatedWeights = predictor.recordOnlineOutcome(
+                outcome, effectiveNetKey, features, calibratedRisk);
+
+        if (outcome == OnlineCalibrationLayer.OutcomeType.HELPFUL_SWITCH) {
+            recordSwitchOutcome(true);
+        } else if (outcome == OnlineCalibrationLayer.OutcomeType.FALSE_POSITIVE_SWITCH) {
+            recordSwitchOutcome(false);
+        }
+
+        Context ctx = this.appContext;
+        if (ctx != null && AppTelemetryClient.isLoggingEnabled(ctx)) {
+            JSONObject payload = buildAnonymousTelemetryPayload(
+                    effectiveNetKey, outcome, rawPredictedRisk, calibratedRisk, snap, features, this.lastQuantizedWindow);
+            if (payload != null) {
+                AppTelemetryClient.sendRoutingFeedbackAsync(ctx, payload);
+            }
+        }
+
+        AppLogger.d(TAG, "Online calibration update: outcome=" + outcome.name()
+                + ", net=" + effectiveNetKey
+                + ", calibratedRisk=" + String.format(java.util.Locale.US, "%.4f", calibratedRisk)
+                + ", bias=" + String.format(java.util.Locale.US, "%.4f", updatedWeights[OnlineCalibrationLayer.FEATURE_COUNT]));
+        return updatedWeights;
+    }
+
+    private static String resolveNetworkBucket(String transportType, String networkKey) {
+        if (QualitySample.TRANSPORT_WIFI.equalsIgnoreCase(transportType)) {
+            return OnlineCalibrationLayer.NETWORK_WIFI;
+        }
+        return OnlineCalibrationLayer.normalizeNetworkKey(networkKey);
+    }
+
+    private static JSONObject buildAnonymousTelemetryPayload(
+            String networkType,
+            OnlineCalibrationLayer.OutcomeType outcome,
+            float predictedRisk,
+            float calibratedRisk,
+            QualitySnapshot snap,
+            float[] features,
+            byte[][] quantized2d) {
+        try {
+            JSONObject windowFeatures = new JSONObject();
+            JSONArray latestArr = new JSONArray();
+            if (features != null) {
+                for (int i = 0; i < Math.min(QualitySnapshot.FEATURE_COUNT, features.length); i++) {
+                    latestArr.put(Math.round(features[i] * 10000.0) / 10000.0);
+                }
+            }
+            windowFeatures.put("latest", latestArr);
+
+            if (quantized2d != null) {
+                JSONArray ringArr = new JSONArray();
+                for (int t = 0; t < quantized2d.length; t++) {
+                    JSONArray stepArr = new JSONArray();
+                    for (int f = 0; f < quantized2d[t].length; f++) {
+                        stepArr.put((int) quantized2d[t][f]);
+                    }
+                    ringArr.put(stepArr);
+                }
+                windowFeatures.put("quantized_12x8", ringArr);
+            }
+
+            if (snap != null) {
+                windowFeatures.put("baseline_rtt_ms", Math.round(snap.baselineRttMs * 10.0) / 10.0);
+                windowFeatures.put("current_rtt_ms", Math.round(snap.currentRttMs * 10.0) / 10.0);
+                windowFeatures.put("mad_jitter_ms", Math.round(snap.madJitterMs * 10.0) / 10.0);
+                windowFeatures.put("rtt_slope", Math.round(snap.rttSlopeMsPerStep * 100.0) / 100.0);
+                windowFeatures.put("loss_rate", Math.round(snap.recentLossRate * 1000.0) / 1000.0);
+                windowFeatures.put("tx_no_rx_stalls", snap.consecutiveTxNoRxStalls);
+                windowFeatures.put("signal_summary", snap.dominantSignalSummary);
+            }
+
+            JSONObject payload = new JSONObject();
+            payload.put("network_type", OnlineCalibrationLayer.normalizeNetworkKey(networkType));
+            payload.put("outcome", outcome.name());
+            payload.put("predicted_risk", Math.round(predictedRisk * 10000.0) / 10000.0);
+            payload.put("calibrated_risk", Math.round(calibratedRisk * 10000.0) / 10000.0);
+            payload.put("window_features", windowFeatures);
+            return payload;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     public NetworkQualityMonitor getMonitor() {
         return monitor;
     }
@@ -244,6 +381,22 @@ public class PredictiveRoutingNode implements AppNode {
         return lastPrediction;
     }
 
+    public QualitySnapshot getLastSnapshot() {
+        return lastSnapshot;
+    }
+
+    public float[] getLastFeatureVector() {
+        return lastFeatureVector;
+    }
+
+    public byte[][] getLastQuantizedWindow() {
+        return lastQuantizedWindow;
+    }
+
+    public OnlineCalibrationLayer getCalibrationLayer() {
+        return predictor.getCalibrationLayer();
+    }
+
     public SwitchExecutor.ExecutionDecision getLastDecision() {
         return lastDecision;
     }
@@ -253,6 +406,9 @@ public class PredictiveRoutingNode implements AppNode {
         predictor.resetState();
         executor.reset();
         model.close();
+        healthyStreakStartMs = -1L;
+        lastSnapshot = null;
+        lastQuantizedWindow = null;
         initialized = false;
     }
 

@@ -16,6 +16,7 @@ public class DegradationPredictor {
     public static final class PredictionResult {
         public final RiskLevel riskLevel;
         public final double riskScore;
+        public final double rawRiskScore;
         public final String reason;
         public final boolean shouldPreWarm;
         public final boolean shouldPreemptiveSwitch;
@@ -28,8 +29,20 @@ public class DegradationPredictor {
                 boolean shouldPreWarm,
                 boolean shouldPreemptiveSwitch,
                 long inferenceTimeNanos) {
+            this(riskLevel, riskScore, riskScore, reason, shouldPreWarm, shouldPreemptiveSwitch, inferenceTimeNanos);
+        }
+
+        public PredictionResult(
+                RiskLevel riskLevel,
+                double riskScore,
+                double rawRiskScore,
+                String reason,
+                boolean shouldPreWarm,
+                boolean shouldPreemptiveSwitch,
+                long inferenceTimeNanos) {
             this.riskLevel = riskLevel;
             this.riskScore = riskScore;
+            this.rawRiskScore = rawRiskScore;
             this.reason = reason != null ? reason : "NOMINAL";
             this.shouldPreWarm = shouldPreWarm;
             this.shouldPreemptiveSwitch = shouldPreemptiveSwitch;
@@ -40,6 +53,7 @@ public class DegradationPredictor {
         public String toString() {
             return "PredictionResult{riskLevel=" + riskLevel
                     + ", riskScore=" + String.format(java.util.Locale.US, "%.4f", riskScore)
+                    + ", rawRiskScore=" + String.format(java.util.Locale.US, "%.4f", rawRiskScore)
                     + ", reason='" + reason + '\''
                     + ", preWarm=" + shouldPreWarm
                     + ", switch=" + shouldPreemptiveSwitch + '}';
@@ -54,6 +68,7 @@ public class DegradationPredictor {
     public static final double MAX_SWITCH_THRESHOLD = 0.94;
 
     private final TFLiteDegradationModel model;
+    private final OnlineCalibrationLayer calibrationLayer;
     private volatile double preWarmThreshold = DEFAULT_PREWARM_THRESHOLD;
     private volatile double switchThreshold = DEFAULT_SWITCH_THRESHOLD;
     private volatile double recoveryThreshold = DEFAULT_RECOVERY_THRESHOLD;
@@ -62,18 +77,31 @@ public class DegradationPredictor {
     private int consecutiveBorderlineCritical = 0;
 
     public DegradationPredictor(TFLiteDegradationModel model) {
+        this(model, new OnlineCalibrationLayer());
+    }
+
+    public DegradationPredictor(TFLiteDegradationModel model, OnlineCalibrationLayer calibrationLayer) {
         if (model == null) {
             throw new IllegalArgumentException("model must not be null");
         }
         this.model = model;
+        this.calibrationLayer = calibrationLayer != null ? calibrationLayer : new OnlineCalibrationLayer();
+    }
+
+    public void initCalibration(Object androidContext) {
+        calibrationLayer.init(androidContext);
+    }
+
+    public OnlineCalibrationLayer getCalibrationLayer() {
+        return calibrationLayer;
     }
 
     public synchronized PredictionResult predict(QualitySnapshot snapshot) {
         if (snapshot == null) {
-            return new PredictionResult(RiskLevel.HEALTHY, 0.0, "NULL_SNAPSHOT", false, false, 0L);
+            return new PredictionResult(RiskLevel.HEALTHY, 0.0, 0.0, "NULL_SNAPSHOT", false, false, 0L);
         }
         if (!snapshot.windowReady) {
-            return new PredictionResult(RiskLevel.HEALTHY, 0.0, "WARMING_WINDOW(" + snapshot.sampleCount + ")", false, false, 0L);
+            return new PredictionResult(RiskLevel.HEALTHY, 0.0, 0.0, "WARMING_WINDOW(" + snapshot.sampleCount + ")", false, false, 0L);
         }
 
         double rawScore = model.predict(snapshot.quantizedWindow);
@@ -88,13 +116,17 @@ public class DegradationPredictor {
             rawScore = Math.min(rawScore, 0.30);
         }
 
+        String calibrationKey = resolveCalibrationNetworkKey(snapshot);
+        double calibratedScore = calibrationLayer.calibrateProbability(
+                calibrationKey, (float) rawScore, snapshot.latestFeatures);
+
         RiskLevel nextLevel;
         boolean shouldPreWarm = false;
         boolean shouldSwitch = false;
         String reason = snapshot.dominantSignalSummary;
 
-        if (rawScore >= switchThreshold) {
-            boolean sustainedInWindow = (snapshot.consecutiveTxNoRxStalls >= 2) || (rawScore >= 0.85);
+        if (calibratedScore >= switchThreshold) {
+            boolean sustainedInWindow = (snapshot.consecutiveTxNoRxStalls >= 2) || (calibratedScore >= 0.85);
             consecutiveBorderlineCritical++;
             if (sustainedInWindow || consecutiveBorderlineCritical >= 2) {
                 nextLevel = RiskLevel.CRITICAL;
@@ -110,14 +142,14 @@ public class DegradationPredictor {
                 shouldSwitch = false;
                 reason = "PREWARM_CONFIRMATION_PENDING:" + reason;
             }
-        } else if (rawScore >= preWarmThreshold) {
+        } else if (calibratedScore >= preWarmThreshold) {
             consecutiveBorderlineCritical = 0;
             nextLevel = RiskLevel.ELEVATED;
             shouldPreWarm = true;
             if ("NOMINAL".equals(reason)) {
                 reason = "TCN_ELEVATED_RISK";
             }
-        } else if (lastRiskLevel != RiskLevel.HEALTHY && rawScore >= recoveryThreshold) {
+        } else if (lastRiskLevel != RiskLevel.HEALTHY && calibratedScore >= recoveryThreshold) {
             // Dual-threshold hysteresis: stay ELEVATED until score drops below recoveryThreshold
             consecutiveBorderlineCritical = 0;
             nextLevel = RiskLevel.ELEVATED;
@@ -130,7 +162,31 @@ public class DegradationPredictor {
         }
 
         lastRiskLevel = nextLevel;
-        return new PredictionResult(nextLevel, rawScore, reason, shouldPreWarm, shouldSwitch, inferNs);
+        return new PredictionResult(nextLevel, calibratedScore, rawScore, reason, shouldPreWarm, shouldSwitch, inferNs);
+    }
+
+    /**
+     * Applies one online SGD calibration step for the given outcome and network key.
+     */
+    public synchronized float[] recordOnlineOutcome(
+            OnlineCalibrationLayer.OutcomeType outcome,
+            String networkKey,
+            float[] features,
+            float predictedProb) {
+        if (outcome == null) {
+            return calibrationLayer.getWeightsCopy(networkKey);
+        }
+        return calibrationLayer.recordOutcome(outcome, networkKey, features, predictedProb);
+    }
+
+    private static String resolveCalibrationNetworkKey(QualitySnapshot snapshot) {
+        if (snapshot == null) {
+            return OnlineCalibrationLayer.NETWORK_CELLULAR;
+        }
+        if (QualitySample.TRANSPORT_WIFI.equalsIgnoreCase(snapshot.transportType)) {
+            return OnlineCalibrationLayer.NETWORK_WIFI;
+        }
+        return OnlineCalibrationLayer.normalizeNetworkKey(snapshot.networkKey);
     }
 
     /**

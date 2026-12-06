@@ -32,6 +32,7 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -52,12 +53,17 @@ import java.security.Signature;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.security.spec.X509EncodedKeySpec;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
@@ -65,6 +71,7 @@ import javax.net.ssl.X509TrustManager;
 
 import ru.llazyrin.goblinvpn.MainActivity;
 import ru.llazyrin.goblinvpn.R;
+import ru.llazyrin.goblinvpn.security.AppAuthManager;
 import ru.llazyrin.goblinvpn.security.AppFileProvider;
 import ru.llazyrin.goblinvpn.service.AppLogger;
 import ru.llazyrin.goblinvpn.service.GoblinVpnService;
@@ -83,9 +90,13 @@ public class AppUpdateManager {
 
     private static final String TAG = "AppUpdateManager";
 
+    public static final String CDN_UPDATE_CHECK_URL = "https://cdn.llazyrin.online/version.json";
     public static final String UPDATE_CHECK_URL = "https://llazyrin.online/api/app/version/latest";
+    public static final String GITHUB_RELEASES_API_URL = "https://api.github.com/repos/yukeme/llazyrin-freevpn-android/releases/latest";
+    public static final String GITHUB_RELEASE_DOWNLOAD_BASE = "https://github.com/yukeme/llazyrin-freevpn-android/releases/download/";
     public static final String TRUSTED_HOST = "llazyrin.online";
     public static final String APK_FILE_NAME = "update_download.apk";
+    private static final int MAX_REDIRECTS = 5;
 
     public static final String UPDATE_SIGNING_PUBLIC_KEY_PEM =
             "-----BEGIN PUBLIC KEY-----\n" +
@@ -147,6 +158,8 @@ public class AppUpdateManager {
         public final int versionCode;
         public final String versionName;
         public final String apkUrl;
+        public final String githubAssetUrl;
+        public final String source;
         public final long fileSize;
         public final String sha256;
         public final String signature;
@@ -160,13 +173,20 @@ public class AppUpdateManager {
         public final String policyMode;
 
         public UpdateInfo(boolean hasUpdate, int versionCode, String versionName,
-                          String apkUrl, long fileSize, String sha256, String signature, String releaseNotes,
+                          String apkUrl, String githubAssetUrl, String source,
+                          long fileSize, String sha256, String signature, String releaseNotes,
                           int minSupportedVersionCode, String minSupportedVersionName, boolean isBlocked,
                           String blockMessage, int maxVersionsBehind, String policyMode) {
             this.hasUpdate = hasUpdate;
             this.versionCode = versionCode;
             this.versionName = versionName != null ? versionName.trim() : "";
             this.apkUrl = apkUrl != null ? apkUrl.trim() : "";
+            String resolvedGithubUrl = githubAssetUrl != null ? githubAssetUrl.trim() : "";
+            if (resolvedGithubUrl.isEmpty() && !this.versionName.isEmpty() && versionCode > 0) {
+                resolvedGithubUrl = buildGithubReleaseAssetUrl(this.versionName, versionCode);
+            }
+            this.githubAssetUrl = resolvedGithubUrl;
+            this.source = source != null && !source.trim().isEmpty() ? source.trim() : "api";
             this.fileSize = fileSize;
             this.sha256 = sha256 != null ? sha256.trim().toLowerCase(Locale.ROOT) : "";
             this.signature = signature != null ? signature.trim() : "";
@@ -180,14 +200,33 @@ public class AppUpdateManager {
         }
 
         public UpdateInfo(boolean hasUpdate, int versionCode, String versionName,
+                          String apkUrl, long fileSize, String sha256, String signature, String releaseNotes,
+                          int minSupportedVersionCode, String minSupportedVersionName, boolean isBlocked,
+                          String blockMessage, int maxVersionsBehind, String policyMode) {
+            this(hasUpdate, versionCode, versionName, apkUrl, "", "api", fileSize, sha256, signature, releaseNotes,
+                    minSupportedVersionCode, minSupportedVersionName, isBlocked, blockMessage, maxVersionsBehind, policyMode);
+        }
+
+        public UpdateInfo(boolean hasUpdate, int versionCode, String versionName,
                           String apkUrl, long fileSize, String sha256, String signature, String releaseNotes) {
-            this(hasUpdate, versionCode, versionName, apkUrl, fileSize, sha256, signature, releaseNotes, 0, "", false, "", 3, "auto");
+            this(hasUpdate, versionCode, versionName, apkUrl, "", "api", fileSize, sha256, signature, releaseNotes, 0, "", false, "", 3, "auto");
         }
 
         public UpdateInfo(boolean hasUpdate, int versionCode, String versionName,
                           String apkUrl, long fileSize, String sha256, String releaseNotes) {
-            this(hasUpdate, versionCode, versionName, apkUrl, fileSize, sha256, "", releaseNotes, 0, "", false, "", 3, "auto");
+            this(hasUpdate, versionCode, versionName, apkUrl, "", "api", fileSize, sha256, "", releaseNotes, 0, "", false, "", 3, "auto");
         }
+    }
+
+    public static String buildGithubReleaseAssetUrl(String versionName, int versionCode) {
+        if (versionName == null || versionName.trim().isEmpty() || versionCode <= 0) {
+            return "";
+        }
+        String cleanVer = versionName.trim();
+        if (cleanVer.startsWith("v") || cleanVer.startsWith("V")) {
+            cleanVer = cleanVer.substring(1);
+        }
+        return GITHUB_RELEASE_DOWNLOAD_BASE + "v" + cleanVer + "/llazyrinVPN_v" + cleanVer + "_b" + versionCode + ".apk";
     }
 
     /**
@@ -270,11 +309,11 @@ public class AppUpdateManager {
                             }
 
                             if (info.hasUpdate && info.versionCode > currentVersionCode && !info.apkUrl.isEmpty()) {
-                                // Асимметричная криптографическая проверка манифеста обновления
-                                if (!verifyUpdateSignature(info)) {
-                                    AppLogger.e(TAG, "🚨 Цифровая подпись манифеста обновления не прошла верификацию! Уведомление отклонено.");
+                                // Асимметричная криптографическая проверка манифеста обновления (или SHA-256 для GitHub Releases)
+                                if (!isManifestTrusted(info)) {
+                                    AppLogger.e(TAG, "🚨 Манифест обновления не прошел верификацию подписи/SHA-256! Уведомление отклонено.");
                                     if (userTriggered) {
-                                        showSecurityAlert(activity, "🚨 ОШИБКА БЕЗОПАСНОСТИ: Цифровая подпись обновления недействительна! Файл не подписан официальным ключом разработчика.");
+                                        showSecurityAlert(activity, "🚨 ОШИБКА БЕЗОПАСНОСТИ: Манифест обновления не прошел проверку подписи или контрольной суммы!");
                                     }
                                     return;
                                 }
@@ -452,43 +491,107 @@ public class AppUpdateManager {
     }
 
     /**
-     * Запрос метаданных последней версии с сервера через защищенное HTTPS соединение.
+     * Детерминированный каскадный запрос метаданных последней версии:
+     * 1. CDN manifest (https://cdn.llazyrin.online/version.json) — RSA-подпись обязательна
+     * 2. API manifest (https://llazyrin.online/api/app/version/latest) — Pinned TLS + RSA-подпись обязательна
+     * 3. GitHub Releases API — резерв при блокировке сайта, с проверкой SHA-256 и сертификата APK
      */
     private static UpdateInfo fetchUpdateInfo(Context context) throws Exception {
         int currentCode = getAppVersionCode(context);
         String currentName = getAppVersionName(context);
-        URL url = new URL(UPDATE_CHECK_URL + "?version_code=" + currentCode + "&version_name=" + currentName);
 
-        // Anti-Spoofing: строгая проверка домена
+        // 1. Primary CDN manifest
+        try {
+            UpdateInfo cdnInfo = fetchSiteManifest(context, CDN_UPDATE_CHECK_URL, "cdn", true, currentCode, currentName);
+            if (cdnInfo != null) {
+                if (!cdnInfo.hasUpdate || cdnInfo.versionCode <= currentCode || verifyUpdateSignature(cdnInfo)) {
+                    AppLogger.i(TAG, "Манифест обновления получен с CDN (" + cdnInfo.versionName + ")");
+                    return cdnInfo;
+                }
+                AppLogger.w(TAG, "CDN манифест не прошел проверку RSA-подписи, переход к API...");
+            }
+        } catch (Exception e) {
+            AppLogger.w(TAG, "CDN манифест недоступен (" + e.getMessage() + "), переход к основному API...");
+        }
+
+        // 2. Origin API manifest
+        try {
+            UpdateInfo apiInfo = fetchSiteManifest(context, UPDATE_CHECK_URL, "api", false, currentCode, currentName);
+            if (apiInfo != null) {
+                if (!apiInfo.hasUpdate || apiInfo.versionCode <= currentCode || verifyUpdateSignature(apiInfo)) {
+                    AppLogger.i(TAG, "Манифест обновления получен с API (" + apiInfo.versionName + ")");
+                    return apiInfo;
+                }
+                AppLogger.w(TAG, "API манифест не прошел проверку RSA-подписи, переход к GitHub Releases...");
+            }
+        } catch (Exception e) {
+            AppLogger.w(TAG, "Основной API недоступен (" + e.getMessage() + "), переход к GitHub Releases...");
+        }
+
+        // 3. Decentralized GitHub Releases API fallback
+        return fetchGithubReleaseInfo(context, currentCode);
+    }
+
+    private static UpdateInfo fetchSiteManifest(Context context, String baseUrl, String sourceLabel,
+                                              boolean allowSystemTlsFallback, int currentCode, String currentName) throws Exception {
+        URL url = new URL(baseUrl + "?version_code=" + currentCode + "&version_name=" + currentName);
+
         if (!"https".equalsIgnoreCase(url.getProtocol())) {
             throw new SecurityException("Незащищенный протокол URL обновления: " + url.getProtocol());
         }
-        if (!TRUSTED_HOST.equalsIgnoreCase(url.getHost())) {
+        if (!isTrustedSiteHost(url.getHost())) {
             throw new SecurityException("Попытка перенаправления на недоверенный хост: " + url.getHost());
         }
 
+        HttpURLConnection conn = null;
+        try {
+            conn = openJsonConnection(context, url, true);
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                AppLogger.w(TAG, "Источник " + sourceLabel + " вернул HTTP код: " + code);
+                return null;
+            }
+            return parseSiteManifestJson(readResponseBody(conn), sourceLabel, currentCode);
+        } catch (SSLHandshakeException sslEx) {
+            if (!allowSystemTlsFallback) {
+                throw sslEx;
+            }
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+            conn = openJsonConnection(context, url, false);
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                AppLogger.w(TAG, "Источник " + sourceLabel + " (system TLS) вернул HTTP код: " + code);
+                return null;
+            }
+            return parseSiteManifestJson(readResponseBody(conn), sourceLabel, currentCode);
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static HttpURLConnection openJsonConnection(Context context, URL url, boolean usePinnedTls) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
         conn.setReadTimeout(TIMEOUT_READ_MS);
         conn.setRequestMethod("GET");
         conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
         conn.setRequestProperty("Accept", "application/json");
-
         if (conn instanceof HttpsURLConnection) {
             try {
-                ((HttpsURLConnection) conn).setSSLSocketFactory(getPinnedSSLSocketFactory());
+                SSLSocketFactory sf = usePinnedTls ? getPinnedSSLSocketFactory() : getProtectedSystemSSLSocketFactory();
+                ((HttpsURLConnection) conn).setSSLSocketFactory(sf);
             } catch (Throwable t) {
                 Log.w(TAG, "Socket protect setup skipped: " + t.getMessage());
             }
         }
+        return conn;
+    }
 
-        int code = conn.getResponseCode();
-        if (code != 200) {
-            AppLogger.w(TAG, "Сервер обновлений вернул HTTP код: " + code);
-            conn.disconnect();
-            return null;
-        }
-
+    private static String readResponseBody(HttpURLConnection conn) throws IOException {
         BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
         StringBuilder sb = new StringBuilder();
         String line;
@@ -496,9 +599,11 @@ public class AppUpdateManager {
             sb.append(line);
         }
         reader.close();
-        conn.disconnect();
+        return sb.toString();
+    }
 
-        JSONObject json = new JSONObject(sb.toString());
+    private static UpdateInfo parseSiteManifestJson(String rawJson, String sourceLabel, int currentCode) throws Exception {
+        JSONObject json = new JSONObject(rawJson);
         boolean ok = json.optBoolean("ok", true);
         if (!ok) return null;
 
@@ -506,12 +611,13 @@ public class AppUpdateManager {
         int versionCode = json.optInt("version_code", json.optInt("versionCode", 0));
         String versionName = json.optString("version_name", json.optString("versionName", ""));
         String apkUrl = json.optString("apk_url", json.optString("download_url", ""));
+        String githubAssetUrl = json.optString("github_url",
+                json.optString("github_asset_url", json.optString("mirror_url", "")));
         long fileSize = json.optLong("file_size", json.optLong("size", 0L));
         String sha256 = json.optString("sha256", json.optString("hash", ""));
         String signature = json.optString("signature", json.optString("sig", ""));
         String releaseNotes = json.optString("release_notes", json.optString("changelog", ""));
 
-        // Парсинг политики минимальных поддерживаемых версий
         int minSupportedVersionCode = json.optInt("min_supported_version_code", json.optInt("min_version_code", 0));
         String minSupportedVersionName = json.optString("min_supported_version_name", json.optString("min_version_name", ""));
         boolean isBlocked = json.optBoolean("is_blocked", false);
@@ -523,8 +629,207 @@ public class AppUpdateManager {
             isBlocked = true;
         }
 
-        return new UpdateInfo(hasUpdate, versionCode, versionName, apkUrl, fileSize, sha256, signature, releaseNotes,
+        return new UpdateInfo(hasUpdate, versionCode, versionName, apkUrl, githubAssetUrl, sourceLabel,
+                fileSize, sha256, signature, releaseNotes,
                 minSupportedVersionCode, minSupportedVersionName, isBlocked, blockMessage, maxVersionsBehind, policyMode);
+    }
+
+    private static UpdateInfo fetchGithubReleaseInfo(Context context, int currentCode) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(GITHUB_RELEASES_API_URL);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
+            conn.setReadTimeout(TIMEOUT_READ_MS);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
+            conn.setRequestProperty("Accept", "application/vnd.github+json");
+            if (conn instanceof HttpsURLConnection) {
+                try {
+                    ((HttpsURLConnection) conn).setSSLSocketFactory(getProtectedSystemSSLSocketFactory());
+                } catch (Throwable ignored) {}
+            }
+
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                AppLogger.w(TAG, "GitHub Releases API вернул HTTP код: " + code);
+                return null;
+            }
+
+            JSONObject rel = new JSONObject(readResponseBody(conn));
+            String tagName = rel.optString("tag_name", "").trim();
+            String releaseTitle = rel.optString("name", "").trim();
+            String body = rel.optString("body", "");
+
+            String versionName = normalizeVersionName(tagName);
+            if (versionName.isEmpty()) {
+                versionName = normalizeVersionName(releaseTitle);
+            }
+
+            JSONArray assets = rel.optJSONArray("assets");
+            String assetUrl = "";
+            String assetName = "";
+            long assetSize = 0L;
+            String assetDigestSha256 = "";
+
+            if (assets != null) {
+                for (int i = 0; i < assets.length(); i++) {
+                    JSONObject asset = assets.optJSONObject(i);
+                    if (asset == null) continue;
+                    String name = asset.optString("name", "");
+                    String dlUrl = asset.optString("browser_download_url", "");
+                    if (name.toLowerCase(Locale.ROOT).endsWith(".apk") && !dlUrl.isEmpty()) {
+                        assetName = name;
+                        assetUrl = dlUrl;
+                        assetSize = asset.optLong("size", 0L);
+                        String digest = asset.optString("digest", "").trim();
+                        if (digest.toLowerCase(Locale.ROOT).startsWith("sha256:")) {
+                            assetDigestSha256 = digest.substring("sha256:".length()).trim().toLowerCase(Locale.ROOT);
+                        }
+                        if (name.toLowerCase(Locale.ROOT).contains("llazyrin")
+                                || name.toLowerCase(Locale.ROOT).contains("goblin")) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (assetUrl.isEmpty()) {
+                AppLogger.w(TAG, "GitHub Releases API: не найден .apk файл в последнем релизе");
+                return null;
+            }
+
+            int versionCode = extractVersionCodeFromGithub(assetName, body, releaseTitle, tagName);
+            String sha256 = !assetDigestSha256.isEmpty() ? assetDigestSha256 : extractSha256FromBody(body);
+            long fileSize = assetSize > 0L ? assetSize : extractSizeFromBody(body);
+            String signature = extractSignatureFromBody(body);
+            boolean hasUpdate = versionCode > currentCode;
+
+            AppLogger.i(TAG, "GitHub Releases API: v" + versionName + " (b" + versionCode + "), size=" + fileSize);
+            return new UpdateInfo(
+                    hasUpdate,
+                    versionCode,
+                    versionName,
+                    assetUrl,
+                    assetUrl,
+                    "github",
+                    fileSize,
+                    sha256,
+                    signature,
+                    body,
+                    0, "", false, "", 3, "auto"
+            );
+        } catch (Exception e) {
+            AppLogger.w(TAG, "Ошибка запроса GitHub Releases API: " + e.getMessage());
+            return null;
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static String normalizeVersionName(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.trim();
+        if (cleaned.startsWith("v") || cleaned.startsWith("V")) {
+            cleaned = cleaned.substring(1).trim();
+        }
+        Matcher m = Pattern.compile("(\\d+(?:\\.\\d+)+)").matcher(cleaned);
+        if (m.find()) {
+            return m.group(1);
+        }
+        return cleaned;
+    }
+
+    private static int extractVersionCodeFromGithub(String assetName, String body, String title, String tagName) {
+        String[] candidates = new String[] {
+                assetName != null ? assetName : "",
+                body != null ? body : "",
+                title != null ? title : "",
+                tagName != null ? tagName : ""
+        };
+        Pattern[] patterns = new Pattern[] {
+                Pattern.compile("(?i)_b(\\d+)\\.apk"),
+                Pattern.compile("(?i)(?:version_code|versionCode|build[\\s_:#-]+)(\\d+)"),
+                Pattern.compile("(?i)\\(build\\s+(\\d+)\\)"),
+                Pattern.compile("(?i)[_-]b(\\d+)\\b")
+        };
+        for (String text : candidates) {
+            if (text.isEmpty()) continue;
+            for (Pattern p : patterns) {
+                Matcher m = p.matcher(text);
+                if (m.find()) {
+                    try {
+                        int vc = Integer.parseInt(m.group(1));
+                        if (vc > 0) return vc;
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+        }
+        return 0;
+    }
+
+    private static String extractSha256FromBody(String body) {
+        if (body == null || body.isEmpty()) return "";
+        Matcher explicit = Pattern.compile("(?i)(?:sha[-_]?256|hash|хеш)[^\\n0-9a-f]{0,32}([0-9a-f]{64})").matcher(body);
+        if (explicit.find()) {
+            return explicit.group(1).toLowerCase(Locale.ROOT);
+        }
+        Matcher anyHex = Pattern.compile("\\b([0-9a-fA-F]{64})\\b").matcher(body);
+        if (anyHex.find()) {
+            return anyHex.group(1).toLowerCase(Locale.ROOT);
+        }
+        return "";
+    }
+
+    private static long extractSizeFromBody(String body) {
+        if (body == null || body.isEmpty()) return 0L;
+        Matcher m = Pattern.compile("(?i)(?:file_size|size|размер)[\\s:=]+(\\d{6,})").matcher(body);
+        if (m.find()) {
+            try {
+                return Long.parseLong(m.group(1));
+            } catch (NumberFormatException ignored) {}
+        }
+        return 0L;
+    }
+
+    private static String extractSignatureFromBody(String body) {
+        if (body == null || body.isEmpty()) return "";
+        Matcher m = Pattern.compile("(?i)(?:signature|rsa_signature)[\\s:=]+([A-Za-z0-9+/=]{128,})").matcher(body);
+        if (m.find()) {
+            return m.group(1).trim();
+        }
+        return "";
+    }
+
+    private static boolean isTrustedSiteHost(String host) {
+        if (host == null) return false;
+        String lower = host.toLowerCase(Locale.ROOT);
+        return TRUSTED_HOST.equals(lower) || lower.endsWith("." + TRUSTED_HOST);
+    }
+
+    private static boolean isGithubDownloadHost(String host) {
+        if (host == null) return false;
+        String lower = host.toLowerCase(Locale.ROOT);
+        return "github.com".equals(lower)
+                || lower.endsWith(".github.com")
+                || lower.endsWith(".githubusercontent.com");
+    }
+
+    private static boolean isValidSha256Hex(String sha) {
+        return sha != null && sha.matches("^[0-9a-fA-F]{64}$");
+    }
+
+    private static boolean isManifestTrusted(UpdateInfo info) {
+        if (info == null) return false;
+        if ("github".equalsIgnoreCase(info.source)) {
+            if (!info.signature.isEmpty()) {
+                return verifyUpdateSignature(info);
+            }
+            return isValidSha256Hex(info.sha256) && !info.apkUrl.isEmpty();
+        }
+        return verifyUpdateSignature(info);
     }
 
     /**
@@ -847,13 +1152,14 @@ public class AppUpdateManager {
                 HttpURLConnection conn = null;
 
                 try {
-                    // Асимметричная проверка подписи манифеста перед скачиванием
+                    // Асимметричная проверка подписи манифеста перед скачиванием (для site/CDN) или SHA-256 (для GitHub Releases)
                     UpdateInfo currentInfo = info;
-                    if (currentInfo == null || currentInfo.signature == null || currentInfo.signature.isEmpty()) {
-                        AppLogger.w(TAG, "Кэш обновления не содержит цифровой подписи, запрашиваем свежий манифест с сервера...");
+                    if (currentInfo == null || (!"github".equalsIgnoreCase(currentInfo.source)
+                            && (currentInfo.signature == null || currentInfo.signature.isEmpty()))) {
+                        AppLogger.w(TAG, "Кэш обновления не содержит цифровой подписи, запрашиваем свежий манифест...");
                         try {
                             UpdateInfo fresh = fetchUpdateInfo(activity);
-                            if (fresh != null && fresh.signature != null && !fresh.signature.isEmpty()) {
+                            if (fresh != null && isManifestTrusted(fresh)) {
                                 currentInfo = fresh;
                             }
                         } catch (Exception e) {
@@ -862,94 +1168,127 @@ public class AppUpdateManager {
                     }
                     final UpdateInfo finalInfo = currentInfo;
 
-                    if (!verifyUpdateSignature(finalInfo)) {
-                        throw new SecurityException("ОШИБКА БЕЗОПАСНОСТИ: Манифест обновления не содержит валидной цифровой подписи разработчика!");
+                    if (!isManifestTrusted(finalInfo)) {
+                        throw new SecurityException("ОШИБКА БЕЗОПАСНОСТИ: Манифест обновления не содержит валидной подписи разработчика или SHA-256!");
                     }
 
-                    URL downloadUrl = new URL(finalInfo.apkUrl);
-
-                    // Anti-Spoofing: проверка протокола и домена
-                    if (!"https".equalsIgnoreCase(downloadUrl.getProtocol())) {
-                        throw new SecurityException("ОШИБКА БЕЗОПАСНОСТИ: URL загрузки должен использовать только HTTPS протокол!");
+                    // Формируем каскад источников загрузки APK: основной сайт/CDN -> зеркало GitHub Releases
+                    final List<String> downloadUrls = new ArrayList<String>();
+                    if (finalInfo.apkUrl != null && !finalInfo.apkUrl.isEmpty()) {
+                        downloadUrls.add(finalInfo.apkUrl);
                     }
-                    if (!TRUSTED_HOST.equalsIgnoreCase(downloadUrl.getHost()) &&
-                            !downloadUrl.getHost().endsWith("." + TRUSTED_HOST)) {
-                        throw new SecurityException("ОШИБКА БЕЗОПАСНОСТИ: Домен загрузки " + downloadUrl.getHost() +
-                                " не принадлежит официальному серверу " + TRUSTED_HOST + "!");
+                    if (finalInfo.githubAssetUrl != null && !finalInfo.githubAssetUrl.isEmpty()
+                            && !finalInfo.githubAssetUrl.equals(finalInfo.apkUrl)) {
+                        downloadUrls.add(finalInfo.githubAssetUrl);
                     }
-
-                    if (targetApkFile.exists()) {
-                        targetApkFile.delete();
+                    if (downloadUrls.isEmpty()) {
+                        throw new IOException("Отсутствует URL загрузки APK");
                     }
 
-                    conn = (HttpURLConnection) downloadUrl.openConnection();
-                    conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
-                    conn.setReadTimeout(TIMEOUT_READ_MS);
-                    conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(activity) + " (Android)");
+                    MessageDigest digest = null;
+                    Exception lastDownloadError = null;
+                    boolean downloadCompleted = false;
 
-                    if (conn instanceof HttpsURLConnection) {
-                        try {
-                            ((HttpsURLConnection) conn).setSSLSocketFactory(getPinnedSSLSocketFactory());
-                        } catch (Throwable t) {
-                            Log.w(TAG, "Socket protect setup skipped: " + t.getMessage());
-                        }
-                    }
-
-                    int responseCode = conn.getResponseCode();
-                    if (responseCode != HttpURLConnection.HTTP_OK) {
-                        throw new IOException("Сервер загрузки вернул код ответа: " + responseCode);
-                    }
-
-                    final long totalBytes = conn.getContentLength() > 0 ? conn.getContentLength() : currentInfo.fileSize;
-                    in = conn.getInputStream();
-                    fos = new FileOutputStream(targetApkFile);
-
-                    // Инициализация аппаратного криптографического дайджеста SHA-256
-                    MessageDigest digest = MessageDigest.getInstance("SHA-256");
-
-                    byte[] buffer = new byte[16384]; // 16KB буфер
-                    int bytesRead;
-                    long downloadedBytes = 0;
-                    long lastUpdateTime = 0;
-
-                    while ((bytesRead = in.read(buffer)) != -1) {
-                        // 1. Потоковое хеширование
-                        digest.update(buffer, 0, bytesRead);
-                        // 2. Запись на диск
-                        fos.write(buffer, 0, bytesRead);
-
-                        downloadedBytes += bytesRead;
-
-                        // Обновление прогресс-бара не чаще чем раз в 80мс для плавности
-                        long now = System.currentTimeMillis();
-                        if (now - lastUpdateTime > 80 || downloadedBytes >= totalBytes) {
-                            lastUpdateTime = now;
-                            final int percent = totalBytes > 0 ? (int) ((downloadedBytes * 100) / totalBytes) : 0;
-                            final long curBytes = downloadedBytes;
-
+                    for (int attemptIdx = 0; attemptIdx < downloadUrls.size(); attemptIdx++) {
+                        String candidateUrl = downloadUrls.get(attemptIdx);
+                        boolean isGithubMirror = !isTrustedSiteHost(new URL(candidateUrl).getHost());
+                        if (attemptIdx > 0 && isGithubMirror) {
+                            AppLogger.w(TAG, "Переключение загрузки на зеркало GitHub...");
                             MAIN_HANDLER.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    if (pbDownload != null) pbDownload.setProgress(percent);
-                                    if (tvDownloadProgress != null) tvDownloadProgress.setText(percent + "%");
-                                    if (tvDownloadDetail != null && totalBytes > 0) {
-                                        double curMb = (double) curBytes / (1024.0 * 1024.0);
-                                        double totMb = (double) totalBytes / (1024.0 * 1024.0);
-                                        tvDownloadDetail.setText(String.format(Locale.US, "%.1f / %.1f МБ", curMb, totMb));
+                                    if (tvDownloadStatus != null) {
+                                        tvDownloadStatus.setText("Переключение загрузки на зеркало GitHub...");
                                     }
                                 }
                             });
                         }
+
+                        try {
+                            if (targetApkFile.exists()) {
+                                targetApkFile.delete();
+                            }
+
+                            conn = openDownloadConnectionWithRedirects(activity, candidateUrl, !isGithubMirror, MAX_REDIRECTS);
+                            int responseCode = conn.getResponseCode();
+                            if (responseCode != HttpURLConnection.HTTP_OK) {
+                                throw new IOException("Сервер загрузки вернул код ответа: " + responseCode);
+                            }
+
+                            final long totalBytes = conn.getContentLength() > 0 ? conn.getContentLength() : finalInfo.fileSize;
+                            in = conn.getInputStream();
+                            fos = new FileOutputStream(targetApkFile);
+
+                            // Инициализация аппаратного криптографического дайджеста SHA-256
+                            digest = MessageDigest.getInstance("SHA-256");
+
+                            byte[] buffer = new byte[16384]; // 16KB буфер
+                            int bytesRead;
+                            long downloadedBytes = 0;
+                            long lastUpdateTime = 0;
+
+                            while ((bytesRead = in.read(buffer)) != -1) {
+                                // 1. Потоковое хеширование
+                                digest.update(buffer, 0, bytesRead);
+                                // 2. Запись на диск
+                                fos.write(buffer, 0, bytesRead);
+
+                                downloadedBytes += bytesRead;
+
+                                // Обновление прогресс-бара не чаще чем раз в 80мс для плавности
+                                long now = System.currentTimeMillis();
+                                if (now - lastUpdateTime > 80 || downloadedBytes >= totalBytes) {
+                                    lastUpdateTime = now;
+                                    final int percent = totalBytes > 0 ? (int) ((downloadedBytes * 100) / totalBytes) : 0;
+                                    final long curBytes = downloadedBytes;
+
+                                    MAIN_HANDLER.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (pbDownload != null) pbDownload.setProgress(percent);
+                                            if (tvDownloadProgress != null) tvDownloadProgress.setText(percent + "%");
+                                            if (tvDownloadDetail != null && totalBytes > 0) {
+                                                double curMb = (double) curBytes / (1024.0 * 1024.0);
+                                                double totMb = (double) totalBytes / (1024.0 * 1024.0);
+                                                tvDownloadDetail.setText(String.format(Locale.US, "%.1f / %.1f МБ", curMb, totMb));
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+
+                            fos.flush();
+                            fos.close();
+                            fos = null;
+
+                            in.close();
+                            in = null;
+                            conn.disconnect();
+                            conn = null;
+                            downloadCompleted = true;
+                            break;
+                        } catch (SecurityException secEx) {
+                            throw secEx;
+                        } catch (Exception attemptEx) {
+                            lastDownloadError = attemptEx;
+                            AppLogger.w(TAG, "Ошибка загрузки с источника (" + candidateUrl + "): " + attemptEx.getMessage());
+                            try { if (fos != null) fos.close(); } catch (Exception ignored) {}
+                            fos = null;
+                            try { if (in != null) in.close(); } catch (Exception ignored) {}
+                            in = null;
+                            if (conn != null) {
+                                try { conn.disconnect(); } catch (Exception ignored) {}
+                                conn = null;
+                            }
+                            if (targetApkFile.exists()) {
+                                targetApkFile.delete();
+                            }
+                        }
                     }
 
-                    fos.flush();
-                    fos.close();
-                    fos = null;
-
-                    in.close();
-                    in = null;
-                    conn.disconnect();
-                    conn = null;
+                    if (!downloadCompleted || digest == null) {
+                        throw (lastDownloadError != null ? lastDownloadError : new IOException("Не удалось загрузить APK ни с одного источника"));
+                    }
 
                     // =========================================================================
                     // КРИТИЧЕСКАЯ ПРОВЕРКА ЦЕЛОСТНОСТИ И ПОДЛИННОСТИ (Anti-MITM / Anti-Tampering)
@@ -1263,6 +1602,70 @@ public class AppUpdateManager {
     }
 
     /**
+     * SSLSocketFactory со стандартным системным TrustManager (для CDN edge и GitHub Releases/objects.githubusercontent.com)
+     * и защитой сокетов через GoblinVpnService.protectSocket(...) при отключенном VPN.
+     */
+    public static SSLSocketFactory getProtectedSystemSSLSocketFactory() throws Exception {
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init((java.security.KeyStore) null);
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(null, tmf.getTrustManagers(), new java.security.SecureRandom());
+        return new ProtectedSSLSocketFactory(sslContext.getSocketFactory());
+    }
+
+    private static HttpURLConnection openDownloadConnectionWithRedirects(Context context, String initialUrl,
+                                                                       boolean usePinnedTls, int maxRedirects) throws Exception {
+        String currentUrl = initialUrl;
+        for (int hop = 0; hop <= maxRedirects; hop++) {
+            URL url = new URL(currentUrl);
+            if (!"https".equalsIgnoreCase(url.getProtocol())) {
+                throw new SecurityException("ОШИБКА БЕЗОПАСНОСТИ: URL загрузки должен использовать только HTTPS протокол!");
+            }
+            String host = url.getHost();
+            boolean hostAllowed = usePinnedTls
+                    ? isTrustedSiteHost(host)
+                    : (isGithubDownloadHost(host) || isTrustedSiteHost(host));
+            if (!hostAllowed) {
+                throw new SecurityException("ОШИБКА БЕЗОПАСНОСТИ: Недоверенный домен загрузки: " + host);
+            }
+
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
+            conn.setReadTimeout(TIMEOUT_READ_MS);
+            conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
+            if (conn instanceof HttpsURLConnection) {
+                try {
+                    SSLSocketFactory sf = (usePinnedTls && isTrustedSiteHost(host))
+                            ? getPinnedSSLSocketFactory()
+                            : getProtectedSystemSSLSocketFactory();
+                    ((HttpsURLConnection) conn).setSSLSocketFactory(sf);
+                } catch (Throwable t) {
+                    Log.w(TAG, "Socket protect setup skipped: " + t.getMessage());
+                }
+            }
+
+            int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_MOVED_PERM
+                    || code == HttpURLConnection.HTTP_MOVED_TEMP
+                    || code == HttpURLConnection.HTTP_SEE_OTHER
+                    || code == 307
+                    || code == 308) {
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (location == null || location.trim().isEmpty()) {
+                    throw new IOException("Редирект без Location (HTTP " + code + ")");
+                }
+                URL nextUrl = new URL(url, location.trim());
+                currentUrl = nextUrl.toString();
+                continue;
+            }
+            return conn;
+        }
+        throw new IOException("Превышен лимит перенаправлений при загрузке APK");
+    }
+
+    /**
      * Асимметричная криптографическая проверка подлинности манифеста релиза (RSA-2048 / SHA-256).
      * Предотвращает загрузку вредоносных обновлений даже при полной компрометации веб-сервера.
      */
@@ -1354,42 +1757,40 @@ public class AppUpdateManager {
                 return false;
             }
 
-            // 3. Проверка совпадения сертификата разработчика с установленным приложением
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    PackageInfo currentInfo = pm.getPackageInfo(expectedPackage, PackageManager.GET_SIGNING_CERTIFICATES);
-                    if (currentInfo.signingInfo != null && downloadedInfo.signingInfo != null) {
-                        android.content.pm.Signature[] currentSigs = currentInfo.signingInfo.hasMultipleSigners()
-                                ? currentInfo.signingInfo.getApkContentsSigners()
-                                : currentInfo.signingInfo.getSigningCertificateHistory();
-                        android.content.pm.Signature[] downloadedSigs = downloadedInfo.signingInfo.hasMultipleSigners()
-                                ? downloadedInfo.signingInfo.getApkContentsSigners()
-                                : downloadedInfo.signingInfo.getSigningCertificateHistory();
+            // 3. Проверка совпадения сертификата разработчика с OFFICIAL_CERT_SHA256 и установленным приложением
+            android.content.pm.Signature[] downloadedSigs = null;
+            android.content.pm.Signature[] currentSigs = null;
 
-                        if (!signaturesMatch(currentSigs, downloadedSigs)) {
-                            AppLogger.e(TAG, "verifyApkPackageIntegrity: Сертификат APK не совпадает с сертификатом установленного приложения!");
-                            return false;
-                        }
-                    } else {
-                        PackageInfo curLegacy = pm.getPackageInfo(expectedPackage, PackageManager.GET_SIGNATURES);
-                        if (curLegacy.signatures != null && downloadedInfo.signatures != null) {
-                            if (!signaturesMatch(curLegacy.signatures, downloadedInfo.signatures)) {
-                                AppLogger.e(TAG, "verifyApkPackageIntegrity: Сигнатуры APK не совпадают!");
-                                return false;
-                            }
-                        }
-                    }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageInfo currentInfo = pm.getPackageInfo(expectedPackage, PackageManager.GET_SIGNING_CERTIFICATES);
+                if (downloadedInfo.signingInfo != null) {
+                    downloadedSigs = downloadedInfo.signingInfo.hasMultipleSigners()
+                            ? downloadedInfo.signingInfo.getApkContentsSigners()
+                            : downloadedInfo.signingInfo.getSigningCertificateHistory();
                 } else {
-                    PackageInfo currentInfo = pm.getPackageInfo(expectedPackage, PackageManager.GET_SIGNATURES);
-                    if (currentInfo.signatures != null && downloadedInfo.signatures != null) {
-                        if (!signaturesMatch(currentInfo.signatures, downloadedInfo.signatures)) {
-                            AppLogger.e(TAG, "verifyApkPackageIntegrity: Сигнатуры APK не совпадают!");
-                            return false;
-                        }
-                    }
+                    downloadedSigs = downloadedInfo.signatures;
                 }
-            } catch (Throwable t) {
-                AppLogger.w(TAG, "verifyApkPackageIntegrity: Предупреждение сверки подписей: " + t.getMessage());
+                if (currentInfo.signingInfo != null) {
+                    currentSigs = currentInfo.signingInfo.hasMultipleSigners()
+                            ? currentInfo.signingInfo.getApkContentsSigners()
+                            : currentInfo.signingInfo.getSigningCertificateHistory();
+                } else {
+                    PackageInfo curLegacy = pm.getPackageInfo(expectedPackage, PackageManager.GET_SIGNATURES);
+                    currentSigs = curLegacy.signatures;
+                }
+            } else {
+                PackageInfo currentInfo = pm.getPackageInfo(expectedPackage, PackageManager.GET_SIGNATURES);
+                downloadedSigs = downloadedInfo.signatures;
+                currentSigs = currentInfo.signatures;
+            }
+
+            if (!hasOfficialCertSha256(downloadedSigs)) {
+                AppLogger.e(TAG, "verifyApkPackageIntegrity: Сертификат APK не соответствует OFFICIAL_CERT_SHA256!");
+                return false;
+            }
+            if (currentSigs != null && currentSigs.length > 0 && !signaturesMatch(currentSigs, downloadedSigs)) {
+                AppLogger.e(TAG, "verifyApkPackageIntegrity: Сертификат APK не совпадает с сертификатом установленного приложения!");
+                return false;
             }
 
             AppLogger.i(TAG, "✓ Проверка целостности APK успешна (Package: " +
@@ -1399,6 +1800,27 @@ public class AppUpdateManager {
             AppLogger.e(TAG, "verifyApkPackageIntegrity exception: " + e.getMessage(), e);
             return false;
         }
+    }
+
+    private static boolean hasOfficialCertSha256(android.content.pm.Signature[] sigs) {
+        if (sigs == null || sigs.length == 0) {
+            return false;
+        }
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            for (android.content.pm.Signature sig : sigs) {
+                if (sig == null) continue;
+                byte[] digest = md.digest(sig.toByteArray());
+                StringBuilder hex = new StringBuilder();
+                for (byte b : digest) {
+                    hex.append(String.format(Locale.ROOT, "%02x", b));
+                }
+                if (AppAuthManager.OFFICIAL_CERT_SHA256.equalsIgnoreCase(hex.toString())) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     private static boolean signaturesMatch(android.content.pm.Signature[] sigs1, android.content.pm.Signature[] sigs2) {

@@ -34,6 +34,7 @@ public class UpdateCloudBannerNode implements AppNode {
     private static final String KEY_DISMISSED_VC = "dismissed_banner_vc";
     private static final String KEY_LAST_SEEN_VC = "last_seen_version_code";
     private static final String KEY_RESTART_PENDING = "restart_pending_to_apply";
+    private static final String KEY_RESTART_BANNER_SHOWN_PREFIX = "restart_banner_shown_for_";
 
     public enum BannerState {
         HIDDEN,
@@ -82,15 +83,19 @@ public class UpdateCloudBannerNode implements AppNode {
             int curVc = AppUpdateManager.getAppVersionCode(this.appContext);
             SharedPreferences sp = this.appContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
             int prevVc = sp.getInt(KEY_LAST_SEEN_VC, 0);
+            SharedPreferences.Editor ed = sp.edit();
+            if (prevVc != curVc) {
+                ed.putInt(KEY_LAST_SEEN_VC, curVc);
+            }
             if (prevVc > 0 && curVc > prevVc) {
-                sp.edit().putBoolean(KEY_RESTART_PENDING, true).putInt(KEY_LAST_SEEN_VC, curVc).apply();
-                state = BannerState.RESTART_TO_APPLY;
-            } else if (prevVc == 0) {
-                sp.edit().putInt(KEY_LAST_SEEN_VC, curVc).apply();
+                ed.putBoolean(KEY_RESTART_BANNER_SHOWN_PREFIX + curVc, true);
             }
+            // Clear pending restart flag on cold start so RESTART_TO_APPLY never sticks across restarts.
             if (sp.getBoolean(KEY_RESTART_PENDING, false)) {
-                state = BannerState.RESTART_TO_APPLY;
+                ed.putBoolean(KEY_RESTART_PENDING, false);
             }
+            ed.apply();
+            this.state = BannerState.HIDDEN;
         } catch (Throwable ignored) {}
     }
 
@@ -105,7 +110,16 @@ public class UpdateCloudBannerNode implements AppNode {
     @Override
     public void onRemoteConfigUpdated(JSONObject config) {
         if (config != null && config.optBoolean("force_banner_restart", false)) {
-            markRestartPending(true);
+            Context ctx = this.appContext;
+            if (ctx != null) {
+                int curVc = AppUpdateManager.getAppVersionCode(ctx);
+                SharedPreferences sp = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+                String shownKey = KEY_RESTART_BANNER_SHOWN_PREFIX + curVc;
+                if (!sp.getBoolean(shownKey, false)) {
+                    sp.edit().putBoolean(shownKey, true).apply();
+                    markRestartPending(true);
+                }
+            }
         }
     }
 
@@ -163,15 +177,30 @@ public class UpdateCloudBannerNode implements AppNode {
     }
 
     public void markRestartPending(boolean pending) {
+        markRestartPending(pending, false);
+    }
+
+    private void markRestartPending(boolean pending, boolean syncCommit) {
         Context ctx = this.appContext;
         if (ctx != null) {
-            ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            SharedPreferences.Editor ed = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
                     .edit()
-                    .putBoolean(KEY_RESTART_PENDING, pending)
-                    .apply();
+                    .putBoolean(KEY_RESTART_PENDING, pending);
+            if (!pending) {
+                int curVc = AppUpdateManager.getAppVersionCode(ctx);
+                ed.putBoolean(KEY_RESTART_BANNER_SHOWN_PREFIX + curVc, true);
+            }
+            if (syncCommit) {
+                ed.commit();
+            } else {
+                ed.apply();
+            }
         }
         if (pending && isActiveAndEnabled()) {
             state = BannerState.RESTART_TO_APPLY;
+            renderCurrentState();
+        } else if (!pending && state == BannerState.RESTART_TO_APPLY) {
+            state = BannerState.HIDDEN;
             renderCurrentState();
         }
     }
@@ -217,18 +246,19 @@ public class UpdateCloudBannerNode implements AppNode {
     public void onVerifiedApkReady(File apkFile) {
         this.readyApkFile = apkFile;
         this.state = BannerState.READY_TO_INSTALL;
-        markRestartPending(true);
         renderCurrentState();
     }
 
     public void dismissBanner() {
         Context ctx = this.appContext;
         if (ctx != null) {
+            int curVc = AppUpdateManager.getAppVersionCode(ctx);
             SharedPreferences.Editor ed = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit();
             if (latestInfo != null) {
                 ed.putInt(KEY_DISMISSED_VC, latestInfo.versionCode);
             }
             ed.putBoolean(KEY_RESTART_PENDING, false);
+            ed.putBoolean(KEY_RESTART_BANNER_SHOWN_PREFIX + curVc, true);
             ed.apply();
         }
         this.state = BannerState.HIDDEN;
@@ -240,7 +270,7 @@ public class UpdateCloudBannerNode implements AppNode {
         if (act == null || act.isFinishing()) return;
 
         if (state == BannerState.RESTART_TO_APPLY) {
-            markRestartPending(false);
+            markRestartPending(false, true);
             restartApplication(act);
             return;
         }

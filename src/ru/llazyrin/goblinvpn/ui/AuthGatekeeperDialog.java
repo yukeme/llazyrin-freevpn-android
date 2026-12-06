@@ -1,5 +1,7 @@
 package ru.llazyrin.goblinvpn.ui;
 
+import android.animation.ArgbEvaluator;
+import android.animation.ValueAnimator;
 import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.DialogInterface;
@@ -12,12 +14,15 @@ import android.os.Bundle;
 import android.os.CountDownTimer;
 import android.os.Handler;
 import android.os.Looper;
+import android.transition.AutoTransition;
+import android.transition.TransitionManager;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -43,15 +48,22 @@ public class AuthGatekeeperDialog extends Dialog {
     private static final String TAG = "AuthGatekeeperDialog";
     private static volatile AuthGatekeeperDialog currentDialog = null;
 
+    private static final int COLOR_TAB_ACTIVE = Color.parseColor("#34D399");
+    private static final int COLOR_TAB_INACTIVE = Color.parseColor("#94A3B8");
+
     private final MainActivity activity;
 
+    private LinearLayout cardAuthGatekeeperContainer;
     private TextView tvAuthTitle;
     private TextView tvAuthSubtitle;
     private TextView tvAuthStatus;
 
     private LinearLayout panelAuthForms;
+    private FrameLayout authTabTrack;
+    private View viewAuthTabCapsule;
     private TextView tabAuthLogin;
     private TextView tabAuthRegister;
+    private ValueAnimator tabColorAnimator;
     private EditText etEmail;
     private EditText etPassword;
     private LinearLayout layoutRegisterExtra;
@@ -188,17 +200,20 @@ public class AuthGatekeeperDialog extends Dialog {
                 lastEnteredEmail = pending;
                 showVerifyPanel(pending);
             } else {
-                setAuthTabMode(false);
+                setAuthTabMode(false, false);
             }
         }
     }
 
     private void initViews() {
+        cardAuthGatekeeperContainer = findViewById(R.id.cardAuthGatekeeperContainer);
         tvAuthTitle = findViewById(R.id.tvAuthTitle);
         tvAuthSubtitle = findViewById(R.id.tvAuthSubtitle);
         tvAuthStatus = findViewById(R.id.tvAuthStatus);
 
         panelAuthForms = findViewById(R.id.panelAuthForms);
+        authTabTrack = findViewById(R.id.authTabTrack);
+        viewAuthTabCapsule = findViewById(R.id.viewAuthTabCapsule);
         tabAuthLogin = findViewById(R.id.tabAuthLogin);
         tabAuthRegister = findViewById(R.id.tabAuthRegister);
         etEmail = findViewById(R.id.etAuthEmail);
@@ -232,10 +247,10 @@ public class AuthGatekeeperDialog extends Dialog {
 
     private void setupListeners() {
         tabAuthLogin.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { setAuthTabMode(false); }
+            @Override public void onClick(View v) { setAuthTabMode(false, true); }
         });
         tabAuthRegister.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { setAuthTabMode(true); }
+            @Override public void onClick(View v) { setAuthTabMode(true, true); }
         });
 
         tvRegPrivacyLabel.setOnClickListener(new View.OnClickListener() {
@@ -264,7 +279,7 @@ public class AuthGatekeeperDialog extends Dialog {
             @Override public void onClick(View v) {
                 AppAuthManager.setPendingVerifyEmail(activity, "");
                 showPanel(panelAuthForms);
-                setAuthTabMode(false);
+                setAuthTabMode(false, false);
             }
         });
 
@@ -287,7 +302,7 @@ public class AuthGatekeeperDialog extends Dialog {
             @Override public void onClick(View v) {
                 AppAuthManager.logout(activity);
                 showPanel(panelAuthForms);
-                setAuthTabMode(false);
+                setAuthTabMode(false, false);
                 tvAuthTitle.setText("llazyrinVPN");
                 tvAuthSubtitle.setText("Войдите под другим аккаунтом");
             }
@@ -303,27 +318,109 @@ public class AuthGatekeeperDialog extends Dialog {
     }
 
     private void setAuthTabMode(boolean register) {
+        setAuthTabMode(register, true);
+    }
+
+    private void setAuthTabMode(final boolean register, final boolean animate) {
+        boolean modeChanged = (isRegisterMode != register);
+        if (animate && modeChanged && Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT
+                && cardAuthGatekeeperContainer != null) {
+            try {
+                AutoTransition transition = new AutoTransition();
+                transition.setDuration(220L);
+                transition.setInterpolator(new DecelerateInterpolator());
+                TransitionManager.beginDelayedTransition(cardAuthGatekeeperContainer, transition);
+            } catch (Throwable ignored) {}
+        }
+
         isRegisterMode = register;
         showPanel(panelAuthForms);
+        updateAuthCapsulePosition(register, animate && modeChanged);
+        animateAuthTabColors(register, animate && modeChanged);
+
         if (register) {
-            tabAuthRegister.setBackgroundResource(R.drawable.bg_m3_segment_active);
-            tabAuthRegister.setTextColor(Color.parseColor("#34D399"));
-            tabAuthLogin.setBackground(null);
-            tabAuthLogin.setTextColor(Color.parseColor("#94A3B8"));
-            layoutRegisterExtra.setVisibility(View.VISIBLE);
+            if (animate && modeChanged) {
+                layoutRegisterExtra.animate().cancel();
+                layoutRegisterExtra.setAlpha(0f);
+                layoutRegisterExtra.setVisibility(View.VISIBLE);
+                layoutRegisterExtra.animate()
+                        .alpha(1f)
+                        .setDuration(220L)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .start();
+            } else {
+                layoutRegisterExtra.setAlpha(1f);
+                layoutRegisterExtra.setVisibility(View.VISIBLE);
+            }
             tvForgotPassword.setVisibility(View.GONE);
             tvSubmitText.setText("Создать аккаунт");
             tvAuthSubtitle.setText("Регистрация за 15 секунд • Подтвердите почту");
         } else {
-            tabAuthLogin.setBackgroundResource(R.drawable.bg_m3_segment_active);
-            tabAuthLogin.setTextColor(Color.parseColor("#34D399"));
-            tabAuthRegister.setBackground(null);
-            tabAuthRegister.setTextColor(Color.parseColor("#94A3B8"));
+            layoutRegisterExtra.animate().cancel();
+            layoutRegisterExtra.setAlpha(1f);
             layoutRegisterExtra.setVisibility(View.GONE);
             tvForgotPassword.setVisibility(View.VISIBLE);
             tvSubmitText.setText("Войти в аккаунт");
             tvAuthSubtitle.setText("Вход в ваш аккаунт llazyrinVPN");
         }
+    }
+
+    private void updateAuthCapsulePosition(final boolean register, final boolean animate) {
+        if (authTabTrack == null || viewAuthTabCapsule == null) return;
+        authTabTrack.post(new Runnable() {
+            @Override
+            public void run() {
+                int innerWidth = authTabTrack.getWidth() - authTabTrack.getPaddingStart() - authTabTrack.getPaddingEnd();
+                if (innerWidth <= 0) return;
+                int halfWidth = innerWidth / 2;
+                ViewGroup.LayoutParams lp = viewAuthTabCapsule.getLayoutParams();
+                if (lp != null && lp.width != halfWidth) {
+                    lp.width = halfWidth;
+                    viewAuthTabCapsule.setLayoutParams(lp);
+                }
+                float targetX = register ? (innerWidth - halfWidth) : 0f;
+                viewAuthTabCapsule.animate().cancel();
+                if (animate) {
+                    viewAuthTabCapsule.animate()
+                            .translationX(targetX)
+                            .setDuration(220L)
+                            .setInterpolator(new DecelerateInterpolator())
+                            .start();
+                } else {
+                    viewAuthTabCapsule.setTranslationX(targetX);
+                }
+            }
+        });
+    }
+
+    private void animateAuthTabColors(final boolean register, boolean animate) {
+        if (tabAuthLogin == null || tabAuthRegister == null) return;
+        if (tabColorAnimator != null) {
+            tabColorAnimator.cancel();
+            tabColorAnimator = null;
+        }
+        if (!animate) {
+            tabAuthLogin.setTextColor(register ? COLOR_TAB_INACTIVE : COLOR_TAB_ACTIVE);
+            tabAuthRegister.setTextColor(register ? COLOR_TAB_ACTIVE : COLOR_TAB_INACTIVE);
+            return;
+        }
+        final int loginStart = tabAuthLogin.getCurrentTextColor();
+        final int loginEnd = register ? COLOR_TAB_INACTIVE : COLOR_TAB_ACTIVE;
+        final int regStart = tabAuthRegister.getCurrentTextColor();
+        final int regEnd = register ? COLOR_TAB_ACTIVE : COLOR_TAB_INACTIVE;
+        final ArgbEvaluator eval = new ArgbEvaluator();
+        tabColorAnimator = ValueAnimator.ofFloat(0f, 1f);
+        tabColorAnimator.setDuration(220L);
+        tabColorAnimator.setInterpolator(new DecelerateInterpolator());
+        tabColorAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator animation) {
+                float f = animation.getAnimatedFraction();
+                tabAuthLogin.setTextColor((Integer) eval.evaluate(f, loginStart, loginEnd));
+                tabAuthRegister.setTextColor((Integer) eval.evaluate(f, regStart, regEnd));
+            }
+        });
+        tabColorAnimator.start();
     }
 
     private void showStatus(String msg, boolean isSuccess) {
@@ -434,7 +531,7 @@ public class AuthGatekeeperDialog extends Dialog {
         }
         if (lastEnteredPassword == null || lastEnteredPassword.isEmpty()) {
             showPanel(panelAuthForms);
-            setAuthTabMode(false);
+            setAuthTabMode(false, false);
             if (lastEnteredEmail != null) etEmail.setText(lastEnteredEmail);
             showStatus("Почта подтверждена? Введите пароль для входа.", true);
             return;
@@ -574,6 +671,7 @@ public class AuthGatekeeperDialog extends Dialog {
     private void completeAuthSuccess() {
         try {
             if (resendTimer != null) resendTimer.cancel();
+            if (tabColorAnimator != null) tabColorAnimator.cancel();
             dismiss();
             currentDialog = null;
             Toast.makeText(activity, "✓ Добро пожаловать в llazyrinVPN!", Toast.LENGTH_SHORT).show();

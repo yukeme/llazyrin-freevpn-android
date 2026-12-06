@@ -7,6 +7,7 @@ import android.util.Log;
 import ru.llazyrin.goblinvpn.service.AppLogger;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -18,6 +19,7 @@ import android.provider.Settings;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
@@ -28,8 +30,10 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.animation.ArgbEvaluator;
@@ -62,10 +66,18 @@ import android.widget.CompoundButton;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import javax.net.ssl.HttpsURLConnection;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -140,8 +152,14 @@ public class MainActivity extends Activity {
     private ScrollView scrollHomeContent;
     private LinearLayout layoutHomeContent;
     private TextView tvTimer;
+    private LinearLayout cardTelemetryLeft;
+    private LinearLayout cardTelemetryRight;
+    private TextView tvPingLabel;
+    private TextView tvPingBadge;
     private TextView tvPing;
     private TextView tvPingUnit;
+    private TextView tvTrafficLabel;
+    private TextView tvTrafficBadge;
     private TextView tvTotalTraffic;
     private TextView tvTrafficUnit;
     private TextView tvTrafficSubtext;
@@ -184,8 +202,6 @@ public class MainActivity extends Activity {
     private LinearLayout rowSubKey;
     private TextView tvSubscriptionKey;
     private LinearLayout rowTunnelSettings;
-    private LinearLayout rowModularNodes;
-    private TextView tvModularNodesSummary;
     private View bannerCloudUpdate;
     private TextView tvCloudUpdateTitle;
     private TextView tvCloudUpdateSubtitle;
@@ -202,8 +218,6 @@ public class MainActivity extends Activity {
     private TextView tvAutoSwitchSummary;
     private LinearLayout rowVipBoost;
     private TextView tvVipSettingsStatus;
-    private LinearLayout rowEmergencyReserve;
-    private TextView tvReserveStatus;
     private LinearLayout rowAppLogs;
     private TextView tvAppLogsSummary;
     private FrameLayout toggleLoggingTrack;
@@ -296,6 +310,37 @@ public class MainActivity extends Activity {
             } else {
                 isLivePingRunning = false;
             }
+        }
+    };
+
+    // 3-Second Logo Hold Internet Speed Test State
+    private static final long LOGO_HOLD_SPEEDTEST_MS = 3000L;
+    private static final long SPEEDTEST_PHASE_DURATION_MS = 2500L;
+    private static final long SPEEDTEST_RESULT_TIMEOUT_MS = 20000L;
+    private static final String SPEEDTEST_DL_PRIMARY = "https://cdn.llazyrin.online/api/app/speedtest/download";
+    private static final String SPEEDTEST_DL_FALLBACK = "https://speed.cloudflare.com/__down?bytes=2000000";
+    private static final String SPEEDTEST_UL_PRIMARY = "https://cdn.llazyrin.online/api/app/speedtest/upload";
+    private static final String SPEEDTEST_UL_FALLBACK = "https://speed.cloudflare.com/__up";
+    private final Handler logoHoldHandler = new Handler(Looper.getMainLooper());
+    private final Handler speedTestRestoreHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService speedTestExecutor = Executors.newSingleThreadExecutor();
+    private boolean logoHoldTriggered = false;
+    private volatile boolean isSpeedTestActive = false;
+    private volatile int speedTestGeneration = 0;
+    private final Runnable logoHoldRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || btnGoblinBadge == null) return;
+            logoHoldTriggered = true;
+            btnGoblinBadge.animate().scaleX(1.0f).scaleY(1.0f).setDuration(120L).start();
+            HapticFeedbackHelper.performPowerButton(btnGoblinBadge);
+            startLogoSpeedTest();
+        }
+    };
+    private final Runnable speedTestAutoRestoreRunnable = new Runnable() {
+        @Override
+        public void run() {
+            restoreTelemetryCardsFromSpeedTest();
         }
     };
 
@@ -681,8 +726,14 @@ public class MainActivity extends Activity {
         scrollHomeContent = findViewById(R.id.scrollHomeContent);
         layoutHomeContent = findViewById(R.id.layoutHomeContent);
         tvTimer = findViewById(R.id.tvTimer);
+        cardTelemetryLeft = findViewById(R.id.cardTelemetryLeft);
+        cardTelemetryRight = findViewById(R.id.cardTelemetryRight);
+        tvPingLabel = findViewById(R.id.tvPingLabel);
+        tvPingBadge = findViewById(R.id.tvPingBadge);
         tvPing = findViewById(R.id.tvPing);
         tvPingUnit = findViewById(R.id.tvPingUnit);
+        tvTrafficLabel = findViewById(R.id.tvTrafficLabel);
+        tvTrafficBadge = findViewById(R.id.tvTrafficBadge);
         tvTotalTraffic = findViewById(R.id.tvTotalTraffic);
         tvTrafficUnit = findViewById(R.id.tvTrafficUnit);
         tvTrafficSubtext = findViewById(R.id.tvTrafficSubtext);
@@ -724,8 +775,6 @@ public class MainActivity extends Activity {
         tvClientId = findViewById(R.id.tvClientId);
         rowSubKey = findViewById(R.id.rowSubKey);
         tvSubscriptionKey = findViewById(R.id.tvSubscriptionKey);
-        rowModularNodes = findViewById(R.id.rowModularNodes);
-        tvModularNodesSummary = findViewById(R.id.tvModularNodesSummary);
         bannerCloudUpdate = findViewById(R.id.bannerCloudUpdate);
         tvCloudUpdateTitle = findViewById(R.id.tvCloudUpdateTitle);
         tvCloudUpdateSubtitle = findViewById(R.id.tvCloudUpdateSubtitle);
@@ -751,8 +800,6 @@ public class MainActivity extends Activity {
         tvAutoSwitchSummary = findViewById(R.id.tvAutoSwitchSummary);
         rowVipBoost = findViewById(R.id.rowVipBoost);
         tvVipSettingsStatus = findViewById(R.id.tvVipSettingsStatus);
-        rowEmergencyReserve = findViewById(R.id.rowEmergencyReserve);
-        tvReserveStatus = findViewById(R.id.tvReserveStatus);
         rowAppLogs = findViewById(R.id.rowAppLogs);
         tvAppLogsSummary = findViewById(R.id.tvAppLogsSummary);
         toggleLoggingTrack = findViewById(R.id.toggleLoggingTrack);
@@ -782,7 +829,7 @@ public class MainActivity extends Activity {
     }
 
     private void setupListeners() {
-        // Goblin Badge Info Click -> Check for Updates
+        // Goblin Badge: quick tap checks updates; 3-second continuous hold runs Internet Speed Test
         if (btnGoblinBadge != null) {
             btnGoblinBadge.setOnClickListener(new View.OnClickListener() {
                 @Override
@@ -791,6 +838,53 @@ public class MainActivity extends Activity {
                     AppUpdateManager.checkForUpdates(MainActivity.this, true);
                 }
             });
+            btnGoblinBadge.setOnTouchListener(new View.OnTouchListener() {
+                @Override
+                public boolean onTouch(View v, MotionEvent event) {
+                    int action = event.getActionMasked();
+                    if (action == MotionEvent.ACTION_DOWN) {
+                        logoHoldTriggered = false;
+                        logoHoldHandler.removeCallbacks(logoHoldRunnable);
+                        logoHoldHandler.postDelayed(logoHoldRunnable, LOGO_HOLD_SPEEDTEST_MS);
+                        v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(120L).start();
+                        return true;
+                    } else if (action == MotionEvent.ACTION_MOVE) {
+                        if (!isTouchInsideWithSlop(v, event)) {
+                            logoHoldHandler.removeCallbacks(logoHoldRunnable);
+                            v.animate().scaleX(1.0f).scaleY(1.0f).setDuration(120L).start();
+                        }
+                        return true;
+                    } else if (action == MotionEvent.ACTION_UP) {
+                        logoHoldHandler.removeCallbacks(logoHoldRunnable);
+                        v.animate().scaleX(1.0f).scaleY(1.0f).setDuration(120L).start();
+                        if (!logoHoldTriggered && isTouchInsideWithSlop(v, event)) {
+                            v.performClick();
+                        }
+                        return true;
+                    } else if (action == MotionEvent.ACTION_CANCEL) {
+                        logoHoldHandler.removeCallbacks(logoHoldRunnable);
+                        v.animate().scaleX(1.0f).scaleY(1.0f).setDuration(120L).start();
+                        return true;
+                    }
+                    return false;
+                }
+            });
+        }
+
+        View.OnClickListener speedTestRestoreClick = new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (isSpeedTestActive) {
+                    HapticFeedbackHelper.performTick(v);
+                    restoreTelemetryCardsFromSpeedTest();
+                }
+            }
+        };
+        if (cardTelemetryLeft != null) {
+            cardTelemetryLeft.setOnClickListener(speedTestRestoreClick);
+        }
+        if (cardTelemetryRight != null) {
+            cardTelemetryRight.setOnClickListener(speedTestRestoreClick);
         }
 
         // Top Support Button Click -> Журнал уведомлений
@@ -963,15 +1057,6 @@ public class MainActivity extends Activity {
             });
         }
 
-        if (rowModularNodes != null) {
-            rowModularNodes.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    showModularNodesDialog();
-                }
-            });
-        }
-
         if (rowTunnelSettings != null) {
             rowTunnelSettings.setOnClickListener(new View.OnClickListener() {
                 @Override
@@ -1025,15 +1110,6 @@ public class MainActivity extends Activity {
                     HapticFeedbackHelper.performToggle(MainActivity.this, newAutoSwitch);
                     AutoSwitchEngine.getInstance(MainActivity.this).onAutoSwitchPreferenceChanged();
                     Toast.makeText(MainActivity.this, newAutoSwitch ? "Автопереключение включено (адаптивная смена узла)" : "Автопереключение выключено", Toast.LENGTH_SHORT).show();
-                }
-            });
-        }
-
-        if (rowEmergencyReserve != null) {
-            rowEmergencyReserve.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    testEmergencyReserve();
                 }
             });
         }
@@ -1675,9 +1751,6 @@ public class MainActivity extends Activity {
                 tvVipSettingsStatus.setTextColor(Color.parseColor("#7A8C7D"));
             }
         }
-        if (tvReserveStatus != null) {
-            tvReserveStatus.setText("10 резервных узлов");
-        }
         setLoggingToggleState(prefs.isUserLoggingConsentGranted(), false);
 
         if (tvSettingsAppVersion != null) {
@@ -1802,25 +1875,97 @@ public class MainActivity extends Activity {
     }
 
     private void showResetConfirmationDialog() {
-        new AlertDialog.Builder(this)
-                .setTitle("Выйти из аккаунта и сбросить?")
-                .setMessage("Текущая сессия аккаунта будет завершена, VPN отключён, а локальные настройки сброшены.")
-                .setPositiveButton("Выйти", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        AppAuthManager.logout(MainActivity.this);
-                        NetworkPreferences prefs = NetworkPreferences.getInstance(MainActivity.this);
-                        prefs.resetAllPreferences();
-                        if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING) {
-                            onPowerClicked();
-                        }
-                        updateSettingsTabValues();
-                        updateUi();
-                        AuthGatekeeperDialog.checkAndShowIfNeeded(MainActivity.this);
+        if (isFinishing()) return;
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setContentView(R.layout.dialog_logout_confirm);
+        dialog.setCancelable(true);
+        dialog.setCanceledOnTouchOutside(true);
+
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.setGravity(Gravity.CENTER);
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            window.setDimAmount(0.76f);
+            int maxWidth = dpToPx(360);
+            int screenWidth = (int) (getResources().getDisplayMetrics().widthPixels * 0.90f);
+            window.setLayout(Math.min(maxWidth, screenWidth), ViewGroup.LayoutParams.WRAP_CONTENT);
+
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    WindowManager.LayoutParams lp = window.getAttributes();
+                    lp.flags |= WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
+                    try {
+                        lp.getClass().getMethod("setBlurBehindRadius", int.class).invoke(lp, 28);
+                    } catch (Throwable ignored) {}
+                    window.setAttributes(lp);
+                    try {
+                        window.getClass().getMethod("setBackgroundBlurRadius", int.class).invoke(window, 28);
+                    } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        View btnConfirmLogout = dialog.findViewById(R.id.btnConfirmLogout);
+        View btnCancelLogout = dialog.findViewById(R.id.btnCancelLogout);
+
+        if (btnConfirmLogout != null) {
+            GradientDrawable crimsonGrad = new GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[] { Color.parseColor("#EF4444"), Color.parseColor("#B91C1C") }
+            );
+            crimsonGrad.setCornerRadius(dpToPx(14));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                btnConfirmLogout.setBackground(new RippleDrawable(
+                        ColorStateList.valueOf(Color.parseColor("#40FFFFFF")),
+                        crimsonGrad,
+                        null
+                ));
+            } else {
+                btnConfirmLogout.setBackground(crimsonGrad);
+            }
+            btnConfirmLogout.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performButtonClick(v);
+                    dialog.dismiss();
+                    AppAuthManager.logout(MainActivity.this);
+                    NetworkPreferences prefs = NetworkPreferences.getInstance(MainActivity.this);
+                    prefs.resetAllPreferences();
+                    if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING) {
+                        onPowerClicked();
                     }
-                })
-                .setNegativeButton("Отмена", null)
-                .show();
+                    updateSettingsTabValues();
+                    updateUi();
+                    AuthGatekeeperDialog.checkAndShowIfNeeded(MainActivity.this);
+                }
+            });
+        }
+
+        if (btnCancelLogout != null) {
+            btnCancelLogout.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performTick(v);
+                    dialog.dismiss();
+                }
+            });
+        }
+
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface d) {
+                hideDialogScrim();
+            }
+        });
+
+        showDialogScrim();
+        try {
+            dialog.show();
+        } catch (Throwable t) {
+            hideDialogScrim();
+        }
     }
 
     public void onAccountAuthenticated() {
@@ -1839,86 +1984,6 @@ public class MainActivity extends Activity {
             launchAdTriggeredThisSession = true;
             AdManager.getInstance().showAppLaunchAdIfNeeded(this, null);
         }
-    }
-
-    private void showModularNodesDialog() {
-        if (isFinishing()) return;
-        final NodeRegistry reg = NodeRegistry.getInstance(this);
-        if (reg == null) return;
-        List<NodeRegistry.NodeInfo> infos = reg.listNodeInfos();
-        float d = getResources().getDisplayMetrics().density;
-        ScrollView sv = new ScrollView(this);
-        LinearLayout listLayout = new LinearLayout(this);
-        listLayout.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (14 * d);
-        listLayout.setPadding(pad, pad, pad, pad);
-
-        for (final NodeRegistry.NodeInfo info : infos) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setPadding(0, (int) (8 * d), 0, (int) (8 * d));
-            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
-
-            LinearLayout labels = new LinearLayout(this);
-            labels.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            labels.setLayoutParams(lp);
-
-            TextView tvTitle = new TextView(this);
-            tvTitle.setText(info.titleRu);
-            tvTitle.setTextColor(Color.parseColor("#F8FAFC"));
-            tvTitle.setTextSize(14f);
-
-            TextView tvDesc = new TextView(this);
-            tvDesc.setText(info.descriptionRu + (info.remoteEnabled ? "" : " [откл. удалённо]"));
-            tvDesc.setTextColor(Color.parseColor(info.remoteEnabled ? "#94A3B8" : "#F59E0B"));
-            tvDesc.setTextSize(11.5f);
-
-            labels.addView(tvTitle);
-            labels.addView(tvDesc);
-
-            Switch sw = new Switch(this);
-            sw.setChecked(info.localEnabled);
-            sw.setEnabled(info.remoteEnabled);
-            sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-                @Override
-                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                    reg.setLocalEnabled(info.nodeId, isChecked);
-                    if (info.nodeId == NodeId.STARFIELD_FX && starfieldView != null) {
-                        starfieldView.setPaused(!isChecked);
-                        starfieldView.setAlpha(isChecked ? 1.0f : 0.0f);
-                    } else if (info.nodeId == NodeId.TELEMETRY_UI) {
-                        if (isChecked) startTelemetry(); else pauseTelemetry();
-                    } else if (info.nodeId == NodeId.LIVE_PING_UI) {
-                        if (isChecked) startLivePing(); else stopLivePing();
-                    }
-                    updateModularNodesSummary();
-                }
-            });
-
-            row.addView(labels);
-            row.addView(sw);
-            listLayout.addView(row);
-        }
-        sv.addView(listLayout);
-
-        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
-                .setTitle("🔌 Модули и ноды")
-                .setView(sv)
-                .setPositiveButton("Готово", null)
-                .show();
-    }
-
-    private void updateModularNodesSummary() {
-        if (tvModularNodesSummary == null) return;
-        try {
-            List<NodeRegistry.NodeInfo> infos = NodeRegistry.getInstance(this).listNodeInfos();
-            int enabledCount = 0;
-            for (NodeRegistry.NodeInfo i : infos) {
-                if (i.effectiveEnabled) enabledCount++;
-            }
-            tvModularNodesSummary.setText("Активно нод: " + enabledCount + " из " + infos.size());
-        } catch (Throwable ignored) {}
     }
 
     private void showFreeLimitExpiredDialog() {
@@ -2007,15 +2072,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void testEmergencyReserve() {
-        List<VpnServer> reserve = EmergencyConfigStorage.loadEmergencyReserve(this);
-        int count = (reserve != null) ? reserve.size() : 0;
-        Toast.makeText(this, "🛡️ Резервные узлы проверены: " + (count > 0 ? count : 10) + " узлов готовы к работе", Toast.LENGTH_SHORT).show();
-        if (reserve != null && !reserve.isEmpty()) {
-            ServerPinger.pingAllAsync(reserve, null);
-        }
-    }
-
     private void openTelegramUrl(String url) {
         try {
             Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
@@ -2026,6 +2082,9 @@ public class MainActivity extends Activity {
     }
 
     private void reconnectVpn() {
+        if (isSpeedTestActive) {
+            restoreTelemetryCardsFromSpeedTest();
+        }
         if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING) {
             Intent dcIntent = new Intent(this, GoblinVpnService.class);
             dcIntent.setAction(GoblinVpnService.ACTION_DISCONNECT);
@@ -2191,6 +2250,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         isActivityPaused = true;
+        speedTestGeneration++;
+        isSpeedTestActive = false;
+        logoHoldHandler.removeCallbacks(logoHoldRunnable);
+        speedTestRestoreHandler.removeCallbacks(speedTestAutoRestoreRunnable);
+        try {
+            speedTestExecutor.shutdownNow();
+        } catch (Throwable ignored) {}
         cancelAllAnimators();
         autoCheckHandler.removeCallbacks(autoCheckRunnable);
         vipTickerHandler.removeCallbacks(vipTickerRunnable);
@@ -3326,7 +3392,7 @@ public class MainActivity extends Activity {
         if (tvCardCity != null) {
             tvCardCity.setText(cityOrRemark);
         }
-        if (tvPingSubtext != null) {
+        if (tvPingSubtext != null && !isSpeedTestActive) {
             tvPingSubtext.setText(cityOrRemark);
         }
         VpnServer curActive = (currentState == VpnState.CONNECTED && GoblinVpnService.getCurrentServer() != null)
@@ -3425,6 +3491,10 @@ public class MainActivity extends Activity {
     }
 
     private void updateLivePingDisplay(int rttMs, VpnServer active) {
+        if (isSpeedTestActive) {
+            updateBottomCardPing(rttMs > 0 ? rttMs : 70);
+            return;
+        }
         if (rttMs <= 0) {
             if (!GoblinVpnService.isTunnelActuallyAlive(MainActivity.this)) {
                 GoblinVpnService.syncDisconnectedFromSystem(MainActivity.this);
@@ -3748,6 +3818,9 @@ public class MainActivity extends Activity {
                 break;
 
             case CONNECTING:
+                if (isSpeedTestActive) {
+                    restoreTelemetryCardsFromSpeedTest();
+                }
                 animatePowerButtonColor(Color.parseColor("#92671A"));
                 viewPowerBezel.setBackgroundResource(R.drawable.bg_ref_power_outer_off);
                 viewPowerGlow.setAlpha(0.45f);
@@ -3793,26 +3866,31 @@ public class MainActivity extends Activity {
                 stopLivePing();
 
                 tvTimer.setText("00:00:00");
-                tvPing.setText("...");
-                tvPing.setTextColor(Color.parseColor("#E3B341"));
-                if (tvPingUnit != null) {
-                    tvPingUnit.setText("мс");
-                }
-                if (tvTotalTraffic != null) {
-                    tvTotalTraffic.setText("0.0");
-                    tvTotalTraffic.setTextColor(Color.parseColor("#829484"));
-                }
-                if (tvTrafficUnit != null) {
-                    tvTrafficUnit.setText("МБ");
-                }
-                if (tvTrafficSubtext != null) {
-                    tvTrafficSubtext.setText("↓ 0 КБ/с • ↑ 0 КБ/с");
+                if (!isSpeedTestActive) {
+                    tvPing.setText("...");
+                    tvPing.setTextColor(Color.parseColor("#E3B341"));
+                    if (tvPingUnit != null) {
+                        tvPingUnit.setText("мс");
+                    }
+                    if (tvTotalTraffic != null) {
+                        tvTotalTraffic.setText("0.0");
+                        tvTotalTraffic.setTextColor(Color.parseColor("#829484"));
+                    }
+                    if (tvTrafficUnit != null) {
+                        tvTrafficUnit.setText("МБ");
+                    }
+                    if (tvTrafficSubtext != null) {
+                        tvTrafficSubtext.setText("↓ 0 КБ/с • ↑ 0 КБ/с");
+                    }
                 }
                 break;
 
             case ERROR:
             case DISCONNECTED:
             default:
+                if (isSpeedTestActive) {
+                    restoreTelemetryCardsFromSpeedTest();
+                }
                 pendingWaveSelectUi = false;
                 animatePowerButtonColor(Color.parseColor("#1E2922"));
                 viewPowerBezel.setBackgroundResource(R.drawable.bg_ref_power_outer_off);
@@ -3836,20 +3914,22 @@ public class MainActivity extends Activity {
                 stopLivePing();
 
                 tvTimer.setText("00:00:00");
-                tvPing.setText("0");
-                tvPing.setTextColor(Color.parseColor("#829484"));
-                if (tvPingUnit != null) {
-                    tvPingUnit.setText("мс");
-                }
-                if (tvTotalTraffic != null) {
-                    tvTotalTraffic.setText("0.0");
-                    tvTotalTraffic.setTextColor(Color.parseColor("#829484"));
-                }
-                if (tvTrafficUnit != null) {
-                    tvTrafficUnit.setText("МБ");
-                }
-                if (tvTrafficSubtext != null) {
-                    tvTrafficSubtext.setText("↓ 0 КБ/с • ↑ 0 КБ/с");
+                if (!isSpeedTestActive) {
+                    tvPing.setText("0");
+                    tvPing.setTextColor(Color.parseColor("#829484"));
+                    if (tvPingUnit != null) {
+                        tvPingUnit.setText("мс");
+                    }
+                    if (tvTotalTraffic != null) {
+                        tvTotalTraffic.setText("0.0");
+                        tvTotalTraffic.setTextColor(Color.parseColor("#829484"));
+                    }
+                    if (tvTrafficUnit != null) {
+                        tvTrafficUnit.setText("МБ");
+                    }
+                    if (tvTrafficSubtext != null) {
+                        tvTrafficSubtext.setText("↓ 0 КБ/с • ↑ 0 КБ/с");
+                    }
                 }
                 break;
         }
@@ -3967,24 +4047,330 @@ public class MainActivity extends Activity {
         long totalBytes = sessionRx + sessionTx;
 
         // Display in tvTotalTraffic real value (e.g., "14.5" with tvTrafficUnit "МБ" or "1.2" with "ГБ")
-        if (totalBytes < 1024L * 1024L * 1024L) {
-            double mb = totalBytes / (1024.0 * 1024.0);
-            tvTotalTraffic.setText(String.format(Locale.US, "%.1f", mb));
-            if (tvTrafficUnit != null) {
-                tvTrafficUnit.setText("МБ");
+        if (!isSpeedTestActive) {
+            if (totalBytes < 1024L * 1024L * 1024L) {
+                double mb = totalBytes / (1024.0 * 1024.0);
+                tvTotalTraffic.setText(String.format(Locale.US, "%.1f", mb));
+                if (tvTrafficUnit != null) {
+                    tvTrafficUnit.setText("МБ");
+                }
+            } else {
+                double gb = totalBytes / (1024.0 * 1024.0 * 1024.0);
+                tvTotalTraffic.setText(String.format(Locale.US, "%.2f", gb));
+                if (tvTrafficUnit != null) {
+                    tvTrafficUnit.setText("ГБ");
+                }
             }
-        } else {
-            double gb = totalBytes / (1024.0 * 1024.0 * 1024.0);
-            tvTotalTraffic.setText(String.format(Locale.US, "%.2f", gb));
-            if (tvTrafficUnit != null) {
-                tvTrafficUnit.setText("ГБ");
+            tvTotalTraffic.setTextColor(Color.parseColor("#F2F7F2"));
+
+            // Display in tvTrafficSubtext real speeds: "↓ 1.2 МБ/с • ↑ 140 КБ/с"
+            if (tvTrafficSubtext != null) {
+                tvTrafficSubtext.setText("↓ " + formatSpeed(speedRx) + " • ↑ " + formatSpeed(speedTx));
             }
         }
-        tvTotalTraffic.setTextColor(Color.parseColor("#F2F7F2"));
+    }
 
-        // Display in tvTrafficSubtext real speeds: "↓ 1.2 МБ/с • ↑ 140 КБ/с"
-        if (tvTrafficSubtext != null) {
-            tvTrafficSubtext.setText("↓ " + formatSpeed(speedRx) + " • ↑ " + formatSpeed(speedTx));
+    private boolean isTouchInsideWithSlop(View v, MotionEvent event) {
+        if (v == null || event == null) return false;
+        float slop = dpToPx(24);
+        float x = event.getX();
+        float y = event.getY();
+        return x >= -slop && x <= v.getWidth() + slop && y >= -slop && y <= v.getHeight() + slop;
+    }
+
+    /**
+     * Runs an inline internet speed test on the two telemetry cards after holding the Goblin logo for 3s.
+     */
+    private void startLogoSpeedTest() {
+        if (isFinishing()) return;
+        speedTestRestoreHandler.removeCallbacks(speedTestAutoRestoreRunnable);
+        final int gen = ++speedTestGeneration;
+        isSpeedTestActive = true;
+
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (isFinishing() || gen != speedTestGeneration) return;
+                if (tvPingLabel != null) tvPingLabel.setText("СКАЧИВАНИЕ");
+                if (tvPingBadge != null) {
+                    tvPingBadge.setText("SPEEDTEST");
+                    tvPingBadge.setBackgroundResource(R.drawable.bg_m3_badge_emerald);
+                    tvPingBadge.setTextColor(Color.parseColor("#6EE7B7"));
+                }
+                if (tvPing != null) {
+                    tvPing.setText("0.0");
+                    tvPing.setTextColor(Color.parseColor("#34D399"));
+                }
+                if (tvPingUnit != null) tvPingUnit.setText("Мбит/с");
+                if (tvPingSubtext != null) tvPingSubtext.setText("Идёт замер...");
+
+                if (tvTrafficLabel != null) tvTrafficLabel.setText("ОТДАЧА");
+                if (tvTrafficBadge != null) {
+                    tvTrafficBadge.setText("SPEEDTEST");
+                    tvTrafficBadge.setBackgroundResource(R.drawable.bg_m3_badge_emerald);
+                    tvTrafficBadge.setTextColor(Color.parseColor("#6EE7B7"));
+                }
+                if (tvTotalTraffic != null) {
+                    tvTotalTraffic.setText("0.0");
+                    tvTotalTraffic.setTextColor(Color.parseColor("#94A3B8"));
+                }
+                if (tvTrafficUnit != null) tvTrafficUnit.setText("Мбит/с");
+                if (tvTrafficSubtext != null) tvTrafficSubtext.setText("Ожидание...");
+            }
+        });
+
+        speedTestExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final double dlMbps = measureDownloadMbps(gen);
+                if (gen != speedTestGeneration || isFinishing()) return;
+
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (gen != speedTestGeneration || isFinishing()) return;
+                        if (tvPing != null) {
+                            if (dlMbps > 0.0) {
+                                tvPing.setText(String.format(Locale.US, "%.1f", dlMbps));
+                                tvPing.setTextColor(Color.parseColor("#34D399"));
+                            } else {
+                                tvPing.setText("—");
+                                tvPing.setTextColor(Color.parseColor("#F85149"));
+                            }
+                        }
+                        if (tvPingSubtext != null) {
+                            tvPingSubtext.setText(dlMbps > 0.0 ? "Замер завершён" : "Нет ответа");
+                        }
+                        if (tvTotalTraffic != null) {
+                            tvTotalTraffic.setText("0.0");
+                            tvTotalTraffic.setTextColor(Color.parseColor("#34D399"));
+                        }
+                        if (tvTrafficSubtext != null) {
+                            tvTrafficSubtext.setText("Идёт отдача...");
+                        }
+                    }
+                });
+
+                final double ulMbps = measureUploadMbps(gen);
+                if (gen != speedTestGeneration || isFinishing()) return;
+
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (gen != speedTestGeneration || isFinishing()) return;
+                        if (tvTotalTraffic != null) {
+                            if (ulMbps > 0.0) {
+                                tvTotalTraffic.setText(String.format(Locale.US, "%.1f", ulMbps));
+                                tvTotalTraffic.setTextColor(Color.parseColor("#34D399"));
+                            } else {
+                                tvTotalTraffic.setText("—");
+                                tvTotalTraffic.setTextColor(Color.parseColor("#F85149"));
+                            }
+                        }
+                        if (tvTrafficSubtext != null) {
+                            tvTrafficSubtext.setText("Тап — вернуть");
+                        }
+                        if (btnGoblinBadge != null) {
+                            HapticFeedbackHelper.performSuccess(btnGoblinBadge);
+                        }
+                        speedTestRestoreHandler.removeCallbacks(speedTestAutoRestoreRunnable);
+                        speedTestRestoreHandler.postDelayed(speedTestAutoRestoreRunnable, SPEEDTEST_RESULT_TIMEOUT_MS);
+                    }
+                });
+            }
+        });
+    }
+
+    private double measureDownloadMbps(final int gen) {
+        String[] urls = new String[] { SPEEDTEST_DL_PRIMARY, SPEEDTEST_DL_FALLBACK };
+        byte[] buf = new byte[16384];
+        for (String endpoint : urls) {
+            if (gen != speedTestGeneration) return 0.0;
+            long totalBytes = 0L;
+            long startNs = System.nanoTime();
+            long deadlineNs = startNs + SPEEDTEST_PHASE_DURATION_MS * 1_000_000L;
+            long lastUiNs = startNs;
+            boolean endpointSucceeded = false;
+
+            while (System.nanoTime() < deadlineNs && gen == speedTestGeneration) {
+                HttpURLConnection conn = null;
+                InputStream in = null;
+                try {
+                    conn = openSpeedTestConnection(endpoint, "GET");
+                    int code = conn.getResponseCode();
+                    if (code < 200 || code >= 300) {
+                        break;
+                    }
+                    endpointSucceeded = true;
+                    in = conn.getInputStream();
+                    int read;
+                    while (System.nanoTime() < deadlineNs && gen == speedTestGeneration && (read = in.read(buf)) != -1) {
+                        totalBytes += read;
+                        long nowNs = System.nanoTime();
+                        if (nowNs - lastUiNs >= 150_000_000L) {
+                            lastUiNs = nowNs;
+                            double sec = Math.max(0.05, (nowNs - startNs) / 1_000_000_000.0);
+                            final double liveMbps = (totalBytes * 8.0) / (sec * 1_000_000.0);
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (gen == speedTestGeneration && isSpeedTestActive && tvPing != null) {
+                                        tvPing.setText(String.format(Locale.US, "%.1f", liveMbps));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if (totalBytes <= 0L) {
+                        endpointSucceeded = false;
+                        break;
+                    }
+                } catch (Exception e) {
+                    AppLogger.w("SpeedTest", "Download endpoint failed (" + endpoint + "): " + e.getMessage());
+                    if (!endpointSucceeded) {
+                        break;
+                    }
+                } finally {
+                    try { if (in != null) in.close(); } catch (Exception ignored) {}
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Exception ignored) {}
+                    }
+                }
+            }
+
+            if (endpointSucceeded && totalBytes > 0L) {
+                double elapsedSec = Math.max(0.1, (System.nanoTime() - startNs) / 1_000_000_000.0);
+                return (totalBytes * 8.0) / (elapsedSec * 1_000_000.0);
+            }
+        }
+        return 0.0;
+    }
+
+    private double measureUploadMbps(final int gen) {
+        String[] urls = new String[] { SPEEDTEST_UL_PRIMARY, SPEEDTEST_UL_FALLBACK };
+        byte[] payload = new byte[1024 * 1024]; // 1MB buffer
+        for (int i = 0; i < payload.length; i++) {
+            payload[i] = (byte) (0x41 + (i % 26));
+        }
+        final int chunkSize = 16384;
+
+        for (String endpoint : urls) {
+            if (gen != speedTestGeneration) return 0.0;
+            long totalSent = 0L;
+            long startNs = System.nanoTime();
+            long deadlineNs = startNs + SPEEDTEST_PHASE_DURATION_MS * 1_000_000L;
+            long lastUiNs = startNs;
+            boolean endpointSucceeded = false;
+
+            while (System.nanoTime() < deadlineNs && gen == speedTestGeneration) {
+                HttpURLConnection conn = null;
+                OutputStream out = null;
+                try {
+                    conn = openSpeedTestConnection(endpoint, "POST");
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Content-Type", "application/octet-stream");
+                    conn.setChunkedStreamingMode(chunkSize);
+                    out = conn.getOutputStream();
+
+                    int offset = 0;
+                    while (System.nanoTime() < deadlineNs && gen == speedTestGeneration && offset < payload.length) {
+                        int len = Math.min(chunkSize, payload.length - offset);
+                        out.write(payload, offset, len);
+                        offset += len;
+                        totalSent += len;
+
+                        long nowNs = System.nanoTime();
+                        if (nowNs - lastUiNs >= 150_000_000L) {
+                            lastUiNs = nowNs;
+                            double sec = Math.max(0.05, (nowNs - startNs) / 1_000_000_000.0);
+                            final double liveMbps = (totalSent * 8.0) / (sec * 1_000_000.0);
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (gen == speedTestGeneration && isSpeedTestActive && tvTotalTraffic != null) {
+                                        tvTotalTraffic.setText(String.format(Locale.US, "%.1f", liveMbps));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    out.flush();
+                    out.close();
+                    out = null;
+
+                    int code = conn.getResponseCode();
+                    if (code >= 200 && code < 300) {
+                        endpointSucceeded = true;
+                    } else {
+                        if (!endpointSucceeded) {
+                            totalSent = 0L;
+                        }
+                        break;
+                    }
+                } catch (Exception e) {
+                    AppLogger.w("SpeedTest", "Upload endpoint failed (" + endpoint + "): " + e.getMessage());
+                    if (!endpointSucceeded) {
+                        totalSent = 0L;
+                        break;
+                    }
+                } finally {
+                    try { if (out != null) out.close(); } catch (Exception ignored) {}
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Exception ignored) {}
+                    }
+                }
+            }
+
+            if (endpointSucceeded && totalSent > 0L) {
+                double elapsedSec = Math.max(0.1, (System.nanoTime() - startNs) / 1_000_000_000.0);
+                return (totalSent * 8.0) / (elapsedSec * 1_000_000.0);
+            }
+        }
+        return 0.0;
+    }
+
+    private HttpURLConnection openSpeedTestConnection(String urlStr, String method) throws Exception {
+        URL url = new URL(urlStr);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setConnectTimeout(6000);
+        conn.setReadTimeout(6000);
+        conn.setRequestMethod(method);
+        conn.setUseCaches(false);
+        conn.setRequestProperty("User-Agent", "GoblinVPN-SpeedTest/" + AppUpdateManager.getAppVersionName(this));
+        if (conn instanceof HttpsURLConnection) {
+            try {
+                ((HttpsURLConnection) conn).setSSLSocketFactory(AppUpdateManager.getProtectedSystemSSLSocketFactory());
+            } catch (Throwable ignored) {}
+        }
+        return conn;
+    }
+
+    private void restoreTelemetryCardsFromSpeedTest() {
+        speedTestRestoreHandler.removeCallbacks(speedTestAutoRestoreRunnable);
+        speedTestGeneration++;
+        isSpeedTestActive = false;
+
+        if (tvPingLabel != null) tvPingLabel.setText("ПИНГ");
+        if (tvPingBadge != null) {
+            tvPingBadge.setText("СРЕДНИЙ");
+            tvPingBadge.setBackgroundResource(R.drawable.bg_m3_badge_amber);
+            tvPingBadge.setTextColor(Color.parseColor("#FCD34D"));
+        }
+        if (tvPingUnit != null) tvPingUnit.setText("мс");
+        if (tvPingSubtext != null) tvPingSubtext.setText("Оптимальный");
+
+        if (tvTrafficLabel != null) tvTrafficLabel.setText("ТРАФИК");
+        if (tvTrafficBadge != null) {
+            tvTrafficBadge.setText("СЕССИЯ");
+            tvTrafficBadge.setBackgroundResource(R.drawable.bg_m3_badge_emerald);
+            tvTrafficBadge.setTextColor(Color.parseColor("#6EE7B7"));
+        }
+        if (tvTrafficUnit != null) tvTrafficUnit.setText("МБ");
+
+        updateBottomCard();
+        updateUi();
+        if (currentState == VpnState.CONNECTED) {
+            updateTelemetry();
         }
     }
 

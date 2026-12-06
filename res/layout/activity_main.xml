@@ -350,9 +350,12 @@
 
                 <!-- Column 1: Ping (w = 176dp, padding = 12dp) -->
                 <LinearLayout
+                    android:id="@+id/cardTelemetryLeft"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
                     android:layout_weight="1"
+                    android:clickable="true"
+                    android:focusable="true"
                     android:gravity="center_vertical"
                     android:orientation="vertical"
                     android:padding="12dp">
@@ -371,6 +374,7 @@
                             android:tint="@color/m3_warning" />
 
                         <TextView
+                            android:id="@+id/tvPingLabel"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_marginStart="6dp"
@@ -446,9 +450,12 @@
 
                 <!-- Column 2: Traffic (w = 176dp, padding = 12dp) -->
                 <LinearLayout
+                    android:id="@+id/cardTelemetryRight"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
                     android:layout_weight="1"
+                    android:clickable="true"
+                    android:focusable="true"
                     android:gravity="center_vertical"
                     android:orientation="vertical"
                     android:padding="12dp">
@@ -467,6 +474,7 @@
                             android:tint="@color/m3_emerald" />
 
                         <TextView
+                            android:id="@+id/tvTrafficLabel"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_marginStart="6dp"
@@ -1191,57 +1199,6 @@
                     </LinearLayout>
                 </LinearLayout>
 
-                <!-- Row 0b: Modular Feature Nodes -->
-                <LinearLayout
-                    android:id="@+id/rowModularNodes"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="10dp"
-                    android:background="@drawable/bg_settings_glass_card"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center_vertical"
-                    android:minHeight="58dp"
-                    android:orientation="horizontal"
-                    android:paddingStart="16dp"
-                    android:paddingTop="10dp"
-                    android:paddingEnd="16dp"
-                    android:paddingBottom="10dp">
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="🔌 Модули и ноды системы"
-                            android:textColor="#F2F7F2"
-                            android:textSize="14.5sp" />
-
-                        <TextView
-                            android:id="@+id/tvModularNodesSummary"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="2dp"
-                            android:ellipsize="end"
-                            android:maxLines="1"
-                            android:text="Быстрое включение и отключение модулей (нод)"
-                            android:textColor="#34D399"
-                            android:textSize="11.5sp" />
-                    </LinearLayout>
-
-                    <ImageView
-                        android:layout_width="16dp"
-                        android:layout_height="16dp"
-                        android:layout_marginStart="8dp"
-                        android:contentDescription="@null"
-                        android:src="@drawable/ic_chevron_right"
-                        android:tint="#7F9182" />
-                </LinearLayout>
-
                 <!-- Row 1: Tunnel Settings -->
                 <LinearLayout
                     android:id="@+id/rowTunnelSettings"
@@ -1442,55 +1399,6 @@
                             android:layout_marginTop="2dp"
                             android:text="Не активен"
                             android:textColor="#7A8C7D"
-                            android:textSize="11.5sp" />
-                    </LinearLayout>
-
-                    <ImageView
-                        android:layout_width="16dp"
-                        android:layout_height="16dp"
-                        android:layout_marginStart="8dp"
-                        android:contentDescription="@null"
-                        android:src="@drawable/ic_chevron_right"
-                        android:tint="#7F9182" />
-                </LinearLayout>
-
-                <!-- Row 3: Anti-Jammer / Emergency Reserve -->
-                <LinearLayout
-                    android:id="@+id/rowEmergencyReserve"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:minHeight="58dp"
-                    android:layout_marginBottom="10dp"
-                    android:background="@drawable/bg_settings_glass_card"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingStart="16dp"
-                    android:paddingTop="10dp"
-                    android:paddingEnd="16dp"
-                    android:paddingBottom="10dp">
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="@string/settings_row_reserve"
-                            android:textColor="#F2F7F2"
-                            android:textSize="14.5sp" />
-
-                        <TextView
-                            android:id="@+id/tvReserveStatus"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="2dp"
-                            android:text="10 резервных узлов"
-                            android:textColor="#34D399"
                             android:textSize="11.5sp" />
                     </LinearLayout>
 

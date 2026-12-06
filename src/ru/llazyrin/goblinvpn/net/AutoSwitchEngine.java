@@ -49,6 +49,7 @@ import ru.llazyrin.goblinvpn.nodes.routing.PredictiveRoutingNode;
 import ru.llazyrin.goblinvpn.nodes.routing.QualitySnapshot;
 import ru.llazyrin.goblinvpn.nodes.routing.SwitchExecutor;
 import ru.llazyrin.goblinvpn.security.EmergencyConfigStorage;
+import ru.llazyrin.goblinvpn.security.GoblinSecurityVault;
 import ru.llazyrin.goblinvpn.security.MobileProvenConfigStorage;
 import ru.llazyrin.goblinvpn.service.AppLogger;
 import ru.llazyrin.goblinvpn.service.GoblinVpnService;
@@ -92,7 +93,7 @@ public class AutoSwitchEngine {
     private static final int BATCH_TEST_SIZE = 5;
     public static final int CELLULAR_WAVE_BATCH_SIZE = 8;
     public static final int CELLULAR_WAVE_TIMEOUT_MS = 3400;
-    public static final int WIFI_WAVE_TIMEOUT_MS = 1200;
+    public static final int WIFI_WAVE_TIMEOUT_MS = 2400;
     public static final int CELLULAR_PRIMARY_WAVE_LIMIT = 32; // 4 waves of 8 servers = 32 candidates
     private static final int MAX_WAVE_SWEEPS_PER_CYCLE = 1;
     private static final int MAX_EMERGENCY_SWEEP_RETRIES = 2;
@@ -157,6 +158,9 @@ public class AutoSwitchEngine {
     private volatile long standbyPoolTimestampMs = 0L;
     private volatile long verifiedQueueTimestampMs = 0L;
     private volatile long verifiedWifiQueueTimestampMs = 0L;
+    private volatile long lastWifiSubRefreshMs = 0L;
+    private volatile long lastWifiSubAttemptMs = 0L;
+    private final Object wifiSubRefreshLock = new Object();
     private volatile int standbyPoolCursor = 0;
     private final Map<String, Long> failedServerCooldowns = new ConcurrentHashMap<>();
     private final Map<String, Integer> serverFailureCounts = new ConcurrentHashMap<>();
@@ -565,11 +569,104 @@ public class AutoSwitchEngine {
         }
     }
 
+    private void refreshWifiSubscriptionCandidatesIfNeeded() {
+        int healthyForeignCount = 0;
+        for (VpnServer cs : candidateServers) {
+            if (cs == null || cs.getHost() == null || cs.getHost().trim().isEmpty()) continue;
+            if (MainActivity.isKnownDeadHost(cs.getHost())) continue;
+            String keyLower = cs.getServerKey().toLowerCase(Locale.ROOT);
+            if (sessionHandshakeFailedKeys.contains(keyLower)) continue;
+            if (isServerInCooldown(cs.getServerKey()) || ServerPenaltyManager.getInstance(appContext).isPenalized(cs.getServerKey())) {
+                continue;
+            }
+            if (isCloudflareTrap(cs)) continue;
+            if (cs.isForeign()) {
+                healthyForeignCount++;
+            }
+        }
+        long nowMs = SystemClock.elapsedRealtime();
+        boolean needsRefresh = (lastWifiSubRefreshMs == 0L || healthyForeignCount < 3)
+                && (lastWifiSubAttemptMs == 0L || (nowMs - lastWifiSubAttemptMs) > 30_000L);
+        if (!needsRefresh || Looper.myLooper() == Looper.getMainLooper()) {
+            return;
+        }
+        synchronized (wifiSubRefreshLock) {
+            long lockedNow = SystemClock.elapsedRealtime();
+            boolean stillNeeds = (lastWifiSubRefreshMs == 0L || healthyForeignCount < 3)
+                    && (lastWifiSubAttemptMs == 0L || (lockedNow - lastWifiSubAttemptMs) > 30_000L);
+            if (!stillNeeds) {
+                return;
+            }
+            lastWifiSubAttemptMs = lockedNow;
+            try {
+                List<VpnServer> fresh = VpnSubscriptionClient.fetchServersSync();
+                List<VpnServer> merged = new ArrayList<>();
+                Set<String> seenKeys = new HashSet<>();
+                if (fresh != null && !fresh.isEmpty()) {
+                    for (VpnServer fs : fresh) {
+                        if (fs != null && fs.getHost() != null && !fs.getHost().trim().isEmpty()) {
+                            String k = fs.getServerKey().toLowerCase(Locale.ROOT);
+                            if (seenKeys.add(k)) {
+                                merged.add(fs);
+                            }
+                        }
+                    }
+                    lastWifiSubRefreshMs = SystemClock.elapsedRealtime();
+                    AppLogger.i(TAG, "⚡ [Wi-Fi Pool] Refreshed " + merged.size() + " official subscription nodes.");
+                }
+                List<String> vaultSeeds = GoblinSecurityVault.getBuiltinEmergencySeeds();
+                if (vaultSeeds != null) {
+                    for (String seedUri : vaultSeeds) {
+                        VpnServer vs = VpnSubscriptionClient.parseVlessLine(seedUri);
+                        if (vs != null && vs.getHost() != null && !vs.getHost().trim().isEmpty()) {
+                            String k = vs.getServerKey().toLowerCase(Locale.ROOT);
+                            if (seenKeys.add(k)) {
+                                merged.add(vs);
+                            }
+                        }
+                    }
+                }
+                for (VpnServer existing : candidateServers) {
+                    if (existing != null && existing.getHost() != null && !existing.getHost().trim().isEmpty()) {
+                        String k = existing.getServerKey().toLowerCase(Locale.ROOT);
+                        if (seenKeys.add(k)) {
+                            merged.add(existing);
+                        }
+                    }
+                }
+                if (!merged.isEmpty()) {
+                    candidateServers.clear();
+                    candidateServers.addAll(merged);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "refreshWifiSubscriptionCandidatesIfNeeded failed: " + t.getMessage());
+            }
+        }
+    }
+
     private List<VpnServer> assembleWifiCandidateOrder(boolean includeMobileFallbackTail) {
+        refreshWifiSubscriptionCandidatesIfNeeded();
+
         List<VpnServer> allRaw = new ArrayList<>();
         Set<String> seen = new HashSet<>();
 
-        // 1. Proven Wi-Fi servers on this device
+        // 1. Official subscription / direct Wi-Fi candidateServers (fresh EU/Reality nodes at the top)
+        if (candidateServers != null) {
+            for (VpnServer cs : candidateServers) addUniqueWifiCandidate(cs, allRaw, seen);
+        }
+
+        // 2. Built-in GoblinSecurityVault seeds
+        try {
+            List<String> seeds = GoblinSecurityVault.getBuiltinEmergencySeeds();
+            if (seeds != null) {
+                for (String seedUri : seeds) {
+                    VpnServer vs = VpnSubscriptionClient.parseVlessLine(seedUri);
+                    if (vs != null) addUniqueWifiCandidate(vs, allRaw, seen);
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 3. Proven Wi-Fi servers on this device
         try {
             List<VpnServer> provenWifi = MobileProvenConfigStorage.getInstance(appContext).getProvenWifiServers();
             if (provenWifi != null) {
@@ -577,7 +674,7 @@ public class AutoSwitchEngine {
             }
         } catch (Throwable ignored) {}
 
-        // 2. Fresh standbyPool
+        // 4. Fresh standbyPool
         try {
             List<VpnServer> warm = getStandbyPool();
             if (warm != null) {
@@ -585,12 +682,7 @@ public class AutoSwitchEngine {
             }
         } catch (Throwable ignored) {}
 
-        // 3. Direct subscription / bundled Wi-Fi candidateServers ahead of mixed community relays
-        if (candidateServers != null) {
-            for (VpnServer cs : candidateServers) addUniqueWifiCandidate(cs, allRaw, seen);
-        }
-
-        // 4. Community top nodes
+        // 5. Community top nodes
         try {
             List<VpnServer> comm = CommunityPoolManager.getInstance(appContext).getTopCommunityServers();
             if (comm != null) {
@@ -598,8 +690,8 @@ public class AutoSwitchEngine {
             }
         } catch (Throwable ignored) {}
 
-        // 5. Mobile bypass pool only as trailing fallback (never ahead of Wi-Fi nodes)
-        if (includeMobileFallbackTail || allRaw.size() < 24) {
+        // 6. Mobile bypass pool only as trailing fallback if Wi-Fi pool has < 12 nodes
+        if (allRaw.size() < 12 && (includeMobileFallbackTail || allRaw.isEmpty())) {
             try {
                 List<VpnServer> mobileFallback = WhitelistPoolManager.getInstance(appContext).getMobileBypassServerPool(appContext);
                 if (mobileFallback != null) {
@@ -623,6 +715,9 @@ public class AutoSwitchEngine {
         List<VpnServer> diversified = roundRobinBySubnet24(preferred);
         diversified.addAll(roundRobinBySubnet24(demoted));
         diversified.addAll(roundRobinBySubnet24(penalizedTail));
+        if (NodeRegistry.isNodeEnabled(NodeId.PREDICTIVE_ROUTING)) {
+            diversified = CellularConfigScorer.rankCandidates(appContext, diversified, false);
+        }
         return diversified;
     }
 
@@ -675,6 +770,50 @@ public class AutoSwitchEngine {
                             if (topRace.size() < 8 && oIdx < otherAlive.size()) topRace.add(otherAlive.get(oIdx++));
                         }
                         alive = ServerPinger.benchmarkBatchSync(topRace, WIFI_WAVE_TIMEOUT_MS, true);
+                        if (alive.isEmpty() && tcpAlive.size() > 8) {
+                            Set<String> racedKeys = new HashSet<>();
+                            Set<String> wave1Subnets = new HashSet<>();
+                            for (VpnServer s : topRace) {
+                                if (s != null) {
+                                    racedKeys.add(s.getServerKey().toLowerCase(Locale.ROOT));
+                                    String sub = s.getSubnet24();
+                                    if (sub == null || sub.isEmpty()) sub = s.getServerKey();
+                                    wave1Subnets.add(sub);
+                                }
+                            }
+                            List<VpnServer> wave2 = new ArrayList<>(8);
+                            Set<String> wave2Subnets = new HashSet<>();
+                            for (VpnServer s : tcpAlive) {
+                                if (s == null) continue;
+                                String key = s.getServerKey().toLowerCase(Locale.ROOT);
+                                if (racedKeys.contains(key)) continue;
+                                String sub = s.getSubnet24();
+                                if (sub == null || sub.isEmpty()) sub = s.getServerKey();
+                                if (!wave1Subnets.contains(sub) && wave2Subnets.add(sub)) {
+                                    wave2.add(s);
+                                    racedKeys.add(key);
+                                    if (wave2.size() >= 8) break;
+                                }
+                            }
+                            if (wave2.size() < 8) {
+                                for (VpnServer s : tcpAlive) {
+                                    if (s == null) continue;
+                                    String key = s.getServerKey().toLowerCase(Locale.ROOT);
+                                    if (racedKeys.contains(key)) continue;
+                                    String sub = s.getSubnet24();
+                                    if (sub == null || sub.isEmpty()) sub = s.getServerKey();
+                                    if (wave2Subnets.add(sub)) {
+                                        wave2.add(s);
+                                        racedKeys.add(key);
+                                        if (wave2.size() >= 8) break;
+                                    }
+                                }
+                            }
+                            if (!wave2.isEmpty()) {
+                                AppLogger.i(TAG, "⚡ [Wi-Fi Fast Race] Wave 1 yielded 0 HTTP 204; racing Wave 2 (" + wave2.size() + " distinct /24 nodes)...");
+                                alive = ServerPinger.benchmarkBatchSync(wave2, WIFI_WAVE_TIMEOUT_MS, true);
+                            }
+                        }
                     }
 
                     if (!alive.isEmpty()) {
@@ -1455,8 +1594,10 @@ public class AutoSwitchEngine {
 
                         @Override
                         public void onLost(Network network) {
-                            Network cellNet = findActiveCellularNetwork();
-                            GoblinVpnService.updateUnderlyingNetwork(cellNet);
+                            Network underlyingNet = WhitelistPoolManager.isRunningOnCellular(appContext)
+                                    ? findActiveCellularNetwork()
+                                    : null;
+                            GoblinVpnService.updateUnderlyingNetwork(underlyingNet);
                             handoverExecutor.schedule(new Runnable() {
                                 @Override
                                 public void run() {
@@ -1491,8 +1632,10 @@ public class AutoSwitchEngine {
 
                     @Override
                     public void onLost(Network network) {
-                        Network cellNet = findActiveCellularNetwork();
-                        GoblinVpnService.updateUnderlyingNetwork(cellNet);
+                        Network underlyingNet = WhitelistPoolManager.isRunningOnCellular(appContext)
+                                ? findActiveCellularNetwork()
+                                : null;
+                        GoblinVpnService.updateUnderlyingNetwork(underlyingNet);
                         handoverExecutor.schedule(new Runnable() {
                             @Override
                             public void run() {

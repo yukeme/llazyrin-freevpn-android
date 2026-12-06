@@ -29,6 +29,10 @@ import javax.net.ssl.HttpsURLConnection;
 
 import ru.llazyrin.goblinvpn.MainActivity;
 import ru.llazyrin.goblinvpn.model.VpnServer;
+import ru.llazyrin.goblinvpn.nodes.NodeId;
+import ru.llazyrin.goblinvpn.nodes.NodeRegistry;
+import ru.llazyrin.goblinvpn.nodes.config.CascadeConfigFailoverNode;
+import ru.llazyrin.goblinvpn.nodes.config.CascadeSource;
 import ru.llazyrin.goblinvpn.security.GoblinSecurityVault;
 import ru.llazyrin.goblinvpn.service.AppLogger;
 import ru.llazyrin.goblinvpn.service.GoblinVpnService;
@@ -119,6 +123,42 @@ public class CommunityPoolManager {
     }
 
     public synchronized List<VpnServer> fetchTopServersSync() {
+        NodeRegistry registry = NodeRegistry.getInstance(appContext);
+        if (registry != null && registry.isEnabled(NodeId.CASCADE_CONFIG_FAILOVER)) {
+            CascadeConfigFailoverNode cascade = registry.getNode(
+                    NodeId.CASCADE_CONFIG_FAILOVER, CascadeConfigFailoverNode.class);
+            if (cascade != null) {
+                List<CascadeSource> sources = new ArrayList<>();
+                sources.add(new CascadeSource("https://cdn.llazyrin.online/api/app/community/servers/top", CascadeSource.Tier.PROXY_CDN, 5000, false, 10));
+                sources.add(new CascadeSource(TOP_SERVERS_URL, CascadeSource.Tier.PROXY_CDN, 5000, true, 20));
+                sources.add(new CascadeSource("https://vpn.llazyrin.ru/api/app/community/servers/top", CascadeSource.Tier.BACKUP, 5000, false, 10));
+
+                CascadeConfigFailoverNode.CascadeResult result = cascade.fetchCascade(
+                        sources,
+                        new CascadeConfigFailoverNode.ContentValidator() {
+                            @Override
+                            public boolean isValid(String body) {
+                                return !parseCommunityJson(body).isEmpty();
+                            }
+                        }
+                );
+                if (result != null && result.body != null) {
+                    List<VpnServer> parsed = parseCommunityJson(result.body);
+                    if (!parsed.isEmpty()) {
+                        cachedTopServers.clear();
+                        cachedTopServers.addAll(parsed);
+                        lastFetchTimestamp = System.currentTimeMillis();
+                        saveDiskCache(result.body);
+                        AppLogger.i(TAG, "Cascade [" + result.source.getTier() + "] fetched and cached "
+                                + parsed.size() + " top community servers");
+                        return new ArrayList<>(parsed);
+                    }
+                }
+                return getTopCommunityServers();
+            }
+        }
+
+        // Legacy fallback when CASCADE_CONFIG_FAILOVER is disabled in NodeRegistry
         HttpURLConnection conn = null;
         try {
             URL url = new URL(TOP_SERVERS_URL);

@@ -35,6 +35,7 @@ import javax.net.ssl.SSLSocketFactory;
 
 import ru.llazyrin.goblinvpn.model.NetworkPreferences;
 import ru.llazyrin.goblinvpn.model.VpnServer;
+import ru.llazyrin.goblinvpn.nodes.NodeRegistry;
 import ru.llazyrin.goblinvpn.security.AppAuthManager;
 import ru.llazyrin.goblinvpn.service.AppLogger;
 import ru.llazyrin.goblinvpn.service.GoblinVpnService;
@@ -268,6 +269,10 @@ public class AppTelemetryClient {
                                     if (announcement != null && !announcement.trim().isEmpty()) {
                                         NotificationCenter.handleNewAnnouncement(currentContext, announcement);
                                     }
+                                }
+                                JSONObject nodeFlags = respJson.optJSONObject("node_flags");
+                                if (nodeFlags != null) {
+                                    NodeRegistry.getInstance(currentContext).applyRemoteFlags(nodeFlags);
                                 }
                             }
                         }

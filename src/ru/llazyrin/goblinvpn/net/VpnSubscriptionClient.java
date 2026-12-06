@@ -24,6 +24,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import ru.llazyrin.goblinvpn.model.VpnServer;
+import ru.llazyrin.goblinvpn.nodes.NodeId;
+import ru.llazyrin.goblinvpn.nodes.NodeRegistry;
+import ru.llazyrin.goblinvpn.nodes.config.CascadeConfigFailoverNode;
 import ru.llazyrin.goblinvpn.security.GoblinSecurityVault;
 
 /**
@@ -41,6 +44,25 @@ import ru.llazyrin.goblinvpn.security.GoblinSecurityVault;
 public class VpnSubscriptionClient {
     private static final String TAG = "VpnSubClient";
     private static final int FETCH_TIMEOUT_MS = 2800;
+    private static volatile CascadeConfigFailoverNode fallbackCascadeNode = null;
+
+    private static CascadeConfigFailoverNode getCascadeFailoverNode() {
+        NodeRegistry registry = NodeRegistry.getInstanceIfInitialized();
+        if (registry != null) {
+            CascadeConfigFailoverNode node = registry.getNode(NodeId.CASCADE_CONFIG_FAILOVER, CascadeConfigFailoverNode.class);
+            if (node != null) {
+                return node;
+            }
+        }
+        if (fallbackCascadeNode == null) {
+            synchronized (VpnSubscriptionClient.class) {
+                if (fallbackCascadeNode == null) {
+                    fallbackCascadeNode = new CascadeConfigFailoverNode();
+                }
+            }
+        }
+        return fallbackCascadeNode;
+    }
 
     // Primary subscription URL
     public static final String PRIMARY_SUB_URL = "https://vpn.llazyrin.ru/sub";
@@ -146,6 +168,35 @@ public class VpnSubscriptionClient {
     public static List<VpnServer> fetchServersSync(boolean forceOpenSource) throws Exception {
         List<VpnServer> collectedServers = new ArrayList<>();
 
+        if (NodeRegistry.isNodeEnabled(NodeId.CASCADE_CONFIG_FAILOVER)) {
+            CascadeConfigFailoverNode cascade = getCascadeFailoverNode();
+            CascadeConfigFailoverNode.CascadeResult result = cascade.fetchCascade(
+                    cascade.buildDefaultSubscriptionSources(),
+                    new CascadeConfigFailoverNode.ContentValidator() {
+                        @Override
+                        public boolean isValid(String body) {
+                            return !parseSubscriptionContent(body).isEmpty();
+                        }
+                    }
+            );
+            if (result != null && result.body != null) {
+                collectedServers.addAll(parseSubscriptionContent(result.body));
+                Log.i(TAG, "Cascade failover [" + result.source.getTier() + "] yielded "
+                        + collectedServers.size() + " Reality configs");
+            }
+            if (collectedServers.isEmpty()) {
+                Log.w(TAG, "Cascade failover exhausted all tiers, using builtin fallback servers");
+                return getBuiltinFallbackServers();
+            }
+            List<VpnServer> cleanCascadeList = deduplicateServers(collectedServers);
+            if (cleanCascadeList.isEmpty()) {
+                Log.w(TAG, "No valid servers after cascade deduplication, using builtin fallback servers");
+                return getBuiltinFallbackServers();
+            }
+            return cleanCascadeList;
+        }
+
+        // Legacy fallback path when CASCADE_CONFIG_FAILOVER is disabled in NodeRegistry
         // 1. First fetch from primary subscription URL (https://vpn.llazyrin.ru/sub)
         Log.i(TAG, "Fetching from primary sub URL: " + PRIMARY_SUB_URL);
         String primaryBody = downloadSubscription(PRIMARY_SUB_URL, FETCH_TIMEOUT_MS);

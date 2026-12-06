@@ -282,8 +282,17 @@ public class AppUpdateManager {
                                 // Всегда отправляем системное уведомление в трей Android
                                 showUpdateNotification(activity, info);
 
-                                // Всегда показываем диалог обновления, чтобы пользователь сразу мог обновиться
-                                showUpdateDialog(activity, info, currentVersionName);
+                                // Если включена нода бесшовного баннера и проверка не вызвана вручную — показываем верхнее облачко
+                                ru.llazyrin.goblinvpn.nodes.NodeRegistry reg = ru.llazyrin.goblinvpn.nodes.NodeRegistry.getInstance(activity);
+                                ru.llazyrin.goblinvpn.nodes.update.UpdateCloudBannerNode bannerNode = reg != null
+                                        ? reg.getNode(ru.llazyrin.goblinvpn.nodes.NodeId.SEAMLESS_UPDATE_BANNER,
+                                                ru.llazyrin.goblinvpn.nodes.update.UpdateCloudBannerNode.class)
+                                        : null;
+                                if (!userTriggered && bannerNode != null && ru.llazyrin.goblinvpn.nodes.update.UpdateCloudBannerNode.isActiveAndEnabled()) {
+                                    bannerNode.onUpdateAvailable(activity, info);
+                                } else {
+                                    showUpdateDialog(activity, info, currentVersionName);
+                                }
                             } else {
                                 if (userTriggered) {
                                     Toast.makeText(activity,
@@ -1129,6 +1138,15 @@ public class AppUpdateManager {
             }
 
             activity.startActivity(intent);
+            try {
+                ru.llazyrin.goblinvpn.nodes.update.UpdateCloudBannerNode bn =
+                        ru.llazyrin.goblinvpn.nodes.NodeRegistry.getInstance(activity).getNode(
+                                ru.llazyrin.goblinvpn.nodes.NodeId.SEAMLESS_UPDATE_BANNER,
+                                ru.llazyrin.goblinvpn.nodes.update.UpdateCloudBannerNode.class);
+                if (bn != null) {
+                    bn.markRestartPending(true);
+                }
+            } catch (Throwable ignored) {}
         } catch (Exception e) {
             AppLogger.e(TAG, "Ошибка вызова PackageInstaller: " + e.getMessage());
             Toast.makeText(activity, "Ошибка запуска установщика: " + e.getMessage(), Toast.LENGTH_LONG).show();

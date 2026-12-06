@@ -1,0 +1,77 @@
+package ru.llazyrin.goblinvpn.nodes.routing;
+
+/**
+ * Snapshot produced by NetworkQualityMonitor containing the normalized and INT8-quantized
+ * [1, 12, 8] telemetry window along with aggregate diagnostic statistics for Tier 2 & Tier 3.
+ */
+public final class QualitySnapshot {
+
+    public static final int WINDOW_STEPS = 12;
+    public static final int FEATURE_COUNT = 8;
+    public static final int TENSOR_SIZE = WINDOW_STEPS * FEATURE_COUNT; // 96
+
+    public final long timestampMs;
+    public final String networkKey;
+    public final String transportType;
+    public final int sampleCount;
+    public final boolean windowReady;
+
+    /**
+     * Flattened [1, 12, 8] INT8 tensor quantized with scale = 1/127.0f, zeroPoint = 0.
+     * Index = step * 8 + featureIndex, where step 11 is the most recent tick.
+     */
+    public final byte[] quantizedWindow;
+
+    /**
+     * Flattened [12 * 8] normalized float features in [-1.0f, 1.0f] for diagnostics/fallback.
+     */
+    public final float[] normalizedFeatures;
+
+    public final double baselineRttMs;
+    public final double currentRttMs;
+    public final double madJitterMs;
+    public final double rttSlopeMsPerStep;
+    public final double recentLossRate;
+    public final int consecutiveTxNoRxStalls;
+    public final double currentThroughputBps;
+    public final double baselineThroughputBps;
+    public final boolean recentHandoff;
+    public final String dominantSignalSummary;
+
+    public QualitySnapshot(
+            long timestampMs,
+            String networkKey,
+            String transportType,
+            int sampleCount,
+            boolean windowReady,
+            byte[] quantizedWindow,
+            float[] normalizedFeatures,
+            double baselineRttMs,
+            double currentRttMs,
+            double madJitterMs,
+            double rttSlopeMsPerStep,
+            double recentLossRate,
+            int consecutiveTxNoRxStalls,
+            double currentThroughputBps,
+            double baselineThroughputBps,
+            boolean recentHandoff,
+            String dominantSignalSummary) {
+        this.timestampMs = timestampMs;
+        this.networkKey = networkKey;
+        this.transportType = transportType;
+        this.sampleCount = sampleCount;
+        this.windowReady = windowReady;
+        this.quantizedWindow = quantizedWindow;
+        this.normalizedFeatures = normalizedFeatures;
+        this.baselineRttMs = baselineRttMs;
+        this.currentRttMs = currentRttMs;
+        this.madJitterMs = madJitterMs;
+        this.rttSlopeMsPerStep = rttSlopeMsPerStep;
+        this.recentLossRate = recentLossRate;
+        this.consecutiveTxNoRxStalls = consecutiveTxNoRxStalls;
+        this.currentThroughputBps = currentThroughputBps;
+        this.baselineThroughputBps = baselineThroughputBps;
+        this.recentHandoff = recentHandoff;
+        this.dominantSignalSummary = dominantSignalSummary != null ? dominantSignalSummary : "NONE";
+    }
+}

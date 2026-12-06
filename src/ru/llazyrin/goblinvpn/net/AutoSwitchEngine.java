@@ -40,6 +40,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import ru.llazyrin.goblinvpn.MainActivity;
 import ru.llazyrin.goblinvpn.model.NetworkPreferences;
 import ru.llazyrin.goblinvpn.model.VpnServer;
+import ru.llazyrin.goblinvpn.nodes.NodeId;
+import ru.llazyrin.goblinvpn.nodes.NodeRegistry;
+import ru.llazyrin.goblinvpn.nodes.routing.DegradationPredictor;
+import ru.llazyrin.goblinvpn.nodes.routing.PredictiveRoutingNode;
+import ru.llazyrin.goblinvpn.nodes.routing.QualitySnapshot;
+import ru.llazyrin.goblinvpn.nodes.routing.SwitchExecutor;
 import ru.llazyrin.goblinvpn.security.EmergencyConfigStorage;
 import ru.llazyrin.goblinvpn.security.MobileProvenConfigStorage;
 import ru.llazyrin.goblinvpn.service.AppLogger;
@@ -205,6 +211,7 @@ public class AutoSwitchEngine {
     private int consecutiveDropCount = 0;
 
     private long lastTrafficRxBytes = 0;
+    private long lastTrafficTxBytes = 0;
     private long lastTrafficTimestampMs = 0;
     private volatile long lastKeepAliveRxBytes = 0L;
     private volatile long lastKeepAlivePingMs = 0L;
@@ -231,6 +238,38 @@ public class AutoSwitchEngine {
         this.appContext = context;
         loadInitialCandidates();
         registerNetworkListener();
+        initPredictiveRoutingNode();
+    }
+
+    private void initPredictiveRoutingNode() {
+        try {
+            NodeRegistry.getInstance(appContext);
+            PredictiveRoutingNode prNode = PredictiveRoutingNode.getInstance();
+            prNode.init(appContext);
+            prNode.setSwitchDelegate(new SwitchExecutor.SwitchDelegate() {
+                @Override
+                public void onPreWarmStandby(DegradationPredictor.PredictionResult prediction, QualitySnapshot snapshot) {
+                    triggerImmediateBenchmark();
+                }
+
+                @Override
+                public boolean onRequestPreemptiveSwitch(DegradationPredictor.PredictionResult prediction, QualitySnapshot snapshot) {
+                    triggerAutoSwitch("Предиктивная маршрутизация: " + (prediction != null ? prediction.reason : "DEGRADATION"));
+                    return true;
+                }
+
+                @Override
+                public boolean isStandbyReady() {
+                    boolean cellular = WhitelistPoolManager.isRunningOnCellular(appContext);
+                    if (cellular) {
+                        return !verifiedCellularQueue.isEmpty() || !standbyPool.isEmpty();
+                    }
+                    return !verifiedWifiQueue.isEmpty() || !standbyPool.isEmpty();
+                }
+            });
+        } catch (Throwable t) {
+            AppLogger.w(TAG, "PredictiveRoutingNode init notice: " + t.getMessage());
+        }
     }
 
     public void recordServerFailure(String serverKey) {
@@ -2594,10 +2633,16 @@ public class AutoSwitchEngine {
         if (curRx == TrafficStats.UNSUPPORTED) {
             curRx = TrafficStats.getTotalRxBytes();
         }
+        long curTx = TrafficStats.getUidTxBytes(Process.myUid());
+        if (curTx == TrafficStats.UNSUPPORTED) {
+            curTx = TrafficStats.getTotalTxBytes();
+        }
         long deltaBytes = (lastTrafficRxBytes > 0 && curRx >= lastTrafficRxBytes) ? (curRx - lastTrafficRxBytes) : 0;
+        long txDeltaBytes = (lastTrafficTxBytes > 0 && curTx >= lastTrafficTxBytes) ? (curTx - lastTrafficTxBytes) : 0;
         long deltaMs = (lastTrafficTimestampMs > 0 && now > lastTrafficTimestampMs) ? (now - lastTrafficTimestampMs) : 0;
         long speedKbps = (deltaMs > 0) ? ((deltaBytes * 1000L) / (deltaMs * 1024L)) : 0;
         lastTrafficRxBytes = curRx;
+        lastTrafficTxBytes = curTx;
         lastTrafficTimestampMs = now;
 
         // DATA-FLOW IMMUNITY: Если пользовательские приложения активно принимают данные (> 8 КБ за интервал),
@@ -2624,6 +2669,27 @@ public class AutoSwitchEngine {
         int livePing = ServerPinger.checkLiveTunnelHealth(isCellular);
         if (livePing > 0) {
             GoblinVpnService.updateLivePing(livePing);
+        }
+
+        // 3b. Предиктивная 3-уровневая нода (Monitor -> TFLite Predictor -> Executor)
+        if (NodeRegistry.isNodeEnabled(NodeId.PREDICTIVE_ROUTING)) {
+            PredictiveRoutingNode prNode = PredictiveRoutingNode.getInstance();
+            if (prNode.isInitialized()) {
+                prNode.setEnabled(true);
+                prNode.onTick(
+                        isCellular ? "cellular" : "wifi",
+                        profile.name,
+                        livePing > 0 ? livePing : 0,
+                        livePing > 0,
+                        txDeltaBytes,
+                        deltaBytes,
+                        isCellular ? 2 : 3,
+                        (now - lastNetworkHandoverMs) < 15000L
+                );
+                if (prNode.getLastDecision() == SwitchExecutor.ExecutionDecision.SWITCH_EXECUTED) {
+                    return;
+                }
+            }
         }
 
         // Сброс экспоненциального бэкоффа кулдауна при стабильной работе соединения (2 минуты)

@@ -55,7 +55,10 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.CompoundButton;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -78,6 +81,9 @@ import ru.llazyrin.goblinvpn.net.ServerPenaltyManager;
 import ru.llazyrin.goblinvpn.net.ServerPinger;
 import ru.llazyrin.goblinvpn.net.VpnSubscriptionClient;
 import ru.llazyrin.goblinvpn.net.WhitelistPoolManager;
+import ru.llazyrin.goblinvpn.nodes.NodeId;
+import ru.llazyrin.goblinvpn.nodes.NodeRegistry;
+import ru.llazyrin.goblinvpn.nodes.update.UpdateCloudBannerNode;
 import ru.llazyrin.goblinvpn.security.AppAuthManager;
 import ru.llazyrin.goblinvpn.security.EmergencyConfigStorage;
 import ru.llazyrin.goblinvpn.security.MobileProvenConfigStorage;
@@ -178,6 +184,14 @@ public class MainActivity extends Activity {
     private LinearLayout rowSubKey;
     private TextView tvSubscriptionKey;
     private LinearLayout rowTunnelSettings;
+    private LinearLayout rowModularNodes;
+    private TextView tvModularNodesSummary;
+    private View bannerCloudUpdate;
+    private TextView tvCloudUpdateTitle;
+    private TextView tvCloudUpdateSubtitle;
+    private ProgressBar pbCloudUpdate;
+    private TextView btnCloudUpdateAction;
+    private View btnCloudUpdateDismiss;
     private TextView tvTunnelSummary;
     private LinearLayout rowAppRouting;
     private TextView tvAppRoutingSummary;
@@ -451,6 +465,7 @@ public class MainActivity extends Activity {
         }
 
         try {
+            NodeRegistry.getInstance(this);
             initViews();
         } catch (Throwable t) {
             AppLogger.e("MainActivity", "Error in initViews", t);
@@ -709,6 +724,23 @@ public class MainActivity extends Activity {
         tvClientId = findViewById(R.id.tvClientId);
         rowSubKey = findViewById(R.id.rowSubKey);
         tvSubscriptionKey = findViewById(R.id.tvSubscriptionKey);
+        rowModularNodes = findViewById(R.id.rowModularNodes);
+        tvModularNodesSummary = findViewById(R.id.tvModularNodesSummary);
+        bannerCloudUpdate = findViewById(R.id.bannerCloudUpdate);
+        tvCloudUpdateTitle = findViewById(R.id.tvCloudUpdateTitle);
+        tvCloudUpdateSubtitle = findViewById(R.id.tvCloudUpdateSubtitle);
+        pbCloudUpdate = findViewById(R.id.pbCloudUpdate);
+        btnCloudUpdateAction = findViewById(R.id.btnCloudUpdateAction);
+        btnCloudUpdateDismiss = findViewById(R.id.btnCloudUpdateDismiss);
+        try {
+            UpdateCloudBannerNode bannerNode = NodeRegistry.getInstance(this).getNode(
+                    NodeId.SEAMLESS_UPDATE_BANNER, UpdateCloudBannerNode.class);
+            if (bannerNode != null) {
+                bannerNode.bindViews(
+                        this, bannerCloudUpdate, tvCloudUpdateTitle, tvCloudUpdateSubtitle,
+                        pbCloudUpdate, btnCloudUpdateAction, btnCloudUpdateDismiss);
+            }
+        } catch (Throwable ignored) {}
         rowTunnelSettings = findViewById(R.id.rowTunnelSettings);
         tvTunnelSummary = findViewById(R.id.tvTunnelSummary);
         rowAppRouting = findViewById(R.id.rowAppRouting);
@@ -927,6 +959,15 @@ public class MainActivity extends Activity {
                 @Override
                 public void onClick(View v) {
                     showSubscriptionKeyDialog();
+                }
+            });
+        }
+
+        if (rowModularNodes != null) {
+            rowModularNodes.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    showModularNodesDialog();
                 }
             });
         }
@@ -1800,6 +1841,86 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void showModularNodesDialog() {
+        if (isFinishing()) return;
+        final NodeRegistry reg = NodeRegistry.getInstance(this);
+        if (reg == null) return;
+        List<NodeRegistry.NodeInfo> infos = reg.listNodeInfos();
+        float d = getResources().getDisplayMetrics().density;
+        ScrollView sv = new ScrollView(this);
+        LinearLayout listLayout = new LinearLayout(this);
+        listLayout.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (14 * d);
+        listLayout.setPadding(pad, pad, pad, pad);
+
+        for (final NodeRegistry.NodeInfo info : infos) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setPadding(0, (int) (8 * d), 0, (int) (8 * d));
+            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+
+            LinearLayout labels = new LinearLayout(this);
+            labels.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            labels.setLayoutParams(lp);
+
+            TextView tvTitle = new TextView(this);
+            tvTitle.setText(info.titleRu);
+            tvTitle.setTextColor(Color.parseColor("#F8FAFC"));
+            tvTitle.setTextSize(14f);
+
+            TextView tvDesc = new TextView(this);
+            tvDesc.setText(info.descriptionRu + (info.remoteEnabled ? "" : " [откл. удалённо]"));
+            tvDesc.setTextColor(Color.parseColor(info.remoteEnabled ? "#94A3B8" : "#F59E0B"));
+            tvDesc.setTextSize(11.5f);
+
+            labels.addView(tvTitle);
+            labels.addView(tvDesc);
+
+            Switch sw = new Switch(this);
+            sw.setChecked(info.localEnabled);
+            sw.setEnabled(info.remoteEnabled);
+            sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                    reg.setLocalEnabled(info.nodeId, isChecked);
+                    if (info.nodeId == NodeId.STARFIELD_FX && starfieldView != null) {
+                        starfieldView.setPaused(!isChecked);
+                        starfieldView.setAlpha(isChecked ? 1.0f : 0.0f);
+                    } else if (info.nodeId == NodeId.TELEMETRY_UI) {
+                        if (isChecked) startTelemetry(); else pauseTelemetry();
+                    } else if (info.nodeId == NodeId.LIVE_PING_UI) {
+                        if (isChecked) startLivePing(); else stopLivePing();
+                    }
+                    updateModularNodesSummary();
+                }
+            });
+
+            row.addView(labels);
+            row.addView(sw);
+            listLayout.addView(row);
+        }
+        sv.addView(listLayout);
+
+        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle("🔌 Модули и ноды")
+                .setView(sv)
+                .setPositiveButton("Готово", null)
+                .show();
+    }
+
+    private void updateModularNodesSummary() {
+        if (tvModularNodesSummary == null) return;
+        try {
+            List<NodeRegistry.NodeInfo> infos = NodeRegistry.getInstance(this).listNodeInfos();
+            int enabledCount = 0;
+            for (NodeRegistry.NodeInfo i : infos) {
+                if (i.effectiveEnabled) enabledCount++;
+            }
+            tvModularNodesSummary.setText("Активно нод: " + enabledCount + " из " + infos.size());
+        } catch (Throwable ignored) {}
+    }
+
     private void showFreeLimitExpiredDialog() {
         if (isFinishing()) return;
         new AlertDialog.Builder(this)
@@ -2083,10 +2204,18 @@ public class MainActivity extends Activity {
         hideDialogScrim();
         stopLivePing();
         stopTelemetry();
+        try {
+            UpdateCloudBannerNode bannerNode = NodeRegistry.getInstance(this).getNode(
+                    NodeId.SEAMLESS_UPDATE_BANNER, UpdateCloudBannerNode.class);
+            if (bannerNode != null) bannerNode.unbindViews();
+        } catch (Throwable ignored) {}
         super.onDestroy();
     }
 
     private boolean shouldRunStarfield() {
+        if (!NodeRegistry.isNodeEnabled(NodeId.STARFIELD_FX)) {
+            return false;
+        }
         if (isActivityPaused || isDialogScrimVisible || isFinishing()) {
             return false;
         }
@@ -3257,7 +3386,8 @@ public class MainActivity extends Activity {
     }
 
     private void startLivePing() {
-        if (currentState != VpnState.CONNECTED || isActivityPaused || !isHomeTabActive) {
+        if (!NodeRegistry.isNodeEnabled(NodeId.LIVE_PING_UI)
+                || currentState != VpnState.CONNECTED || isActivityPaused || !isHomeTabActive) {
             return;
         }
         if (!isLivePingRunning) {
@@ -3726,6 +3856,9 @@ public class MainActivity extends Activity {
     }
 
     private void startTelemetry() {
+        if (!NodeRegistry.isNodeEnabled(NodeId.TELEMETRY_UI)) {
+            return;
+        }
         long serviceStart = GoblinVpnService.getConnectedTimestamp();
         if (serviceStart > 0) {
             sessionStartTimeMs = serviceStart;

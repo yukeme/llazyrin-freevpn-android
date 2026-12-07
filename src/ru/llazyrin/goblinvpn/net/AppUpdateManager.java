@@ -1711,19 +1711,51 @@ public class AppUpdateManager {
                 throw new SecurityException("ОШИБКА БЕЗОПАСНОСТИ: Недоверенный домен загрузки: " + host);
             }
 
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-            conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
-            conn.setReadTimeout(TIMEOUT_READ_MS);
-            conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
-            if (conn instanceof HttpsURLConnection) {
+            HttpURLConnection conn = null;
+            boolean vpnAlive = ru.llazyrin.goblinvpn.service.GoblinVpnService.isTunnelActuallyAlive(context);
+            if (vpnAlive) {
                 try {
-                    SSLSocketFactory sf = (usePinnedTls && isOriginSiteHost(host))
-                            ? getPinnedSSLSocketFactory()
-                            : getProtectedSystemSSLSocketFactory();
-                    ((HttpsURLConnection) conn).setSSLSocketFactory(sf);
-                } catch (Throwable t) {
-                    Log.w(TAG, "Socket protect setup skipped: " + t.getMessage());
+                    java.net.Proxy localHttpProxy = new java.net.Proxy(
+                            java.net.Proxy.Type.HTTP,
+                            new java.net.InetSocketAddress("127.0.0.1", 10809)
+                    );
+                    conn = (HttpURLConnection) url.openConnection(localHttpProxy);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
+                    conn.setReadTimeout(TIMEOUT_READ_MS);
+                    conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
+                    if (conn instanceof HttpsURLConnection) {
+                        SSLSocketFactory sf = (usePinnedTls && isOriginSiteHost(host))
+                                ? getPinnedSSLSocketFactory()
+                                : getProtectedSystemSSLSocketFactory();
+                        ((HttpsURLConnection) conn).setSSLSocketFactory(sf);
+                    }
+                    int proxyCode = conn.getResponseCode();
+                    if (proxyCode > 0) {
+                        // Reuse already opened proxied response flow below
+                    }
+                } catch (Throwable proxyErr) {
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Throwable ignored) {}
+                    }
+                    conn = null;
+                }
+            }
+            if (conn == null) {
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
+                conn.setReadTimeout(TIMEOUT_READ_MS);
+                conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
+                if (conn instanceof HttpsURLConnection) {
+                    try {
+                        SSLSocketFactory sf = (usePinnedTls && isOriginSiteHost(host))
+                                ? getPinnedSSLSocketFactory()
+                                : getProtectedSystemSSLSocketFactory();
+                        ((HttpsURLConnection) conn).setSSLSocketFactory(sf);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "Socket protect setup skipped: " + t.getMessage());
+                    }
                 }
             }
 

@@ -155,6 +155,18 @@ public class XrayConfigGenerator {
             socksInbound.put("settings", socksSettings);
             inbounds.put(socksInbound);
 
+            // 3c. Local HTTP Inbound (for in-app API / handoff requests when app UID bypasses TUN)
+            JSONObject httpInbound = new JSONObject();
+            httpInbound.put("tag", "http");
+            httpInbound.put("listen", "127.0.0.1");
+            httpInbound.put("port", 10809);
+            httpInbound.put("protocol", "http");
+            JSONObject httpSettings = new JSONObject();
+            httpSettings.put("allowTransparent", false);
+            httpSettings.put("userLevel", 8);
+            httpInbound.put("settings", httpSettings);
+            inbounds.put(httpInbound);
+
             root.put("inbounds", inbounds);
 
             // 4. Outbounds: Proxy (VLESS) + Direct + Block
@@ -331,12 +343,13 @@ public class XrayConfigGenerator {
                 rules.put(ruDomainRule);
             }
 
-            // Route all tun and socks traffic through proxy
+            // Route all tun, socks and http traffic through proxy
             JSONObject proxyRule = new JSONObject();
             proxyRule.put("type", "field");
             JSONArray inboundTags = new JSONArray();
             inboundTags.put("tun");
             inboundTags.put("socks");
+            inboundTags.put("http");
             proxyRule.put("inboundTag", inboundTags);
             proxyRule.put("outboundTag", "proxy");
             rules.put(proxyRule);

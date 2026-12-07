@@ -37,7 +37,6 @@
     <string name="settings_row_vip" formatted="false">VIP Turbo Boost (+50%)</string>
     <string name="settings_row_reserve">Анти-глушилка (Резерв)</string>
     <string name="settings_row_telegram">Telegram-канал</string>
-    <string name="settings_row_access_key">Получить ключ доступа</string>
     <string name="settings_row_privacy">Конфиденциальность и правила</string>
     <string name="settings_btn_reset">Выйти из аккаунта / Сброс</string>
 

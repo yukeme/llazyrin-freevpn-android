@@ -603,10 +603,38 @@ public class AppAuthManager {
     }
 
     private static JSONObject requestJson(Context ctx, String method, String path, JSONObject body, String bearer) throws Exception {
+        boolean vpnAlive = ru.llazyrin.goblinvpn.service.GoblinVpnService.isTunnelActuallyAlive(ctx);
+        Exception lastErr = null;
+        if (vpnAlive) {
+            try {
+                java.net.Proxy localHttpProxy = new java.net.Proxy(
+                        java.net.Proxy.Type.HTTP,
+                        new java.net.InetSocketAddress("127.0.0.1", 10809)
+                );
+                return executeRequestJson(ctx, method, path, body, bearer, localHttpProxy, 6000, 10000);
+            } catch (Exception proxyErr) {
+                lastErr = proxyErr;
+            }
+        }
+        try {
+            return executeRequestJson(ctx, method, path, body, bearer, null, 5000, 10000);
+        } catch (Exception directErr) {
+            if (lastErr != null) {
+                throw lastErr;
+            }
+            throw directErr;
+        }
+    }
+
+    private static JSONObject executeRequestJson(Context ctx, String method, String path, JSONObject body,
+                                                 String bearer, java.net.Proxy proxy,
+                                                 int connectTimeoutMs, int readTimeoutMs) throws Exception {
         URL url = new URL(BASE_API + path);
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(12000);
+        HttpURLConnection conn = (proxy != null)
+                ? (HttpURLConnection) url.openConnection(proxy)
+                : (HttpURLConnection) url.openConnection();
+        conn.setConnectTimeout(connectTimeoutMs);
+        conn.setReadTimeout(readTimeoutMs);
         conn.setRequestMethod(method);
         conn.setRequestProperty("Accept", "application/json");
         conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");

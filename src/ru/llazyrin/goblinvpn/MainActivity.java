@@ -246,7 +246,6 @@ public class MainActivity extends Activity {
     private LinearLayout rowTelegramChannel;
     private LinearLayout rowDonate;
     private LinearLayout rowGitHub;
-    private LinearLayout rowGetAccessKey;
     private LinearLayout rowPrivacyPolicy;
     private TextView btnResetSettings;
     private TextView tvSettingsAppVersion;
@@ -824,7 +823,6 @@ public class MainActivity extends Activity {
         rowTelegramChannel = findViewById(R.id.rowTelegramChannel);
         rowDonate = findViewById(R.id.rowDonate);
         rowGitHub = findViewById(R.id.rowGitHub);
-        rowGetAccessKey = findViewById(R.id.rowGetAccessKey);
         rowPrivacyPolicy = findViewById(R.id.rowPrivacyPolicy);
         btnResetSettings = findViewById(R.id.btnResetSettings);
         tvSettingsAppVersion = findViewById(R.id.tvSettingsAppVersion);
@@ -1173,16 +1171,6 @@ public class MainActivity extends Activity {
                 public void onClick(View v) {
                     HapticFeedbackHelper.performButtonClick(v);
                     ru.llazyrin.goblinvpn.security.SecureExternalLinks.openGitHub(MainActivity.this);
-                }
-            });
-        }
-
-        if (rowGetAccessKey != null) {
-            rowGetAccessKey.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    HapticFeedbackHelper.performButtonClick(v);
-                    Toast.makeText(MainActivity.this, "Получение новых ключей временно приостановлено. Следите за новостями в @llazyrin", Toast.LENGTH_LONG).show();
                 }
             });
         }
@@ -1742,6 +1730,17 @@ public class MainActivity extends Activity {
                 }
                 if (isFinishing()) return;
                 String targetUrl = (url != null && !url.isEmpty()) ? url : "https://llazyrin.online/cabinet";
+                boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(MainActivity.this);
+                if (!ok && !vpnAlive) {
+                    Toast.makeText(
+                            MainActivity.this,
+                            "Совет: если кабинет не грузится без VPN — подключите VPN",
+                            Toast.LENGTH_LONG
+                    ).show();
+                }
+                if (launchCustomTabForCabinet(targetUrl)) {
+                    return;
+                }
                 try {
                     Intent i = new Intent(MainActivity.this, InAppBrowserActivity.class);
                     i.putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl);
@@ -1756,6 +1755,64 @@ public class MainActivity extends Activity {
                 }
             }
         });
+    }
+
+    /**
+     * Opens Personal Cabinet via Custom Tabs so traffic uses the system browser UID
+     * and goes through the active Xray VPN tunnel cleanly (unlike in-app WebView whose UID bypasses TUN).
+     */
+    private boolean launchCustomTabForCabinet(String targetUrl) {
+        try {
+            Uri uri = Uri.parse(targetUrl);
+            Intent customTab = new Intent(Intent.ACTION_VIEW, uri);
+            Bundle extras = new Bundle();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
+                extras.putBinder("android.support.customtabs.extra.SESSION", null);
+            }
+            extras.putInt("android.support.customtabs.extra.TOOLBAR_COLOR", 0xFF0F141C);
+            extras.putInt("androidx.browser.customtabs.extra.COLOR_SCHEME", 2);
+            extras.putBoolean("android.support.customtabs.extra.ENABLE_URLBAR_HIDING", true);
+            extras.putInt("android.support.customtabs.extra.TITLE_VISIBILITY", 1);
+            customTab.putExtras(extras);
+
+            PackageManager pm = getPackageManager();
+            String preferredPkg = null;
+            android.content.pm.ResolveInfo def = pm.resolveActivity(
+                    new Intent(Intent.ACTION_VIEW, uri), PackageManager.MATCH_DEFAULT_ONLY);
+            if (def != null && def.activityInfo != null && !getPackageName().equals(def.activityInfo.packageName)) {
+                String defPkg = def.activityInfo.packageName;
+                if (!"android".equals(defPkg)) {
+                    preferredPkg = defPkg;
+                }
+            }
+            if (preferredPkg == null) {
+                java.util.List<android.content.pm.ResolveInfo> candidates = pm.queryIntentActivities(
+                        new Intent(Intent.ACTION_VIEW, uri), 0);
+                if (candidates != null) {
+                    for (android.content.pm.ResolveInfo ri : candidates) {
+                        if (ri == null || ri.activityInfo == null) continue;
+                        String pkg = ri.activityInfo.packageName;
+                        if (getPackageName().equals(pkg)) continue;
+                        if ("com.android.chrome".equals(pkg)) {
+                            preferredPkg = pkg;
+                            break;
+                        }
+                        if (preferredPkg == null) {
+                            preferredPkg = pkg;
+                        }
+                    }
+                }
+            }
+            if (preferredPkg == null) {
+                return false;
+            }
+            customTab.setPackage(preferredPkg);
+            startActivity(customTab);
+            return true;
+        } catch (Exception e) {
+            AppLogger.w("MainActivity", "Custom Tab launch fallback: " + e.getMessage());
+            return false;
+        }
     }
 
     private void showDialogScrim() {

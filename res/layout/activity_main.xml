@@ -40,19 +40,19 @@
             android:paddingEnd="16dp"
             android:paddingBottom="8dp">
 
-            <!-- Content Row (h = 56dp on 8dp grid) cleanly separated from top status padding -->
+            <!-- Content Row (h = 48dp) aligned proportionally across all header controls -->
             <RelativeLayout
                 android:id="@+id/headerContentRow"
                 android:layout_width="match_parent"
-                android:layout_height="56dp"
+                android:layout_height="48dp"
                 android:clipChildren="false"
                 android:clipToPadding="false">
 
-                <!-- Left Info / Goblin Icon Button (48x48dp touch target + TouchDelegate expansion) -->
+                <!-- Left Info / Goblin Icon Button (38x38dp matches btnSupport visually; TouchDelegate widens hold hitbox) -->
                 <FrameLayout
                     android:id="@+id/btnGoblinBadge"
-                    android:layout_width="48dp"
-                    android:layout_height="48dp"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
                     android:layout_alignParentStart="true"
                     android:layout_centerVertical="true"
                     android:background="@drawable/bg_m3_icon_btn"
@@ -61,8 +61,8 @@
 
                     <ImageView
                         android:id="@+id/ivGoblinLogo"
-                        android:layout_width="32dp"
-                        android:layout_height="32dp"
+                        android:layout_width="26dp"
+                        android:layout_height="26dp"
                         android:layout_gravity="center"
                         android:contentDescription="@string/app_name"
                         android:scaleType="fitCenter"
@@ -930,78 +930,7 @@
                         android:layout_height="1dp"
                         android:layout_marginTop="12dp"
                         android:layout_marginBottom="12dp"
-                        android:background="#33FFFFFF" />
-
-                    <LinearLayout
-                        android:id="@+id/rowSubKey"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:clickable="true"
-                        android:focusable="true"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="@string/settings_label_key"
-                            android:textColor="#7F9182"
-                            android:textSize="13sp" />
-
-                        <TextView
-                            android:id="@+id/tvSubscriptionKey"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_marginStart="12dp"
-                            android:layout_weight="1"
-                            android:ellipsize="end"
-                            android:gravity="end"
-                            android:maxLines="1"
-                            android:text="llazyrinReality-Active"
-                            android:textColor="#34D399"
-                            android:textSize="13sp" />
-                    </LinearLayout>
-
-                    <View
-                        android:layout_width="match_parent"
-                        android:layout_height="1dp"
-                        android:layout_marginTop="12dp"
-                        android:layout_marginBottom="12dp"
-                        android:background="#33FFFFFF" />
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="Аккаунт"
-                            android:textColor="#7F9182"
-                            android:textSize="13sp" />
-
-                        <TextView
-                            android:id="@+id/tvAccountEmail"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_marginStart="12dp"
-                            android:layout_weight="1"
-                            android:ellipsize="end"
-                            android:gravity="end"
-                            android:maxLines="1"
-                            android:text="Не выполнен вход"
-                            android:textColor="#EBF3EC"
-                            android:textSize="13sp" />
-                    </LinearLayout>
-
-                    <View
-                        android:layout_width="match_parent"
-                        android:layout_height="1dp"
-                        android:layout_marginTop="12dp"
-                        android:layout_marginBottom="12dp"
-                        android:background="#33FFFFFF" />
+                        android:background="#26FFFFFF" />
 
                     <LinearLayout
                         android:id="@+id/rowOpenCabinet"
@@ -1015,7 +944,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="Тариф / Кабинет"
+                            android:text="Тариф"
                             android:textColor="#7F9182"
                             android:textSize="13sp" />
 
@@ -1028,7 +957,7 @@
                             android:ellipsize="end"
                             android:gravity="end"
                             android:maxLines="1"
-                            android:text="Бесплатный (3ч) ↗"
+                            android:text="Бесплатный (3ч)"
                             android:textColor="#34D399"
                             android:textSize="13sp"
                             android:textStyle="bold" />
@@ -1039,7 +968,7 @@
                         android:layout_height="1dp"
                         android:layout_marginTop="12dp"
                         android:layout_marginBottom="12dp"
-                        android:background="#33FFFFFF" />
+                        android:background="#26FFFFFF" />
 
                     <LinearLayout
                         android:id="@+id/rowManageDevices"
@@ -1070,11 +999,31 @@
                             android:textColor="#EBF3EC"
                             android:textSize="13sp" />
                     </LinearLayout>
+
+                    <FrameLayout
+                        android:id="@+id/btnOpenCabinet"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:layout_marginTop="14dp"
+                        android:background="@drawable/bg_btn_emerald_gradient"
+                        android:clickable="true"
+                        android:focusable="true">
+
+                        <TextView
+                            android:id="@+id/tvOpenCabinetBtnText"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="center"
+                            android:text="👤 Открыть личный кабинет"
+                            android:textColor="#052A15"
+                            android:textSize="14sp"
+                            android:textStyle="bold" />
+                    </FrameLayout>
                 </LinearLayout>
 
-                <!-- Row: Promo Code Input -->
+                <!-- Unified Row: Promo Code + Invite Friend -->
                 <LinearLayout
-                    android:id="@+id/rowPromoCode"
+                    android:id="@+id/rowPromoAndReferral"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="10dp"
@@ -1098,7 +1047,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="🎟️ Активировать промокод"
+                            android:text="🎁 Промокод и друзья"
                             android:textColor="#F2F7F2"
                             android:textSize="14.5sp"
                             android:textStyle="bold" />
@@ -1107,7 +1056,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
-                            android:text="Скидка на подписку или бесплатный Premium-доступ"
+                            android:text="Активировать промокод или пригласить друга"
                             android:textColor="#7A8C7D"
                             android:textSize="11.5sp" />
                     </LinearLayout>
@@ -1119,85 +1068,6 @@
                         android:contentDescription="@null"
                         android:src="@drawable/ic_chevron_right"
                         android:tint="#34D399" />
-                </LinearLayout>
-
-                <!-- Referral Card: Invite Friends -->
-                <LinearLayout
-                    android:id="@+id/cardReferralProgram"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="10dp"
-                    android:background="@drawable/bg_settings_glass_card"
-                    android:orientation="vertical"
-                    android:padding="16dp">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="🎁 Пригласить друга (Бесплатные дни)"
-                        android:textColor="#34D399"
-                        android:textSize="14.5sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tvReferralStatsSummary"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="Делитесь ссылкой — при оплате реферала вы получите бесплатные дни Premium"
-                        android:textColor="#94A3B8"
-                        android:textSize="11.5sp" />
-
-                    <TextView
-                        android:id="@+id/tvReferralLinkValue"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:background="#0D1117"
-                        android:ellipsize="end"
-                        android:maxLines="1"
-                        android:padding="10dp"
-                        android:text="https://llazyrin.online/..."
-                        android:textColor="#EBF3EC"
-                        android:textSize="12sp"
-                        android:typeface="monospace" />
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:orientation="horizontal">
-
-                        <TextView
-                            android:id="@+id/btnCopyReferral"
-                            android:layout_width="0dp"
-                            android:layout_height="38dp"
-                            android:layout_marginEnd="6dp"
-                            android:layout_weight="1"
-                            android:background="@drawable/bg_btn_gatekeeper_frosted"
-                            android:clickable="true"
-                            android:focusable="true"
-                            android:gravity="center"
-                            android:text="📋 Копировать"
-                            android:textColor="#34D399"
-                            android:textSize="12.5sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:id="@+id/btnShareReferral"
-                            android:layout_width="0dp"
-                            android:layout_height="38dp"
-                            android:layout_marginStart="6dp"
-                            android:layout_weight="1"
-                            android:background="@drawable/bg_btn_emerald_gradient"
-                            android:clickable="true"
-                            android:focusable="true"
-                            android:gravity="center"
-                            android:text="📤 Поделиться"
-                            android:textColor="#052A15"
-                            android:textSize="12.5sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
                 </LinearLayout>
 
                 <!-- Row 1: Tunnel Settings -->

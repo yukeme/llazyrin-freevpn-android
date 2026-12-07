@@ -50,7 +50,12 @@ public class NotificationCenter {
     public static final String KEY_CACHED_RELEASE_NOTES = "cached_release_notes";
     public static final String KEY_CACHED_APK_URL = "cached_apk_url";
     public static final String KEY_CACHED_FILE_SIZE = "cached_file_size";
+    public static final String KEY_CACHED_SHA256 = "cached_sha256";
+    public static final String KEY_CACHED_SIGNATURE = "cached_signature";
     public static final String KEY_CACHED_HAS_UPDATE = "cached_has_update";
+    public static final String KEY_INSTALLED_CHANGELOG = "installed_patch_changelog";
+    public static final String KEY_INSTALLED_CHANGELOG_VC = "installed_patch_changelog_vc";
+    public static final String KEY_LAST_READ_PATCH_VC = "last_read_patch_vc";
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static volatile NotificationListener activeListener = null;
@@ -143,7 +148,7 @@ public class NotificationCenter {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
 
         if (info.hasUpdate && info.versionCode > currentVersionCode && !info.apkUrl.isEmpty()) {
-            // Кэшируем информацию об обновлении
+            // Кэшируем информацию об обновлении, включая криптографическую подпись и SHA-256
             prefs.edit()
                     .putBoolean(KEY_CACHED_HAS_UPDATE, true)
                     .putInt(KEY_LAST_NOTIFIED_VERSION, info.versionCode)
@@ -151,6 +156,8 @@ public class NotificationCenter {
                     .putString(KEY_CACHED_RELEASE_NOTES, info.releaseNotes)
                     .putString(KEY_CACHED_APK_URL, info.apkUrl)
                     .putLong(KEY_CACHED_FILE_SIZE, info.fileSize)
+                    .putString(KEY_CACHED_SHA256, info.sha256 != null ? info.sha256 : "")
+                    .putString(KEY_CACHED_SIGNATURE, info.signature != null ? info.signature : "")
                     .apply();
 
             int lastNotifiedVersion = prefs.getInt("tray_notified_version", 0);
@@ -174,6 +181,9 @@ public class NotificationCenter {
             }
         } else {
             // Нет обновлений или установлена самая свежая версия
+            if (info.versionCode == currentVersionCode && info.releaseNotes != null && !info.releaseNotes.trim().isEmpty()) {
+                cacheInstalledPatchChangelog(context, info.versionCode, info.releaseNotes);
+            }
             prefs.edit()
                     .putBoolean(KEY_CACHED_HAS_UPDATE, false)
                     .apply();
@@ -250,7 +260,11 @@ public class NotificationCenter {
         int lastReadVersion = prefs.getInt(KEY_LAST_READ_VERSION, 0);
         boolean hasUnreadUpdate = lastNotifiedVersion > 0 && lastNotifiedVersion > lastReadVersion;
 
-        return hasUnreadAnnouncement || hasUnreadUpdate;
+        int curVc = getAppVersionCode(context);
+        int lastReadPatchVc = prefs.getInt(KEY_LAST_READ_PATCH_VC, 0);
+        boolean hasUnreadPatchNotes = curVc > 0 && curVc > lastReadPatchVc;
+
+        return hasUnreadAnnouncement || hasUnreadUpdate || hasUnreadPatchNotes;
     }
 
     /**
@@ -262,10 +276,12 @@ public class NotificationCenter {
 
         String lastNotifiedHash = prefs.getString(KEY_LAST_NOTIFIED_HASH, "");
         int lastNotifiedVersion = prefs.getInt(KEY_LAST_NOTIFIED_VERSION, 0);
+        int curVc = getAppVersionCode(context);
 
         prefs.edit()
                 .putString(KEY_LAST_READ_HASH, lastNotifiedHash)
                 .putInt(KEY_LAST_READ_VERSION, lastNotifiedVersion)
+                .putInt(KEY_LAST_READ_PATCH_VC, Math.max(prefs.getInt(KEY_LAST_READ_PATCH_VC, 0), curVc))
                 .apply();
 
         AppLogger.d(TAG, "Все уведомления помечены как прочитанные.");
@@ -305,18 +321,42 @@ public class NotificationCenter {
         String releaseNotes = prefs.getString(KEY_CACHED_RELEASE_NOTES, "");
         String apkUrl = prefs.getString(KEY_CACHED_APK_URL, "");
         long fileSize = prefs.getLong(KEY_CACHED_FILE_SIZE, 0L);
+        String sha256 = prefs.getString(KEY_CACHED_SHA256, "");
+        String signature = prefs.getString(KEY_CACHED_SIGNATURE, "");
 
-        return new AppUpdateManager.UpdateInfo(hasUpdate, versionCode, versionName, apkUrl, fileSize, "", releaseNotes);
+        return new AppUpdateManager.UpdateInfo(hasUpdate, versionCode, versionName, apkUrl, fileSize, sha256, signature, releaseNotes);
+    }
+
+    /**
+     * Кэширует актуальный список изменений установленного патча с сервера.
+     */
+    public static void cacheInstalledPatchChangelog(Context context, int versionCode, String changelog) {
+        if (context == null || changelog == null) return;
+        String clean = changelog.trim();
+        if (clean.isEmpty()) return;
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_INSTALLED_CHANGELOG_VC, versionCode)
+                .putString(KEY_INSTALLED_CHANGELOG, clean)
+                .apply();
     }
 
     /**
      * Описание изменений последней актуальной версии (Changelog).
      */
     public static String getSystemChangelog(Context context) {
-        return "• Конфиденциальность: тумблер согласия на сбор анонимных логов\n" +
-               "• Новый матовый дизайн: монотонные кнопки и капсульный хотбар\n" +
-               "• Совместимость: устранена ошибка установщика Realme UI / ColorOS\n" +
-               "• Высокоскоростной нативный VLESS Reality движок";
+        if (context != null) {
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            int curVc = getAppVersionCode(context);
+            String serverCached = prefs.getString(KEY_INSTALLED_CHANGELOG, "");
+            if (!serverCached.isEmpty() && prefs.getInt(KEY_INSTALLED_CHANGELOG_VC, 0) >= curVc) {
+                return serverCached;
+            }
+        }
+        return "• Патч v3.1.4: упрощённые настройки, кнопка быстрого входа в личный кабинет во встроенном браузере и единое окно «Промокод и друзья»\n" +
+               "• Патч v3.1.3: шапка входа как на сайте (без чёрной полосы сверху), фирменные окна, расширенный триггер теста скорости и двойной виброотклик\n" +
+               "• Патч v3.1.2: ускоренный автоподбор на Wi-Fi, дообученная TFLite-нейросеть (99.52%) и зеркало обновлений на GitHub\n" +
+               "• Регистрация: напоминание о проверке папки «Спам» и фирменные письма с логотипом";
     }
 
     public static int getAppVersionCode(Context context) {

@@ -47,6 +47,7 @@ import android.graphics.drawable.RippleDrawable;
 import android.view.animation.DecelerateInterpolator;
 import ru.llazyrin.goblinvpn.ui.AppRoutingDialog;
 import ru.llazyrin.goblinvpn.ui.HapticFeedbackHelper;
+import ru.llazyrin.goblinvpn.ui.InAppBrowserActivity;
 import ru.llazyrin.goblinvpn.ui.NotificationInboxDialog;
 import ru.llazyrin.goblinvpn.net.NotificationCenter;
 
@@ -201,8 +202,6 @@ public class MainActivity extends Activity {
     private ScrollView layoutSettingsContent;
     private LinearLayout rowClientId;
     private TextView tvClientId;
-    private LinearLayout rowSubKey;
-    private TextView tvSubscriptionKey;
     private LinearLayout rowTunnelSettings;
     private View bannerCloudUpdate;
     private TextView tvCloudUpdateTitle;
@@ -253,16 +252,14 @@ public class MainActivity extends Activity {
     private TextView tvSettingsAppVersion;
 
     // Account, Promo & Referral Settings Views
-    private TextView tvAccountEmail;
     private LinearLayout rowOpenCabinet;
     private TextView tvSubscriptionTier;
     private LinearLayout rowManageDevices;
     private TextView tvDevicesSummary;
-    private LinearLayout rowPromoCode;
-    private TextView tvReferralStatsSummary;
-    private TextView tvReferralLinkValue;
-    private TextView btnCopyReferral;
-    private TextView btnShareReferral;
+    private FrameLayout btnOpenCabinet;
+    private TextView tvOpenCabinetBtnText;
+    private LinearLayout rowPromoAndReferral;
+    private boolean cabinetHandoffInFlight = false;
     private boolean launchAdTriggeredThisSession = false;
 
     // VIP Ticker
@@ -704,11 +701,10 @@ public class MainActivity extends Activity {
                     if (btnGoblinBadge == null) return;
                     Rect delegateArea = new Rect();
                     btnGoblinBadge.getHitRect(delegateArea);
-                    int pad = dpToPx(14);
-                    delegateArea.top = Math.max(0, delegateArea.top - pad);
-                    delegateArea.bottom = Math.min(headerRow.getHeight(), delegateArea.bottom + pad);
-                    delegateArea.left = Math.max(0, delegateArea.left - pad);
-                    delegateArea.right = Math.min(headerRow.getWidth(), delegateArea.right + pad);
+                    delegateArea.top = 0;
+                    delegateArea.bottom = headerRow.getHeight();
+                    delegateArea.left = 0;
+                    delegateArea.right = Math.min(headerRow.getWidth(), delegateArea.right + dpToPx(24));
                     headerRow.setTouchDelegate(new TouchDelegate(delegateArea, btnGoblinBadge));
                 }
             });
@@ -792,8 +788,6 @@ public class MainActivity extends Activity {
         layoutSettingsContent = findViewById(R.id.layoutSettingsContent);
         rowClientId = findViewById(R.id.rowClientId);
         tvClientId = findViewById(R.id.tvClientId);
-        rowSubKey = findViewById(R.id.rowSubKey);
-        tvSubscriptionKey = findViewById(R.id.tvSubscriptionKey);
         bannerCloudUpdate = findViewById(R.id.bannerCloudUpdate);
         tvCloudUpdateTitle = findViewById(R.id.tvCloudUpdateTitle);
         tvCloudUpdateSubtitle = findViewById(R.id.tvCloudUpdateSubtitle);
@@ -835,16 +829,13 @@ public class MainActivity extends Activity {
         btnResetSettings = findViewById(R.id.btnResetSettings);
         tvSettingsAppVersion = findViewById(R.id.tvSettingsAppVersion);
 
-        tvAccountEmail = findViewById(R.id.tvAccountEmail);
         rowOpenCabinet = findViewById(R.id.rowOpenCabinet);
         tvSubscriptionTier = findViewById(R.id.tvSubscriptionTier);
         rowManageDevices = findViewById(R.id.rowManageDevices);
         tvDevicesSummary = findViewById(R.id.tvDevicesSummary);
-        rowPromoCode = findViewById(R.id.rowPromoCode);
-        tvReferralStatsSummary = findViewById(R.id.tvReferralStatsSummary);
-        tvReferralLinkValue = findViewById(R.id.tvReferralLinkValue);
-        btnCopyReferral = findViewById(R.id.btnCopyReferral);
-        btnShareReferral = findViewById(R.id.btnShareReferral);
+        btnOpenCabinet = findViewById(R.id.btnOpenCabinet);
+        tvOpenCabinetBtnText = findViewById(R.id.tvOpenCabinetBtnText);
+        rowPromoAndReferral = findViewById(R.id.rowPromoAndReferral);
     }
 
     private void setupListeners() {
@@ -1067,15 +1058,6 @@ public class MainActivity extends Activity {
             });
         }
 
-        if (rowSubKey != null) {
-            rowSubKey.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    showSubscriptionKeyDialog();
-                }
-            });
-        }
-
         if (rowTunnelSettings != null) {
             rowTunnelSettings.setOnClickListener(new View.OnClickListener() {
                 @Override
@@ -1215,18 +1197,18 @@ public class MainActivity extends Activity {
             });
         }
 
+        View.OnClickListener openCabinetClick = new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                HapticFeedbackHelper.performSoftTap(v);
+                openPersonalCabinetInBrowser();
+            }
+        };
         if (rowOpenCabinet != null) {
-            rowOpenCabinet.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    HapticFeedbackHelper.performButtonClick(v);
-                    try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://llazyrin.online/cabinet")));
-                    } catch (Exception e) {
-                        Toast.makeText(MainActivity.this, "Откройте https://llazyrin.online/cabinet", Toast.LENGTH_SHORT).show();
-                    }
-                }
-            });
+            rowOpenCabinet.setOnClickListener(openCabinetClick);
+        }
+        if (btnOpenCabinet != null) {
+            btnOpenCabinet.setOnClickListener(openCabinetClick);
         }
 
         if (rowManageDevices != null) {
@@ -1239,59 +1221,12 @@ public class MainActivity extends Activity {
             });
         }
 
-        if (rowPromoCode != null) {
-            rowPromoCode.setOnClickListener(new View.OnClickListener() {
+        if (rowPromoAndReferral != null) {
+            rowPromoAndReferral.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     HapticFeedbackHelper.performButtonClick(v);
                     showPromoCodeDialog();
-                }
-            });
-        }
-
-        if (btnCopyReferral != null) {
-            btnCopyReferral.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    HapticFeedbackHelper.performButtonClick(v);
-                    String url = AppAuthManager.getReferralUrl(MainActivity.this);
-                    if (url == null || url.isEmpty()) {
-                        Toast.makeText(MainActivity.this, "Войдите в аккаунт для получения ссылки", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    try {
-                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                        if (cm != null) {
-                            cm.setPrimaryClip(ClipData.newPlainText("Referral Link", url));
-                            Toast.makeText(MainActivity.this, "Ссылка скопирована: " + url, Toast.LENGTH_SHORT).show();
-                        }
-                    } catch (Throwable ignored) {}
-                }
-            });
-        }
-
-        if (btnShareReferral != null) {
-            btnShareReferral.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    HapticFeedbackHelper.performButtonClick(v);
-                    String url = AppAuthManager.getReferralUrl(MainActivity.this);
-                    if (url == null || url.isEmpty()) {
-                        Toast.makeText(MainActivity.this, "Войдите в аккаунт для получения ссылки", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    int bDays = AppAuthManager.getBonusDaysPerReferral(MainActivity.this);
-                    String text = "Быстрый и простой VPN в один клик — llazyrinVPN! Скачивай по моей ссылке: " + url
-                            + " (при покупке подписки друг получает +" + bDays + " дн. Premium)";
-                    Intent share = new Intent(Intent.ACTION_SEND);
-                    share.setType("text/plain");
-                    share.putExtra(Intent.EXTRA_SUBJECT, "Приглашение в llazyrinVPN");
-                    share.putExtra(Intent.EXTRA_TEXT, text);
-                    try {
-                        startActivity(Intent.createChooser(share, "Поделиться ссылкой"));
-                    } catch (Exception e) {
-                        Toast.makeText(MainActivity.this, "Не удалось открыть меню отправки", Toast.LENGTH_SHORT).show();
-                    }
                 }
             });
         }
@@ -1746,9 +1681,6 @@ public class MainActivity extends Activity {
         if (tvClientId != null) {
             tvClientId.setText(prefs.getClientId());
         }
-        if (tvSubscriptionKey != null) {
-            tvSubscriptionKey.setText(prefs.getSubscriptionKey());
-        }
         if (tvTunnelSummary != null) {
             String dnsBadge = prefs.getDnsOption().getBadge();
             String bypass = prefs.isBypassRuTrafficEnabled() ? "РФ напрямую" : "Весь трафик";
@@ -1778,23 +1710,14 @@ public class MainActivity extends Activity {
             tvSettingsAppVersion.setText("Версия " + verName + " (Build " + verCode + ")");
         }
 
-        if (tvAccountEmail != null) {
-            String em = AppAuthManager.getEmail(this);
-            int accId = AppAuthManager.getAccountId(this);
-            if (em != null && !em.isEmpty()) {
-                tvAccountEmail.setText(em + " (ID #" + accId + ")");
-            } else {
-                tvAccountEmail.setText("Не выполнен вход");
-            }
-        }
         if (tvSubscriptionTier != null) {
             boolean isPrem = AppAuthManager.isPremiumActive(this);
             if (isPrem) {
                 String until = AppAuthManager.getPremiumUntilHuman(this);
-                tvSubscriptionTier.setText("⚡ PREMIUM" + (until != null && !until.isEmpty() ? " (" + until + ")" : "") + " ↗");
+                tvSubscriptionTier.setText("⚡ PREMIUM" + (until != null && !until.isEmpty() ? " (" + until + ")" : ""));
                 tvSubscriptionTier.setTextColor(Color.parseColor("#34D399"));
             } else {
-                tvSubscriptionTier.setText("Бесплатный (3ч • Реклама) ↗");
+                tvSubscriptionTier.setText("Бесплатный (3ч • Реклама)");
                 tvSubscriptionTier.setTextColor(Color.parseColor("#94A3B8"));
             }
         }
@@ -1802,54 +1725,37 @@ public class MainActivity extends Activity {
             int cnt = AppAuthManager.getDevicesSummary(this).size();
             tvDevicesSummary.setText(cnt + " / 3 активно ↗");
         }
-        if (tvReferralLinkValue != null) {
-            String refUrl = AppAuthManager.getReferralUrl(this);
-            tvReferralLinkValue.setText(refUrl != null && !refUrl.isEmpty() ? refUrl : "https://llazyrin.online/...");
-        }
-        if (tvReferralStatsSummary != null) {
-            JSONObject st = AppAuthManager.getReferralStats(this);
-            int bDays = AppAuthManager.getBonusDaysPerReferral(this);
-            tvReferralStatsSummary.setText("Скачиваний: " + st.optInt("downloads", 0)
-                    + " • Регистраций: " + st.optInt("registrations", 0)
-                    + " • Оплат: " + st.optInt("paid_conversions", 0)
-                    + " • Бонус: +" + st.optInt("bonus_days_earned", 0) + " дн. (по +" + bDays + " дн.)");
-        }
     }
 
-    private void showSubscriptionKeyDialog() {
-        final NetworkPreferences prefs = NetworkPreferences.getInstance(this);
-        AlertDialog.Builder builder = new AlertDialog.Builder(this);
-        builder.setTitle("Ключ подписки");
-
-        final EditText input = new EditText(this);
-        input.setText(prefs.getSubscriptionKey());
-        input.setSingleLine(true);
-        int pad = (int) (16 * getResources().getDisplayMetrics().density);
-        input.setPadding(pad, pad, pad, pad);
-        builder.setView(input);
-
-        builder.setPositiveButton("Сохранить", new DialogInterface.OnClickListener() {
+    private void openPersonalCabinetInBrowser() {
+        if (isFinishing() || cabinetHandoffInFlight) return;
+        cabinetHandoffInFlight = true;
+        if (tvOpenCabinetBtnText != null) {
+            tvOpenCabinetBtnText.setText("Вход в кабинет...");
+        }
+        AppAuthManager.requestCabinetHandoff(this, new AppAuthManager.HandoffCallback() {
             @Override
-            public void onClick(DialogInterface dialog, int which) {
-                String newKey = input.getText().toString().trim();
-                prefs.setSubscriptionKey(newKey);
-                tvSubscriptionKey.setText(prefs.getSubscriptionKey());
-                Toast.makeText(MainActivity.this, "Ключ сохранен", Toast.LENGTH_SHORT).show();
+            public void onResult(boolean ok, String url, String error) {
+                cabinetHandoffInFlight = false;
+                if (tvOpenCabinetBtnText != null) {
+                    tvOpenCabinetBtnText.setText("👤 Открыть личный кабинет");
+                }
+                if (isFinishing()) return;
+                String targetUrl = (url != null && !url.isEmpty()) ? url : "https://llazyrin.online/cabinet";
+                try {
+                    Intent i = new Intent(MainActivity.this, InAppBrowserActivity.class);
+                    i.putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl);
+                    i.putExtra(InAppBrowserActivity.EXTRA_TITLE, "Личный кабинет");
+                    startActivity(i);
+                } catch (Exception e) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)));
+                    } catch (Exception ignored) {
+                        Toast.makeText(MainActivity.this, "Откройте https://llazyrin.online/cabinet", Toast.LENGTH_SHORT).show();
+                    }
+                }
             }
         });
-
-        builder.setNeutralButton("Скопировать", new DialogInterface.OnClickListener() {
-            @Override
-            public void onClick(DialogInterface dialog, int which) {
-                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                ClipData cd = ClipData.newPlainText("Subscription Key", prefs.getSubscriptionKey());
-                cm.setPrimaryClip(cd);
-                Toast.makeText(MainActivity.this, "Ключ скопирован в буфер", Toast.LENGTH_SHORT).show();
-            }
-        });
-
-        builder.setNegativeButton("Отмена", null);
-        builder.show();
     }
 
     private void showDialogScrim() {
@@ -2031,13 +1937,74 @@ public class MainActivity extends Activity {
         dialog.setContentView(R.layout.dialog_promo_redeem);
         dialog.setCancelable(true);
         dialog.setCanceledOnTouchOutside(true);
-        configureBrandedDialogWindow(dialog, 360);
+        configureBrandedDialogWindow(dialog, 380);
 
         final EditText etPromoCodeInput = dialog.findViewById(R.id.etPromoCodeInput);
         final TextView tvPromoStatus = dialog.findViewById(R.id.tvPromoStatus);
         final View btnPromoApply = dialog.findViewById(R.id.btnPromoApply);
         final TextView tvPromoApplyText = dialog.findViewById(R.id.tvPromoApplyText);
         final View btnPromoCancel = dialog.findViewById(R.id.btnPromoCancel);
+        final TextView tvDialogReferralStats = dialog.findViewById(R.id.tvDialogReferralStats);
+        final TextView tvDialogReferralUrl = dialog.findViewById(R.id.tvDialogReferralUrl);
+        final View btnDialogCopyReferral = dialog.findViewById(R.id.btnDialogCopyReferral);
+        final View btnDialogShareReferral = dialog.findViewById(R.id.btnDialogShareReferral);
+
+        final String refUrl = AppAuthManager.getReferralUrl(this);
+        if (tvDialogReferralUrl != null) {
+            tvDialogReferralUrl.setText(refUrl != null && !refUrl.isEmpty() ? refUrl : "https://llazyrin.online/...");
+        }
+        if (tvDialogReferralStats != null) {
+            JSONObject st = AppAuthManager.getReferralStats(this);
+            int bDays = AppAuthManager.getBonusDaysPerReferral(this);
+            tvDialogReferralStats.setText("Скачиваний: " + st.optInt("downloads", 0)
+                    + " • Оплат: " + st.optInt("paid_conversions", 0)
+                    + " • Бонус: +" + st.optInt("bonus_days_earned", 0) + " дн. (+" + bDays + " дн./друг)");
+        }
+
+        if (btnDialogCopyReferral != null) {
+            btnDialogCopyReferral.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performButtonClick(v);
+                    if (refUrl == null || refUrl.isEmpty()) {
+                        Toast.makeText(MainActivity.this, "Войдите в аккаунт для получения ссылки", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    try {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText("Referral Link", refUrl));
+                            Toast.makeText(MainActivity.this, "Ссылка скопирована!", Toast.LENGTH_SHORT).show();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
+
+        if (btnDialogShareReferral != null) {
+            btnDialogShareReferral.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performSoftTap(v);
+                    if (refUrl == null || refUrl.isEmpty()) {
+                        Toast.makeText(MainActivity.this, "Войдите в аккаунт для получения ссылки", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    int bDays = AppAuthManager.getBonusDaysPerReferral(MainActivity.this);
+                    String text = "Быстрый и простой VPN в один клик — llazyrinVPN! Скачивай по моей ссылке: " + refUrl
+                            + " (при покупке подписки друг получает +" + bDays + " дн. Premium)";
+                    Intent share = new Intent(Intent.ACTION_SEND);
+                    share.setType("text/plain");
+                    share.putExtra(Intent.EXTRA_SUBJECT, "Приглашение в llazyrinVPN");
+                    share.putExtra(Intent.EXTRA_TEXT, text);
+                    try {
+                        startActivity(Intent.createChooser(share, "Поделиться ссылкой"));
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this, "Не удалось открыть меню отправки", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+        }
 
         if (btnPromoApply != null) {
             btnPromoApply.setOnClickListener(new View.OnClickListener() {
@@ -2067,7 +2034,7 @@ public class MainActivity extends Activity {
                             if (isFinishing()) return;
                             btnPromoApply.setEnabled(true);
                             if (tvPromoApplyText != null) {
-                                tvPromoApplyText.setText("Применить");
+                                tvPromoApplyText.setText("Применить промокод");
                             }
                             if (res.ok) {
                                 HapticFeedbackHelper.performSuccess(MainActivity.this);
@@ -4153,7 +4120,7 @@ public class MainActivity extends Activity {
 
     private boolean isTouchInsideWithSlop(View v, MotionEvent event) {
         if (v == null || event == null) return false;
-        float slop = dpToPx(36);
+        float slop = dpToPx(40);
         float x = event.getX();
         float y = event.getY();
         return x >= -slop && x <= v.getWidth() + slop && y >= -slop && y <= v.getHeight() + slop;

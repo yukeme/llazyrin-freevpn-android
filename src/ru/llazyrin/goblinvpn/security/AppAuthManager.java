@@ -102,6 +102,10 @@ public class AppAuthManager {
         void onResult(AuthResult result);
     }
 
+    public interface HandoffCallback {
+        void onResult(boolean ok, String url, String error);
+    }
+
     private static SharedPreferences prefs(Context ctx) {
         return ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
     }
@@ -523,6 +527,43 @@ public class AppAuthManager {
                     res.message = "Ошибка сети: " + e.getMessage();
                 }
                 dispatch(cb, res);
+            }
+        });
+    }
+
+    public static void requestCabinetHandoff(final Context ctx, final HandoffCallback cb) {
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                final String fallbackUrl = "https://llazyrin.online/cabinet";
+                try {
+                    String tok = getAuthToken(ctx);
+                    if (tok == null || tok.isEmpty()) {
+                        MAIN.post(new Runnable() {
+                            @Override public void run() {
+                                if (cb != null) cb.onResult(false, "https://llazyrin.online/login", "Требуется вход");
+                            }
+                        });
+                        return;
+                    }
+                    JSONObject d = postJson(ctx, "/account/cabinet-handoff", new JSONObject(), tok);
+                    final boolean ok = d.optBoolean("ok", false);
+                    final String url = d.optString("handoff_url", "");
+                    final String msg = d.optString("message", d.optString("error", ""));
+                    MAIN.post(new Runnable() {
+                        @Override public void run() {
+                            if (cb != null) {
+                                cb.onResult(ok && !url.isEmpty(), (ok && !url.isEmpty()) ? url : fallbackUrl, msg);
+                            }
+                        }
+                    });
+                } catch (final Exception e) {
+                    MAIN.post(new Runnable() {
+                        @Override public void run() {
+                            if (cb != null) cb.onResult(false, fallbackUrl, e.getMessage());
+                        }
+                    });
+                }
             }
         });
     }

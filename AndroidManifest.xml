@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="ru.llazyrin.goblinvpn"
-    android:versionCode="85"
-    android:versionName="3.1.3">
+    android:versionCode="86"
+    android:versionName="3.1.4">
 
     <uses-sdk
         android:minSdkVersion="21"
@@ -45,6 +45,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Hardened First-Party In-App Browser (Cabinet SSO) -->
+        <activity
+            android:name=".ui.InAppBrowserActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize" />
 
         <!-- VPN Service Component -->
         <service

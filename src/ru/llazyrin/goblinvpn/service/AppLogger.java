@@ -128,6 +128,20 @@ public class AppLogger {
 
         i(DEFAULT_TAG, "AppLogger initialized. OS: Android " + Build.VERSION.RELEASE +
                 " (API " + Build.VERSION.SDK_INT + "), Device: " + Build.MANUFACTURER + " " + Build.MODEL);
+
+        try {
+            File crashFile = new File(appContext.getFilesDir(), "last_crash.txt");
+            if (crashFile.exists() && crashFile.length() > 0 && crashFile.length() < 32768) {
+                java.io.FileInputStream fis = new java.io.FileInputStream(crashFile);
+                byte[] data = new byte[(int) crashFile.length()];
+                int n = fis.read(data);
+                fis.close();
+                crashFile.delete();
+                if (n > 0) {
+                    e("CrashProtector", "Previous session uncaught crash:\n" + new String(data, 0, n, "UTF-8"));
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static ScheduledExecutorService getOrCreateSchedulerLocked() {

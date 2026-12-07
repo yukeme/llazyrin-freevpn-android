@@ -110,9 +110,11 @@ public class AppUpdateManager {
             "-----END PUBLIC KEY-----";
 
     private static final String[] PINNED_CERT_SHA256 = new String[] {
-            // Leaf cert for llazyrin.online
+            // Current leaf & intermediate CA for origin llazyrin.online (YE1 + Let's Encrypt)
+            "216b6ef20f3e364c5cd27bb99556a30ced41254d8c8f8c70d7177a3f5d65acec",
+            "a2372d06431e9716365eeed47ec020351497d182fcc038e457e58168a03cac07",
+            // Backup leaf & Let's Encrypt intermediate/root CAs
             "08a1edd35587578975f3a8a31b5881c9b368722c1bddd21ea114672db9816892",
-            // Let's Encrypt intermediate CAs (YE2, R10, R11)
             "97658de8c68dfa98ace1e5028a63d54a1aae911b3e21471076c6850cd08cbab4",
             "0fc0901cca2bae9e9fdbb02d50d02f1094f7b36672086991b9e897626dc485f0",
             "ee5f7abd6981bb0255632cd8f49283451b4b18844d12040b44ee00f07b8fe2c6",
@@ -125,11 +127,12 @@ public class AppUpdateManager {
     public static final String UPDATE_CHANNEL_NAME = "Обновления llazyrinVPN";
     public static final int NOTIF_ID_UPDATE_TRAY = 5001;
 
-    private static final int TIMEOUT_CONNECT_MS = 12000;
-    private static final int TIMEOUT_READ_MS = 25000;
+    private static final int TIMEOUT_CONNECT_MS = 8000;
+    private static final int TIMEOUT_READ_MS = 15000;
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
-    private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
+    private static final ExecutorService CHECK_EXECUTOR = Executors.newSingleThreadExecutor();
+    private static final ExecutorService DOWNLOAD_EXECUTOR = Executors.newSingleThreadExecutor();
 
     private static volatile File pendingInstallFile = null;
     private static volatile boolean isDownloading = false;
@@ -158,6 +161,7 @@ public class AppUpdateManager {
         public final int versionCode;
         public final String versionName;
         public final String apkUrl;
+        public final String originApkUrl;
         public final String githubAssetUrl;
         public final String source;
         public final long fileSize;
@@ -173,7 +177,7 @@ public class AppUpdateManager {
         public final String policyMode;
 
         public UpdateInfo(boolean hasUpdate, int versionCode, String versionName,
-                          String apkUrl, String githubAssetUrl, String source,
+                          String apkUrl, String originApkUrl, String githubAssetUrl, String source,
                           long fileSize, String sha256, String signature, String releaseNotes,
                           int minSupportedVersionCode, String minSupportedVersionName, boolean isBlocked,
                           String blockMessage, int maxVersionsBehind, String policyMode) {
@@ -181,6 +185,7 @@ public class AppUpdateManager {
             this.versionCode = versionCode;
             this.versionName = versionName != null ? versionName.trim() : "";
             this.apkUrl = apkUrl != null ? apkUrl.trim() : "";
+            this.originApkUrl = originApkUrl != null ? originApkUrl.trim() : "";
             String resolvedGithubUrl = githubAssetUrl != null ? githubAssetUrl.trim() : "";
             if (resolvedGithubUrl.isEmpty() && !this.versionName.isEmpty() && versionCode > 0) {
                 resolvedGithubUrl = buildGithubReleaseAssetUrl(this.versionName, versionCode);
@@ -200,31 +205,38 @@ public class AppUpdateManager {
         }
 
         public UpdateInfo(boolean hasUpdate, int versionCode, String versionName,
+                          String apkUrl, String githubAssetUrl, String source,
+                          long fileSize, String sha256, String signature, String releaseNotes,
+                          int minSupportedVersionCode, String minSupportedVersionName, boolean isBlocked,
+                          String blockMessage, int maxVersionsBehind, String policyMode) {
+            this(hasUpdate, versionCode, versionName, apkUrl, "", githubAssetUrl, source,
+                    fileSize, sha256, signature, releaseNotes,
+                    minSupportedVersionCode, minSupportedVersionName, isBlocked, blockMessage, maxVersionsBehind, policyMode);
+        }
+
+        public UpdateInfo(boolean hasUpdate, int versionCode, String versionName,
                           String apkUrl, long fileSize, String sha256, String signature, String releaseNotes,
                           int minSupportedVersionCode, String minSupportedVersionName, boolean isBlocked,
                           String blockMessage, int maxVersionsBehind, String policyMode) {
-            this(hasUpdate, versionCode, versionName, apkUrl, "", "api", fileSize, sha256, signature, releaseNotes,
+            this(hasUpdate, versionCode, versionName, apkUrl, "", "", "api", fileSize, sha256, signature, releaseNotes,
                     minSupportedVersionCode, minSupportedVersionName, isBlocked, blockMessage, maxVersionsBehind, policyMode);
         }
 
         public UpdateInfo(boolean hasUpdate, int versionCode, String versionName,
                           String apkUrl, long fileSize, String sha256, String signature, String releaseNotes) {
-            this(hasUpdate, versionCode, versionName, apkUrl, "", "api", fileSize, sha256, signature, releaseNotes, 0, "", false, "", 3, "auto");
+            this(hasUpdate, versionCode, versionName, apkUrl, "", "", "api", fileSize, sha256, signature, releaseNotes, 0, "", false, "", 3, "auto");
         }
 
         public UpdateInfo(boolean hasUpdate, int versionCode, String versionName,
                           String apkUrl, long fileSize, String sha256, String releaseNotes) {
-            this(hasUpdate, versionCode, versionName, apkUrl, "", "api", fileSize, sha256, "", releaseNotes, 0, "", false, "", 3, "auto");
+            this(hasUpdate, versionCode, versionName, apkUrl, "", "", "api", fileSize, sha256, "", releaseNotes, 0, "", false, "", 3, "auto");
         }
     }
 
     public static String buildGithubReleaseAssetUrl(String versionName, int versionCode) {
-        if (versionName == null || versionName.trim().isEmpty() || versionCode <= 0) {
+        String cleanVer = normalizeVersionName(versionName);
+        if (cleanVer.isEmpty() || versionCode <= 0) {
             return "";
-        }
-        String cleanVer = versionName.trim();
-        if (cleanVer.startsWith("v") || cleanVer.startsWith("V")) {
-            cleanVer = cleanVer.substring(1);
         }
         return GITHUB_RELEASE_DOWNLOAD_BASE + "v" + cleanVer + "/llazyrinVPN_v" + cleanVer + "_b" + versionCode + ".apk";
     }
@@ -242,7 +254,7 @@ public class AppUpdateManager {
             Toast.makeText(activity, "Проверка обновлений на официальном сервере...", Toast.LENGTH_SHORT).show();
         }
 
-        EXECUTOR.execute(new Runnable() {
+        CHECK_EXECUTOR.execute(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -544,8 +556,9 @@ public class AppUpdateManager {
         }
 
         HttpURLConnection conn = null;
+        boolean preferPinned = isOriginSiteHost(url.getHost());
         try {
-            conn = openJsonConnection(context, url, true);
+            conn = openJsonConnection(context, url, preferPinned);
             int code = conn.getResponseCode();
             if (code != 200) {
                 AppLogger.w(TAG, "Источник " + sourceLabel + " вернул HTTP код: " + code);
@@ -553,7 +566,7 @@ public class AppUpdateManager {
             }
             return parseSiteManifestJson(readResponseBody(conn), sourceLabel, currentCode);
         } catch (SSLHandshakeException sslEx) {
-            if (!allowSystemTlsFallback) {
+            if (!preferPinned || !allowSystemTlsFallback) {
                 throw sslEx;
             }
             if (conn != null) {
@@ -611,6 +624,7 @@ public class AppUpdateManager {
         int versionCode = json.optInt("version_code", json.optInt("versionCode", 0));
         String versionName = json.optString("version_name", json.optString("versionName", ""));
         String apkUrl = json.optString("apk_url", json.optString("download_url", ""));
+        String originApkUrl = json.optString("origin_apk_url", "");
         String githubAssetUrl = json.optString("github_url",
                 json.optString("github_asset_url", json.optString("mirror_url", "")));
         long fileSize = json.optLong("file_size", json.optLong("size", 0L));
@@ -629,7 +643,7 @@ public class AppUpdateManager {
             isBlocked = true;
         }
 
-        return new UpdateInfo(hasUpdate, versionCode, versionName, apkUrl, githubAssetUrl, sourceLabel,
+        return new UpdateInfo(hasUpdate, versionCode, versionName, apkUrl, originApkUrl, githubAssetUrl, sourceLabel,
                 fileSize, sha256, signature, releaseNotes,
                 minSupportedVersionCode, minSupportedVersionName, isBlocked, blockMessage, maxVersionsBehind, policyMode);
     }
@@ -807,6 +821,10 @@ public class AppUpdateManager {
         if (host == null) return false;
         String lower = host.toLowerCase(Locale.ROOT);
         return TRUSTED_HOST.equals(lower) || lower.endsWith("." + TRUSTED_HOST);
+    }
+
+    private static boolean isOriginSiteHost(String host) {
+        return host != null && TRUSTED_HOST.equalsIgnoreCase(host);
     }
 
     private static boolean isGithubDownloadHost(String host) {
@@ -1115,10 +1133,15 @@ public class AppUpdateManager {
                 public void onClick(View v) {
                     if (isDownloading) return;
 
-                    // Переключаем диалог в режим загрузки
+                    // Переключаем диалог в режим загрузки (оставляем возможность свернуть диалог кнопкой закрытия/Назад)
                     if (layoutUpdateActions != null) layoutUpdateActions.setVisibility(View.GONE);
                     if (layoutDownloadProgress != null) layoutDownloadProgress.setVisibility(View.VISIBLE);
-                    dialog.setCancelable(false);
+                    if (pbDownload != null) {
+                        pbDownload.setIndeterminate(info == null || info.fileSize <= 0);
+                        pbDownload.setProgress(0);
+                    }
+                    if (tvDownloadStatus != null) tvDownloadStatus.setText("Подготовка защищенного скачивания...");
+                    if (tvDownloadProgress != null) tvDownloadProgress.setText("0%");
 
                     startDownloadAndInstall(activity, info, dialog, pbDownload, tvDownloadStatus, tvDownloadProgress, tvDownloadDetail);
                 }
@@ -1142,16 +1165,19 @@ public class AppUpdateManager {
                                                 final TextView tvDownloadProgress, final TextView tvDownloadDetail) {
         isDownloading = true;
 
-        EXECUTOR.execute(new Runnable() {
+        DOWNLOAD_EXECUTOR.execute(new Runnable() {
             @Override
             public void run() {
-                File cacheDir = activity.getExternalCacheDir() != null ? activity.getExternalCacheDir() : activity.getCacheDir();
-                final File targetApkFile = new File(cacheDir, APK_FILE_NAME);
+                File cacheDir = activity.getCacheDir() != null ? activity.getCacheDir() : activity.getExternalCacheDir();
+                final File targetApkFile = cacheDir != null ? new File(cacheDir, APK_FILE_NAME) : null;
                 FileOutputStream fos = null;
                 InputStream in = null;
                 HttpURLConnection conn = null;
 
                 try {
+                    if (targetApkFile == null) {
+                        throw new IOException("Недоступна директория кэша для сохранения APK");
+                    }
                     // Асимметричная проверка подписи манифеста перед скачиванием (для site/CDN) или SHA-256 (для GitHub Releases)
                     UpdateInfo currentInfo = info;
                     if (currentInfo == null || (!"github".equalsIgnoreCase(currentInfo.source)
@@ -1172,13 +1198,17 @@ public class AppUpdateManager {
                         throw new SecurityException("ОШИБКА БЕЗОПАСНОСТИ: Манифест обновления не содержит валидной подписи разработчика или SHA-256!");
                     }
 
-                    // Формируем каскад источников загрузки APK: основной сайт/CDN -> зеркало GitHub Releases
+                    // Формируем каскад источников загрузки APK: CDN -> Origin -> GitHub Releases
                     final List<String> downloadUrls = new ArrayList<String>();
                     if (finalInfo.apkUrl != null && !finalInfo.apkUrl.isEmpty()) {
                         downloadUrls.add(finalInfo.apkUrl);
                     }
+                    if (finalInfo.originApkUrl != null && !finalInfo.originApkUrl.isEmpty()
+                            && !downloadUrls.contains(finalInfo.originApkUrl)) {
+                        downloadUrls.add(finalInfo.originApkUrl);
+                    }
                     if (finalInfo.githubAssetUrl != null && !finalInfo.githubAssetUrl.isEmpty()
-                            && !finalInfo.githubAssetUrl.equals(finalInfo.apkUrl)) {
+                            && !downloadUrls.contains(finalInfo.githubAssetUrl)) {
                         downloadUrls.add(finalInfo.githubAssetUrl);
                     }
                     if (downloadUrls.isEmpty()) {
@@ -1186,19 +1216,24 @@ public class AppUpdateManager {
                     }
 
                     MessageDigest digest = null;
-                    Exception lastDownloadError = null;
+                    Throwable lastDownloadError = null;
                     boolean downloadCompleted = false;
 
                     for (int attemptIdx = 0; attemptIdx < downloadUrls.size(); attemptIdx++) {
-                        String candidateUrl = downloadUrls.get(attemptIdx);
-                        boolean isGithubMirror = !isTrustedSiteHost(new URL(candidateUrl).getHost());
-                        if (attemptIdx > 0 && isGithubMirror) {
-                            AppLogger.w(TAG, "Переключение загрузки на зеркало GitHub...");
+                        final String candidateUrl = downloadUrls.get(attemptIdx);
+                        final String candidateHost = new URL(candidateUrl).getHost();
+                        final boolean isGithubMirror = !isTrustedSiteHost(candidateHost);
+                        final boolean pinCandidateTls = isOriginSiteHost(candidateHost);
+                        if (attemptIdx > 0) {
+                            final String statusText = isGithubMirror
+                                    ? "Переключение загрузки на зеркало GitHub..."
+                                    : "Повторная попытка загрузки через резервный сервер...";
+                            AppLogger.w(TAG, statusText + " (" + candidateHost + ")");
                             MAIN_HANDLER.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    if (tvDownloadStatus != null) {
-                                        tvDownloadStatus.setText("Переключение загрузки на зеркало GitHub...");
+                                    if (isActivityAlive(activity) && tvDownloadStatus != null) {
+                                        tvDownloadStatus.setText(statusText);
                                     }
                                 }
                             });
@@ -1209,13 +1244,26 @@ public class AppUpdateManager {
                                 targetApkFile.delete();
                             }
 
-                            conn = openDownloadConnectionWithRedirects(activity, candidateUrl, !isGithubMirror, MAX_REDIRECTS);
+                            conn = openDownloadConnectionWithRedirects(activity, candidateUrl, pinCandidateTls, MAX_REDIRECTS);
                             int responseCode = conn.getResponseCode();
                             if (responseCode != HttpURLConnection.HTTP_OK) {
                                 throw new IOException("Сервер загрузки вернул код ответа: " + responseCode);
                             }
 
-                            final long totalBytes = conn.getContentLength() > 0 ? conn.getContentLength() : finalInfo.fileSize;
+                            long contentLen = conn.getContentLength();
+                            if (contentLen <= 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                contentLen = conn.getContentLengthLong();
+                            }
+                            final long totalBytes = contentLen > 0 ? contentLen : finalInfo.fileSize;
+                            MAIN_HANDLER.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (isActivityAlive(activity) && pbDownload != null) {
+                                        pbDownload.setIndeterminate(totalBytes <= 0);
+                                    }
+                                }
+                            });
+
                             in = conn.getInputStream();
                             fos = new FileOutputStream(targetApkFile);
 
@@ -1235,22 +1283,30 @@ public class AppUpdateManager {
 
                                 downloadedBytes += bytesRead;
 
-                                // Обновление прогресс-бара не чаще чем раз в 80мс для плавности
+                                // Обновляем прогресс-бар не чаще раза в 100мс (без флуда UI-потока при totalBytes <= 0)
                                 long now = System.currentTimeMillis();
-                                if (now - lastUpdateTime > 80 || downloadedBytes >= totalBytes) {
+                                boolean isDone = totalBytes > 0 && downloadedBytes >= totalBytes;
+                                if (now - lastUpdateTime >= 100 || isDone) {
                                     lastUpdateTime = now;
-                                    final int percent = totalBytes > 0 ? (int) ((downloadedBytes * 100) / totalBytes) : 0;
+                                    final int percent = totalBytes > 0 ? Math.min(100, (int) ((downloadedBytes * 100L) / totalBytes)) : 0;
                                     final long curBytes = downloadedBytes;
 
                                     MAIN_HANDLER.post(new Runnable() {
                                         @Override
                                         public void run() {
-                                            if (pbDownload != null) pbDownload.setProgress(percent);
-                                            if (tvDownloadProgress != null) tvDownloadProgress.setText(percent + "%");
-                                            if (tvDownloadDetail != null && totalBytes > 0) {
+                                            if (!isActivityAlive(activity)) return;
+                                            if (pbDownload != null && totalBytes > 0) pbDownload.setProgress(percent);
+                                            if (tvDownloadProgress != null) {
+                                                tvDownloadProgress.setText(totalBytes > 0 ? (percent + "%") : "•••");
+                                            }
+                                            if (tvDownloadDetail != null) {
                                                 double curMb = (double) curBytes / (1024.0 * 1024.0);
-                                                double totMb = (double) totalBytes / (1024.0 * 1024.0);
-                                                tvDownloadDetail.setText(String.format(Locale.US, "%.1f / %.1f МБ", curMb, totMb));
+                                                if (totalBytes > 0) {
+                                                    double totMb = (double) totalBytes / (1024.0 * 1024.0);
+                                                    tvDownloadDetail.setText(String.format(Locale.US, "%.1f / %.1f МБ", curMb, totMb));
+                                                } else {
+                                                    tvDownloadDetail.setText(String.format(Locale.US, "%.1f МБ", curMb));
+                                                }
                                             }
                                         }
                                     });
@@ -1269,15 +1325,15 @@ public class AppUpdateManager {
                             break;
                         } catch (SecurityException secEx) {
                             throw secEx;
-                        } catch (Exception attemptEx) {
+                        } catch (Throwable attemptEx) {
                             lastDownloadError = attemptEx;
                             AppLogger.w(TAG, "Ошибка загрузки с источника (" + candidateUrl + "): " + attemptEx.getMessage());
-                            try { if (fos != null) fos.close(); } catch (Exception ignored) {}
+                            try { if (fos != null) fos.close(); } catch (Throwable ignored) {}
                             fos = null;
-                            try { if (in != null) in.close(); } catch (Exception ignored) {}
+                            try { if (in != null) in.close(); } catch (Throwable ignored) {}
                             in = null;
                             if (conn != null) {
-                                try { conn.disconnect(); } catch (Exception ignored) {}
+                                try { conn.disconnect(); } catch (Throwable ignored) {}
                                 conn = null;
                             }
                             if (targetApkFile.exists()) {
@@ -1287,7 +1343,10 @@ public class AppUpdateManager {
                     }
 
                     if (!downloadCompleted || digest == null) {
-                        throw (lastDownloadError != null ? lastDownloadError : new IOException("Не удалось загрузить APK ни с одного источника"));
+                        if (lastDownloadError instanceof Exception) {
+                            throw (Exception) lastDownloadError;
+                        }
+                        throw new IOException(lastDownloadError != null ? lastDownloadError.getMessage() : "Не удалось загрузить APK ни с одного источника");
                     }
 
                     // =========================================================================
@@ -1296,7 +1355,7 @@ public class AppUpdateManager {
                     MAIN_HANDLER.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (tvDownloadStatus != null) {
+                            if (isActivityAlive(activity) && tvDownloadStatus != null) {
                                 tvDownloadStatus.setText("Проверка цифровой подписи и SHA-256...");
                             }
                         }
@@ -1324,7 +1383,7 @@ public class AppUpdateManager {
                             @Override
                             public void run() {
                                 isDownloading = false;
-                                if (dialog != null && dialog.isShowing()) dialog.dismiss();
+                                safeDismissDialog(activity, dialog);
                                 showSecurityAlert(activity,
                                         "КРИТИЧЕСКАЯ ОШИБКА БЕЗОПАСНОСТИ: Хеш файла не совпал с официальным сервером! Обновление заблокировано для защиты устройства.\n\n" +
                                                 "Ожидаемый хеш: " + expectedSha256 + "\n" +
@@ -1344,7 +1403,7 @@ public class AppUpdateManager {
                             @Override
                             public void run() {
                                 isDownloading = false;
-                                if (dialog != null && dialog.isShowing()) dialog.dismiss();
+                                safeDismissDialog(activity, dialog);
                                 showSecurityAlert(activity, "ОШИБКА БЕЗОПАСНОСТИ: Размер файла (" +
                                         actualSize + " байт) не совпал с сервером (" + finalInfo.fileSize + " байт). Файл удален.");
                             }
@@ -1358,7 +1417,7 @@ public class AppUpdateManager {
                     MAIN_HANDLER.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (tvDownloadStatus != null) {
+                            if (isActivityAlive(activity) && tvDownloadStatus != null) {
                                 tvDownloadStatus.setText("Проверка сертификата разработчика и версии...");
                             }
                         }
@@ -1373,7 +1432,7 @@ public class AppUpdateManager {
                             @Override
                             public void run() {
                                 isDownloading = false;
-                                if (dialog != null && dialog.isShowing()) dialog.dismiss();
+                                safeDismissDialog(activity, dialog);
                                 showSecurityAlert(activity, "🚨 КРИТИЧЕСКАЯ ОШИБКА БЕЗОПАСНОСТИ: APK-файл не прошел верификацию сертификата разработчика или версии пакета! Обновление заблокировано.");
                             }
                         });
@@ -1386,16 +1445,16 @@ public class AppUpdateManager {
                         @Override
                         public void run() {
                             isDownloading = false;
-                            if (dialog != null && dialog.isShowing()) {
-                                dialog.dismiss();
+                            safeDismissDialog(activity, dialog);
+                            if (isActivityAlive(activity)) {
+                                Toast.makeText(activity, "Хеш SHA-256 подтвержден. Запуск установки...", Toast.LENGTH_SHORT).show();
+                                installApk(activity, verifiedApk);
                             }
-                            Toast.makeText(activity, "Хеш SHA-256 подтвержден. Запуск установки...", Toast.LENGTH_SHORT).show();
-                            installApk(activity, verifiedApk);
                         }
                     });
 
-                } catch (final Exception e) {
-                    AppLogger.e(TAG, "Ошибка загрузки обновления: " + e.getMessage());
+                } catch (final Throwable e) {
+                    AppLogger.e(TAG, "Ошибка загрузки обновления: " + e.getMessage(), e);
                     if (targetApkFile != null && targetApkFile.exists()) {
                         targetApkFile.delete();
                     }
@@ -1404,15 +1463,19 @@ public class AppUpdateManager {
                         @Override
                         public void run() {
                             isDownloading = false;
-                            if (dialog != null && dialog.isShowing()) dialog.dismiss();
-                            Toast.makeText(activity, "Не удалось загрузить обновление: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                            safeDismissDialog(activity, dialog);
+                            if (isActivityAlive(activity)) {
+                                String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                                Toast.makeText(activity, "Не удалось загрузить обновление: " + msg, Toast.LENGTH_LONG).show();
+                            }
                         }
                     });
                 } finally {
-                    try { if (fos != null) fos.close(); } catch (Exception ignored) {}
-                    try { if (in != null) in.close(); } catch (Exception ignored) {}
+                    isDownloading = false;
+                    try { if (fos != null) fos.close(); } catch (Throwable ignored) {}
+                    try { if (in != null) in.close(); } catch (Throwable ignored) {}
                     if (conn != null) {
-                        try { conn.disconnect(); } catch (Exception ignored) {}
+                        try { conn.disconnect(); } catch (Throwable ignored) {}
                     }
                 }
             }
@@ -1492,18 +1555,37 @@ public class AppUpdateManager {
         }
     }
 
+    private static boolean isActivityAlive(Activity activity) {
+        if (activity == null || activity.isFinishing()) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && activity.isDestroyed()) {
+            return false;
+        }
+        return true;
+    }
+
+    private static void safeDismissDialog(Activity activity, Dialog dialog) {
+        if (dialog == null || !isActivityAlive(activity)) return;
+        try {
+            if (dialog.isShowing()) {
+                dialog.dismiss();
+            }
+        } catch (Throwable ignored) {}
+    }
+
     /**
      * Диалог критического предупреждения о нарушении безопасности / подмене файла.
      */
     private static void showSecurityAlert(Activity activity, String message) {
-        if (activity == null || activity.isFinishing()) return;
+        if (!isActivityAlive(activity)) return;
 
-        new AlertDialog.Builder(activity, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
-                .setTitle("🚨 ОШИБКА БЕЗОПАСНОСТИ")
-                .setMessage(message)
-                .setPositiveButton("Понятно", null)
-                .setIcon(android.R.drawable.ic_dialog_alert)
-                .show();
+        try {
+            new AlertDialog.Builder(activity, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                    .setTitle("🚨 ОШИБКА БЕЗОПАСНОСТИ")
+                    .setMessage(message)
+                    .setPositiveButton("Понятно", null)
+                    .setIcon(android.R.drawable.ic_dialog_alert)
+                    .show();
+        } catch (Throwable ignored) {}
     }
 
     public static int getAppVersionCode(Context context) {
@@ -1636,7 +1718,7 @@ public class AppUpdateManager {
             conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
             if (conn instanceof HttpsURLConnection) {
                 try {
-                    SSLSocketFactory sf = (usePinnedTls && isTrustedSiteHost(host))
+                    SSLSocketFactory sf = (usePinnedTls && isOriginSiteHost(host))
                             ? getPinnedSSLSocketFactory()
                             : getProtectedSystemSSLSocketFactory();
                     ((HttpsURLConnection) conn).setSSLSocketFactory(sf);
@@ -1718,12 +1800,14 @@ public class AppUpdateManager {
         }
         try {
             PackageManager pm = context.getPackageManager();
-            int flags = PackageManager.GET_SIGNATURES;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                flags |= PackageManager.GET_SIGNING_CERTIFICATES;
-            }
+            int flags = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+                    ? PackageManager.GET_SIGNING_CERTIFICATES
+                    : PackageManager.GET_SIGNATURES;
 
             PackageInfo downloadedInfo = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), flags);
+            if (downloadedInfo == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                downloadedInfo = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), PackageManager.GET_SIGNATURES);
+            }
             if (downloadedInfo == null) {
                 AppLogger.e(TAG, "verifyApkPackageIntegrity: getPackageArchiveInfo returned null (APK corrupt or invalid)");
                 return false;
@@ -1767,10 +1851,14 @@ public class AppUpdateManager {
                     downloadedSigs = downloadedInfo.signingInfo.hasMultipleSigners()
                             ? downloadedInfo.signingInfo.getApkContentsSigners()
                             : downloadedInfo.signingInfo.getSigningCertificateHistory();
-                } else {
-                    downloadedSigs = downloadedInfo.signatures;
                 }
-                if (currentInfo.signingInfo != null) {
+                if ((downloadedSigs == null || downloadedSigs.length == 0)) {
+                    PackageInfo dlLegacy = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), PackageManager.GET_SIGNATURES);
+                    if (dlLegacy != null) {
+                        downloadedSigs = dlLegacy.signatures;
+                    }
+                }
+                if (currentInfo != null && currentInfo.signingInfo != null) {
                     currentSigs = currentInfo.signingInfo.hasMultipleSigners()
                             ? currentInfo.signingInfo.getApkContentsSigners()
                             : currentInfo.signingInfo.getSigningCertificateHistory();

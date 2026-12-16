@@ -54,10 +54,15 @@ import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -128,6 +133,15 @@ public class AppUpdateManager {
 
     private static final int TIMEOUT_CONNECT_MS = 4500;
     private static final int TIMEOUT_READ_MS = 12000;
+    private static final int MANIFEST_TIMEOUT_CONNECT_MS = 3000;
+    private static final int MANIFEST_TIMEOUT_READ_MS = 5000;
+    private static final int PROBE_TIMEOUT_CONNECT_MS = 2500;
+    private static final int PROBE_TIMEOUT_READ_MS = 3000;
+    private static final int DOWNLOAD_TIMEOUT_CONNECT_MS = 4500;
+    private static final int DOWNLOAD_TIMEOUT_READ_MS = 8000;
+    private static final long STALL_GRACE_MS = 4000L;
+    private static final long STALL_LIMIT_MS = 8000L;
+    private static final long STALL_MIN_BYTES_PER_SEC = 35L * 1024L;
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final ExecutorService CHECK_EXECUTOR = Executors.newSingleThreadExecutor();
@@ -503,66 +517,23 @@ public class AppUpdateManager {
     }
 
     /**
-     * Детерминированный каскадный запрос метаданных последней версии:
-     * 1. CDN manifest (https://cdn.llazyrin.online/version.json) — RSA-подпись обязательна
-     * 2. API manifest (https://llazyrin.online/api/app/version/latest) — Pinned TLS + RSA-подпись обязательна
-     * 3. GitHub Releases API — резерв при блокировке сайта, с проверкой SHA-256 и сертификата APK
+     * Быстрая параллельная проверка метаданных обновления:
+     * 1. Одновременно опрашиваем GitHub raw (прямой защищённый сокет в обход медленного VPN) и CDN version.json — берём первый валидный ответ.
+     * 2. При сбое обоих падаем на origin API (Pinned TLS) и GitHub Releases API.
      */
-    private static UpdateInfo fetchUpdateInfo(Context context) throws Exception {
-        int currentCode = getAppVersionCode(context);
-        String currentName = getAppVersionName(context);
-        boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(context);
+    private static UpdateInfo fetchUpdateInfo(final Context context) throws Exception {
+        final int currentCode = getAppVersionCode(context);
+        final String currentName = getAppVersionName(context);
 
-        if (!vpnAlive) {
-            // In Russia without VPN, GitHub is reachable in ~0.4s while Cloudflare edge may be throttled: try GitHub first!
-            try {
-                UpdateInfo ghManifest = fetchSiteManifest(context, GITHUB_RAW_MANIFEST_URL, "github_manifest", true, currentCode, currentName);
-                if (ghManifest != null && (!ghManifest.hasUpdate || ghManifest.versionCode <= currentCode || verifyUpdateSignature(ghManifest))) {
-                    AppLogger.i(TAG, "Манифест обновления получен с GitHub raw (" + ghManifest.versionName + ")");
-                    return ghManifest;
-                }
-            } catch (Exception e) {
-                AppLogger.w(TAG, "GitHub raw манифест недоступен (" + e.getMessage() + "), проверяем Releases API...");
-            }
-            try {
-                UpdateInfo ghRel = fetchGithubReleaseInfo(context, currentCode);
-                if (ghRel != null) {
-                    return ghRel;
-                }
-            } catch (Exception e) {
-                AppLogger.w(TAG, "GitHub Releases API недоступен (" + e.getMessage() + "), проверяем CDN...");
-            }
-        }
-
-        // Primary CDN manifest
-        try {
-            UpdateInfo cdnInfo = fetchSiteManifest(context, CDN_UPDATE_CHECK_URL, "cdn", true, currentCode, currentName);
-            if (cdnInfo != null) {
-                if (!cdnInfo.hasUpdate || cdnInfo.versionCode <= currentCode || verifyUpdateSignature(cdnInfo)) {
-                    AppLogger.i(TAG, "Манифест обновления получен с CDN (" + cdnInfo.versionName + ")");
-                    return cdnInfo;
-                }
-                AppLogger.w(TAG, "CDN манифест не прошел проверку RSA-подписи, переход к резерву...");
-            }
-        } catch (Exception e) {
-            AppLogger.w(TAG, "CDN манифест недоступен (" + e.getMessage() + "), переход к следующему источнику...");
-        }
-
-        if (vpnAlive) {
-            try {
-                UpdateInfo ghManifest = fetchSiteManifest(context, GITHUB_RAW_MANIFEST_URL, "github_manifest", true, currentCode, currentName);
-                if (ghManifest != null && (!ghManifest.hasUpdate || ghManifest.versionCode <= currentCode || verifyUpdateSignature(ghManifest))) {
-                    AppLogger.i(TAG, "Манифест обновления получен с GitHub raw (" + ghManifest.versionName + ")");
-                    return ghManifest;
-                }
-            } catch (Exception e) {
-                AppLogger.w(TAG, "GitHub raw манифест недоступен (" + e.getMessage() + "), проверяем основной API...");
-            }
+        UpdateInfo raced = fetchManifestInParallelRace(context, currentCode, currentName);
+        if (raced != null) {
+            return raced;
         }
 
         // Origin API manifest
         try {
-            UpdateInfo apiInfo = fetchSiteManifest(context, UPDATE_CHECK_URL, "api", false, currentCode, currentName);
+            UpdateInfo apiInfo = fetchSiteManifest(context, UPDATE_CHECK_URL, "api", false, false,
+                    TIMEOUT_CONNECT_MS, TIMEOUT_READ_MS, currentCode, currentName);
             if (apiInfo != null) {
                 if (!apiInfo.hasUpdate || apiInfo.versionCode <= currentCode || verifyUpdateSignature(apiInfo)) {
                     AppLogger.i(TAG, "Манифест обновления получен с API (" + apiInfo.versionName + ")");
@@ -574,12 +545,75 @@ public class AppUpdateManager {
             AppLogger.w(TAG, "Основной API недоступен (" + e.getMessage() + "), переход к GitHub Releases...");
         }
 
-        // Decentralized GitHub Releases API fallback
-        return fetchGithubReleaseInfo(context, currentCode);
+        // Decentralized GitHub Releases API fallback (direct bypass first, then VPN if active)
+        UpdateInfo ghDirect = fetchGithubReleaseInfo(context, currentCode, true);
+        if (ghDirect != null) {
+            return ghDirect;
+        }
+        return fetchGithubReleaseInfo(context, currentCode, false);
+    }
+
+    private static UpdateInfo fetchManifestInParallelRace(final Context context, final int currentCode, final String currentName) {
+        final AtomicReference<UpdateInfo> winner = new AtomicReference<UpdateInfo>(null);
+        final CountDownLatch finished = new CountDownLatch(2);
+        final ExecutorService racePool = Executors.newFixedThreadPool(2);
+
+        Runnable ghTask = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    UpdateInfo info = fetchSiteManifest(context, GITHUB_RAW_MANIFEST_URL, "github_manifest", true, true,
+                            MANIFEST_TIMEOUT_CONNECT_MS, MANIFEST_TIMEOUT_READ_MS, currentCode, currentName);
+                    if (info != null && (!info.hasUpdate || info.versionCode <= currentCode || verifyUpdateSignature(info))) {
+                        if (winner.compareAndSet(null, info)) {
+                            AppLogger.i(TAG, "Манифест обновления получен быстро с GitHub raw (" + info.versionName + ")");
+                            finished.countDown();
+                        }
+                    }
+                } catch (Exception e) {
+                    AppLogger.w(TAG, "GitHub raw манифест недоступен (" + e.getMessage() + ")");
+                } finally {
+                    finished.countDown();
+                }
+            }
+        };
+
+        Runnable cdnTask = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    UpdateInfo info = fetchSiteManifest(context, CDN_UPDATE_CHECK_URL, "cdn", true, false,
+                            MANIFEST_TIMEOUT_CONNECT_MS, MANIFEST_TIMEOUT_READ_MS, currentCode, currentName);
+                    if (info != null && (!info.hasUpdate || info.versionCode <= currentCode || verifyUpdateSignature(info))) {
+                        if (winner.compareAndSet(null, info)) {
+                            AppLogger.i(TAG, "Манифест обновления получен быстро с CDN (" + info.versionName + ")");
+                            finished.countDown();
+                        }
+                    }
+                } catch (Exception e) {
+                    AppLogger.w(TAG, "CDN манифест недоступен (" + e.getMessage() + ")");
+                } finally {
+                    finished.countDown();
+                }
+            }
+        };
+
+        racePool.execute(ghTask);
+        racePool.execute(cdnTask);
+        try {
+            finished.await(MANIFEST_TIMEOUT_CONNECT_MS + MANIFEST_TIMEOUT_READ_MS + 500L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        } finally {
+            racePool.shutdownNow();
+        }
+        return winner.get();
     }
 
     private static UpdateInfo fetchSiteManifest(Context context, String baseUrl, String sourceLabel,
-                                              boolean allowSystemTlsFallback, int currentCode, String currentName) throws Exception {
+                                              boolean allowSystemTlsFallback, boolean forceDirectBypassVpn,
+                                              int connectTimeoutMs, int readTimeoutMs,
+                                              int currentCode, String currentName) throws Exception {
         String currentUrl = baseUrl + "?version_code=" + currentCode + "&version_name=" + currentName;
 
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
@@ -595,7 +629,7 @@ public class AppUpdateManager {
             boolean isOrigin = isOriginSiteHost(url.getHost());
             boolean preferPinned = isOrigin;
             try {
-                conn = openJsonConnection(context, url, preferPinned);
+                conn = openJsonConnection(context, url, preferPinned, forceDirectBypassVpn, connectTimeoutMs, readTimeoutMs);
                 int code = conn.getResponseCode();
                 if (code == HttpURLConnection.HTTP_MOVED_PERM
                         || code == HttpURLConnection.HTTP_MOVED_TEMP
@@ -621,7 +655,7 @@ public class AppUpdateManager {
                 if (conn != null) {
                     try { conn.disconnect(); } catch (Exception ignored) {}
                 }
-                conn = openJsonConnection(context, url, false);
+                conn = openJsonConnection(context, url, false, forceDirectBypassVpn, connectTimeoutMs, readTimeoutMs);
                 int code = conn.getResponseCode();
                 if (code != 200) {
                     AppLogger.w(TAG, "Источник " + sourceLabel + " (system TLS) вернул HTTP код: " + code);
@@ -637,9 +671,11 @@ public class AppUpdateManager {
         throw new IOException("Превышен лимит перенаправлений при проверке обновления");
     }
 
-    private static HttpURLConnection openJsonConnection(Context context, URL url, boolean usePinnedTls) throws Exception {
+    private static HttpURLConnection openJsonConnection(Context context, URL url, boolean usePinnedTls,
+                                                      boolean forceDirectBypassVpn,
+                                                      int connectTimeoutMs, int readTimeoutMs) throws Exception {
         HttpURLConnection conn = null;
-        boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(context);
+        boolean vpnAlive = !forceDirectBypassVpn && GoblinVpnService.isTunnelActuallyAlive(context);
         if (vpnAlive) {
             try {
                 java.net.Proxy localHttpProxy = new java.net.Proxy(
@@ -649,8 +685,8 @@ public class AppUpdateManager {
                 GoblinVpnService.installLocalProxyAuthenticator();
                 conn = (HttpURLConnection) url.openConnection(localHttpProxy);
                 conn.setInstanceFollowRedirects(false);
-                conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
-                conn.setReadTimeout(TIMEOUT_READ_MS);
+                conn.setConnectTimeout(connectTimeoutMs);
+                conn.setReadTimeout(readTimeoutMs);
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
                 conn.setRequestProperty("Accept", "application/json");
@@ -661,7 +697,7 @@ public class AppUpdateManager {
                 if (conn instanceof HttpsURLConnection && usePinnedTls) {
                     HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
                     httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
-                    httpsConn.setSSLSocketFactory(getPinnedSSLSocketFactory());
+                    httpsConn.setSSLSocketFactory(getPinnedSSLSocketFactory(false));
                 }
                 return conn;
             } catch (SSLHandshakeException sslEx) {
@@ -678,8 +714,8 @@ public class AppUpdateManager {
         }
         conn = (HttpURLConnection) url.openConnection();
         conn.setInstanceFollowRedirects(false);
-        conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
-        conn.setReadTimeout(TIMEOUT_READ_MS);
+        conn.setConnectTimeout(connectTimeoutMs);
+        conn.setReadTimeout(readTimeoutMs);
         conn.setRequestMethod("GET");
         conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
         conn.setRequestProperty("Accept", "application/json");
@@ -688,13 +724,13 @@ public class AppUpdateManager {
             httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
             if (usePinnedTls) {
                 try {
-                    httpsConn.setSSLSocketFactory(getPinnedSSLSocketFactory());
+                    httpsConn.setSSLSocketFactory(getPinnedSSLSocketFactory(forceDirectBypassVpn));
                 } catch (Exception pinEx) {
                     throw new SSLHandshakeException("Pinned TLS init failed: " + pinEx.getMessage());
                 }
             } else {
                 try {
-                    httpsConn.setSSLSocketFactory(getProtectedSystemSSLSocketFactory());
+                    httpsConn.setSSLSocketFactory(getProtectedSystemSSLSocketFactory(forceDirectBypassVpn));
                 } catch (Throwable t) {
                     Log.w(TAG, "Socket protect setup skipped: " + t.getMessage());
                 }
@@ -747,7 +783,7 @@ public class AppUpdateManager {
                 minSupportedVersionCode, minSupportedVersionName, isBlocked, blockMessage, maxVersionsBehind, policyMode);
     }
 
-    private static UpdateInfo fetchGithubReleaseInfo(Context context, int currentCode) {
+    private static UpdateInfo fetchGithubReleaseInfo(Context context, int currentCode, boolean forceDirectBypassVpn) {
         HttpURLConnection conn = null;
         try {
             String currentUrl = GITHUB_RELEASES_API_URL;
@@ -760,20 +796,8 @@ public class AppUpdateManager {
                 if (conn != null) {
                     try { conn.disconnect(); } catch (Exception ignored) {}
                 }
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setInstanceFollowRedirects(false);
-                conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
-                conn.setReadTimeout(TIMEOUT_READ_MS);
-                conn.setRequestMethod("GET");
-                conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
+                conn = openJsonConnection(context, url, false, forceDirectBypassVpn, MANIFEST_TIMEOUT_CONNECT_MS, MANIFEST_TIMEOUT_READ_MS);
                 conn.setRequestProperty("Accept", "application/vnd.github+json");
-                if (conn instanceof HttpsURLConnection) {
-                    HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
-                    httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
-                    try {
-                        httpsConn.setSSLSocketFactory(getProtectedSystemSSLSocketFactory());
-                    } catch (Throwable ignored) {}
-                }
                 code = conn.getResponseCode();
                 if (code == HttpURLConnection.HTTP_MOVED_PERM
                         || code == HttpURLConnection.HTTP_MOVED_TEMP
@@ -1281,8 +1305,102 @@ public class AppUpdateManager {
         } catch (Exception ignored) {}
     }
 
+    private static final class DownloadCandidate {
+        final String url;
+        final String label;
+        final boolean forceDirectBypassVpn;
+        volatile long latencyMs = Long.MAX_VALUE;
+        volatile String resolvedUrl;
+
+        DownloadCandidate(String url, String label, boolean forceDirectBypassVpn) {
+            this.url = url;
+            this.label = label;
+            this.forceDirectBypassVpn = forceDirectBypassVpn;
+            this.resolvedUrl = url;
+        }
+    }
+
+    private static List<DownloadCandidate> buildDownloadCandidates(Context context, UpdateInfo finalInfo) {
+        List<DownloadCandidate> list = new ArrayList<DownloadCandidate>();
+        boolean vpnActive = GoblinVpnService.isTunnelActuallyAlive(context);
+        if (finalInfo.githubAssetUrl != null && !finalInfo.githubAssetUrl.isEmpty()) {
+            list.add(new DownloadCandidate(finalInfo.githubAssetUrl, "GitHub", true));
+        }
+        if (finalInfo.apkUrl != null && !finalInfo.apkUrl.isEmpty()) {
+            list.add(new DownloadCandidate(finalInfo.apkUrl, "CDN", false));
+        }
+        if (vpnActive && finalInfo.githubAssetUrl != null && !finalInfo.githubAssetUrl.isEmpty()) {
+            list.add(new DownloadCandidate(finalInfo.githubAssetUrl, "GitHub VPN", false));
+        }
+        if (finalInfo.originApkUrl != null && !finalInfo.originApkUrl.isEmpty()
+                && !finalInfo.originApkUrl.equals(finalInfo.apkUrl)) {
+            list.add(new DownloadCandidate(finalInfo.originApkUrl, "Origin", false));
+        }
+        return list;
+    }
+
+    private static void probeFastestDownloadOrder(final Context context, final List<DownloadCandidate> candidates) {
+        if (candidates == null || candidates.size() <= 1) return;
+        final int probeCount = Math.min(3, candidates.size());
+        final CountDownLatch latch = new CountDownLatch(probeCount);
+        final ExecutorService probePool = Executors.newFixedThreadPool(probeCount);
+
+        for (int i = 0; i < probeCount; i++) {
+            final DownloadCandidate cand = candidates.get(i);
+            probePool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    HttpURLConnection probeConn = null;
+                    long startedNs = System.nanoTime();
+                    try {
+                        URL startUrl = new URL(cand.url);
+                        String host = startUrl.getHost();
+                        boolean pinTls = isOriginSiteHost(host);
+                        probeConn = openDownloadConnectionWithRedirects(
+                                context, cand.url, pinTls, cand.forceDirectBypassVpn,
+                                MAX_REDIRECTS, PROBE_TIMEOUT_CONNECT_MS, PROBE_TIMEOUT_READ_MS, true
+                        );
+                        int code = probeConn.getResponseCode();
+                        if (code == HttpURLConnection.HTTP_OK || code == 206) {
+                            cand.latencyMs = Math.max(1L, (System.nanoTime() - startedNs) / 1_000_000L);
+                            cand.resolvedUrl = probeConn.getURL() != null ? probeConn.getURL().toString() : cand.url;
+                            AppLogger.i(TAG, "Зеркало [" + cand.label + "] ответило за " + cand.latencyMs + " мс (HTTP " + code + ")");
+                        }
+                    } catch (Throwable t) {
+                        AppLogger.d(TAG, "Проба зеркала [" + cand.label + "] не удалась: " + t.getMessage());
+                    } finally {
+                        if (probeConn != null) {
+                            try { probeConn.disconnect(); } catch (Throwable ignored) {}
+                        }
+                        latch.countDown();
+                    }
+                }
+            });
+        }
+        try {
+            latch.await(PROBE_TIMEOUT_CONNECT_MS + PROBE_TIMEOUT_READ_MS + 400L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        } finally {
+            probePool.shutdownNow();
+        }
+        Collections.sort(candidates, new Comparator<DownloadCandidate>() {
+            @Override
+            public int compare(DownloadCandidate a, DownloadCandidate b) {
+                return Long.compare(a.latencyMs, b.latencyMs);
+            }
+        });
+    }
+
+    private static String formatDownloadSpeed(long bytesPerSec) {
+        if (bytesPerSec >= 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f МБ/с", bytesPerSec / (1024.0 * 1024.0));
+        }
+        return String.format(Locale.US, "%d КБ/с", Math.max(1L, bytesPerSec / 1024L));
+    }
+
     /**
-     * Загрузка APK с параллельным потоковым вычислением SHA-256 и проверкой подлинности.
+     * Загрузка APK с быстрым выбором самого быстрого зеркала, потоковым SHA-256 и контролем зависания.
      */
     private static void startDownloadAndInstall(final Activity activity, final UpdateInfo info, final Dialog dialog,
                                                 final ProgressBar pbDownload, final TextView tvDownloadStatus,
@@ -1302,11 +1420,10 @@ public class AppUpdateManager {
                     if (targetApkFile == null) {
                         throw new IOException("Недоступна директория кэша для сохранения APK");
                     }
-                    // Асимметричная проверка подписи манифеста перед скачиванием (для site/CDN) или SHA-256 (для GitHub Releases)
+                    // Не тратим время на повторный fetchUpdateInfo(), если манифест уже валиден и содержит SHA-256
                     UpdateInfo currentInfo = info;
-                    if (currentInfo == null || (!"github".equalsIgnoreCase(currentInfo.source)
-                            && (currentInfo.signature == null || currentInfo.signature.isEmpty()))) {
-                        AppLogger.w(TAG, "Кэш обновления не содержит цифровой подписи, запрашиваем свежий манифест...");
+                    if (currentInfo == null || !isManifestTrusted(currentInfo) || !isValidSha256Hex(currentInfo.sha256)) {
+                        AppLogger.w(TAG, "Кэш обновления не содержит валидной подписи/хеша, запрашиваем свежий манифест...");
                         try {
                             UpdateInfo fresh = fetchUpdateInfo(activity);
                             if (fresh != null && isManifestTrusted(fresh)) {
@@ -1322,59 +1439,49 @@ public class AppUpdateManager {
                         throw new SecurityException("ОШИБКА БЕЗОПАСНОСТИ: Манифест обновления не содержит валидной подписи разработчика или SHA-256!");
                     }
 
-                    // Формируем каскад источников загрузки APK:
-                    // Без VPN в РФ первым ставим GitHub Releases (работает напрямую за ~1с), а при активном VPN — CDN -> GitHub -> Origin.
-                    final List<String> downloadUrls = new ArrayList<String>();
-                    final boolean vpnActiveForDl = GoblinVpnService.isTunnelActuallyAlive(activity);
-                    if (!vpnActiveForDl && finalInfo.githubAssetUrl != null && !finalInfo.githubAssetUrl.isEmpty()) {
-                        downloadUrls.add(finalInfo.githubAssetUrl);
-                    }
-                    if (finalInfo.apkUrl != null && !finalInfo.apkUrl.isEmpty()
-                            && !downloadUrls.contains(finalInfo.apkUrl)) {
-                        downloadUrls.add(finalInfo.apkUrl);
-                    }
-                    if (finalInfo.githubAssetUrl != null && !finalInfo.githubAssetUrl.isEmpty()
-                            && !downloadUrls.contains(finalInfo.githubAssetUrl)) {
-                        downloadUrls.add(finalInfo.githubAssetUrl);
-                    }
-                    if (finalInfo.originApkUrl != null && !finalInfo.originApkUrl.isEmpty()
-                            && !downloadUrls.contains(finalInfo.originApkUrl)) {
-                        downloadUrls.add(finalInfo.originApkUrl);
-                    }
-                    if (downloadUrls.isEmpty()) {
+                    final List<DownloadCandidate> candidates = buildDownloadCandidates(activity, finalInfo);
+                    if (candidates.isEmpty()) {
                         throw new IOException("Отсутствует URL загрузки APK");
                     }
+
+                    MAIN_HANDLER.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (isActivityAlive(activity) && tvDownloadStatus != null) {
+                                tvDownloadStatus.setText("Выбор самого быстрого сервера...");
+                            }
+                        }
+                    });
+                    probeFastestDownloadOrder(activity, candidates);
 
                     MessageDigest digest = null;
                     Throwable lastDownloadError = null;
                     boolean downloadCompleted = false;
 
-                    for (int attemptIdx = 0; attemptIdx < downloadUrls.size(); attemptIdx++) {
-                        final String candidateUrl = downloadUrls.get(attemptIdx);
-                        final String candidateHost = new URL(candidateUrl).getHost();
-                        final boolean isGithubMirror = !isTrustedSiteHost(candidateHost);
+                    for (int attemptIdx = 0; attemptIdx < candidates.size(); attemptIdx++) {
+                        final DownloadCandidate cand = candidates.get(attemptIdx);
+                        final String targetUrl = (cand.resolvedUrl != null && !cand.resolvedUrl.isEmpty()) ? cand.resolvedUrl : cand.url;
+                        final String candidateHost = new URL(targetUrl).getHost();
                         final boolean pinCandidateTls = isOriginSiteHost(candidateHost);
-                        if (attemptIdx > 0) {
-                            final String statusText = isGithubMirror
-                                    ? "Переключение загрузки на зеркало GitHub..."
-                                    : "Повторная попытка загрузки через резервный сервер...";
-                            AppLogger.w(TAG, statusText + " (" + candidateHost + ")");
-                            MAIN_HANDLER.post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    if (isActivityAlive(activity) && tvDownloadStatus != null) {
-                                        tvDownloadStatus.setText(statusText);
-                                    }
+
+                        MAIN_HANDLER.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (isActivityAlive(activity) && tvDownloadStatus != null) {
+                                    tvDownloadStatus.setText("Подключение (" + cand.label + ")...");
                                 }
-                            });
-                        }
+                            }
+                        });
 
                         try {
                             if (targetApkFile.exists()) {
                                 targetApkFile.delete();
                             }
 
-                            conn = openDownloadConnectionWithRedirects(activity, candidateUrl, pinCandidateTls, MAX_REDIRECTS);
+                            conn = openDownloadConnectionWithRedirects(
+                                    activity, targetUrl, pinCandidateTls, cand.forceDirectBypassVpn,
+                                    MAX_REDIRECTS, DOWNLOAD_TIMEOUT_CONNECT_MS, DOWNLOAD_TIMEOUT_READ_MS, false
+                            );
                             int responseCode = conn.getResponseCode();
                             if (responseCode != HttpURLConnection.HTTP_OK) {
                                 throw new IOException("Сервер загрузки вернул код ответа: " + responseCode);
@@ -1397,34 +1504,56 @@ public class AppUpdateManager {
                             in = conn.getInputStream();
                             fos = new FileOutputStream(targetApkFile);
 
-                            // Инициализация аппаратного криптографического дайджеста SHA-256
                             digest = MessageDigest.getInstance("SHA-256");
 
-                            byte[] buffer = new byte[16384]; // 16KB буфер
+                            byte[] buffer = new byte[32768]; // 32KB буфер для высокой пропускной способности
                             int bytesRead;
                             long downloadedBytes = 0;
-                            long lastUpdateTime = 0;
+                            long lastUiTime = 0;
+                            final long attemptStartMs = System.currentTimeMillis();
+                            long speedWindowStartMs = attemptStartMs;
+                            long speedWindowBytes = 0;
+                            long lastFastAtMs = attemptStartMs;
+                            long lastBytesPerSec = 0;
 
                             while ((bytesRead = in.read(buffer)) != -1) {
-                                // 1. Потоковое хеширование
                                 digest.update(buffer, 0, bytesRead);
-                                // 2. Запись на диск
                                 fos.write(buffer, 0, bytesRead);
 
                                 downloadedBytes += bytesRead;
+                                speedWindowBytes += bytesRead;
 
-                                // Обновляем прогресс-бар не чаще раза в 100мс (без флуда UI-потока при totalBytes <= 0)
                                 long now = System.currentTimeMillis();
+                                long windowMs = now - speedWindowStartMs;
+                                if (windowMs >= 1000L) {
+                                    lastBytesPerSec = (speedWindowBytes * 1000L) / Math.max(1L, windowMs);
+                                    if (lastBytesPerSec >= STALL_MIN_BYTES_PER_SEC) {
+                                        lastFastAtMs = now;
+                                    }
+                                    speedWindowStartMs = now;
+                                    speedWindowBytes = 0;
+
+                                    if ((now - attemptStartMs > STALL_GRACE_MS)
+                                            && (now - lastFastAtMs >= STALL_LIMIT_MS)
+                                            && (attemptIdx + 1 < candidates.size())) {
+                                        throw new IOException("Низкая скорость (" + cand.label + ": " + formatDownloadSpeed(lastBytesPerSec) + "), переключаем зеркало...");
+                                    }
+                                }
+
                                 boolean isDone = totalBytes > 0 && downloadedBytes >= totalBytes;
-                                if (now - lastUpdateTime >= 100 || isDone) {
-                                    lastUpdateTime = now;
+                                if (now - lastUiTime >= 150 || isDone) {
+                                    lastUiTime = now;
                                     final int percent = totalBytes > 0 ? Math.min(100, (int) ((downloadedBytes * 100L) / totalBytes)) : 0;
                                     final long curBytes = downloadedBytes;
+                                    final String speedLabel = lastBytesPerSec > 0
+                                            ? ("Загрузка (" + cand.label + " • " + formatDownloadSpeed(lastBytesPerSec) + ")...")
+                                            : ("Загрузка (" + cand.label + ")...");
 
                                     MAIN_HANDLER.post(new Runnable() {
                                         @Override
                                         public void run() {
                                             if (!isActivityAlive(activity)) return;
+                                            if (tvDownloadStatus != null) tvDownloadStatus.setText(speedLabel);
                                             if (pbDownload != null && totalBytes > 0) pbDownload.setProgress(percent);
                                             if (tvDownloadProgress != null) {
                                                 tvDownloadProgress.setText(totalBytes > 0 ? (percent + "%") : "•••");
@@ -1457,7 +1586,7 @@ public class AppUpdateManager {
                             throw secEx;
                         } catch (Throwable attemptEx) {
                             lastDownloadError = attemptEx;
-                            AppLogger.w(TAG, "Ошибка загрузки с источника (" + candidateUrl + "): " + attemptEx.getMessage());
+                            AppLogger.w(TAG, "Ошибка загрузки [" + cand.label + "] (" + targetUrl + "): " + attemptEx.getMessage());
                             try { if (fos != null) fos.close(); } catch (Throwable ignored) {}
                             fos = null;
                             try { if (in != null) in.close(); } catch (Throwable ignored) {}
@@ -1743,6 +1872,10 @@ public class AppUpdateManager {
      * Создает SSLSocketFactory с Certificate Pinning и защитой от зацикливания сокетов через VPN.
      */
     public static SSLSocketFactory getPinnedSSLSocketFactory() throws Exception {
+        return getPinnedSSLSocketFactory(false);
+    }
+
+    public static SSLSocketFactory getPinnedSSLSocketFactory(boolean forceDirectBypassVpn) throws Exception {
         TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         tmf.init((java.security.KeyStore) null);
 
@@ -1810,23 +1943,29 @@ public class AppUpdateManager {
 
         SSLContext sslContext = SSLContext.getInstance("TLS");
         sslContext.init(null, new TrustManager[]{pinningTm}, new java.security.SecureRandom());
-        return new ProtectedSSLSocketFactory(sslContext.getSocketFactory());
+        return new ProtectedSSLSocketFactory(sslContext.getSocketFactory(), forceDirectBypassVpn);
     }
 
     /**
      * SSLSocketFactory со стандартным системным TrustManager (для CDN edge и GitHub Releases/objects.githubusercontent.com)
-     * и защитой сокетов через GoblinVpnService.protectSocket(...) при отключенном VPN.
+     * и защитой сокетов через GoblinVpnService.protectSocket(...) при отключенном VPN или принудительном обходе VPN.
      */
     public static SSLSocketFactory getProtectedSystemSSLSocketFactory() throws Exception {
+        return getProtectedSystemSSLSocketFactory(false);
+    }
+
+    public static SSLSocketFactory getProtectedSystemSSLSocketFactory(boolean forceDirectBypassVpn) throws Exception {
         TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         tmf.init((java.security.KeyStore) null);
         SSLContext sslContext = SSLContext.getInstance("TLS");
         sslContext.init(null, tmf.getTrustManagers(), new java.security.SecureRandom());
-        return new ProtectedSSLSocketFactory(sslContext.getSocketFactory());
+        return new ProtectedSSLSocketFactory(sslContext.getSocketFactory(), forceDirectBypassVpn);
     }
 
     private static HttpURLConnection openDownloadConnectionWithRedirects(Context context, String initialUrl,
-                                                                       boolean usePinnedTls, int maxRedirects) throws Exception {
+                                                                       boolean usePinnedTls, boolean forceDirectBypassVpn,
+                                                                       int maxRedirects, int connectTimeoutMs,
+                                                                       int readTimeoutMs, boolean rangeZeroProbe) throws Exception {
         String currentUrl = initialUrl;
         for (int hop = 0; hop <= maxRedirects; hop++) {
             URL url = new URL(currentUrl);
@@ -1842,7 +1981,7 @@ public class AppUpdateManager {
             }
 
             HttpURLConnection conn = null;
-            boolean vpnAlive = ru.llazyrin.goblinvpn.service.GoblinVpnService.isTunnelActuallyAlive(context);
+            boolean vpnAlive = !forceDirectBypassVpn && ru.llazyrin.goblinvpn.service.GoblinVpnService.isTunnelActuallyAlive(context);
             if (vpnAlive) {
                 try {
                     java.net.Proxy localHttpProxy = new java.net.Proxy(
@@ -1852,9 +1991,12 @@ public class AppUpdateManager {
                     GoblinVpnService.installLocalProxyAuthenticator();
                     conn = (HttpURLConnection) url.openConnection(localHttpProxy);
                     conn.setInstanceFollowRedirects(false);
-                    conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
-                    conn.setReadTimeout(TIMEOUT_READ_MS);
+                    conn.setConnectTimeout(connectTimeoutMs);
+                    conn.setReadTimeout(readTimeoutMs);
                     conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
+                    if (rangeZeroProbe) {
+                        conn.setRequestProperty("Range", "bytes=0-0");
+                    }
                     String proxyAuth = GoblinVpnService.getLocalProxyAuthHeader();
                     if (proxyAuth != null && !proxyAuth.isEmpty()) {
                         conn.setRequestProperty("Proxy-Authorization", proxyAuth);
@@ -1862,9 +2004,9 @@ public class AppUpdateManager {
                     if (conn instanceof HttpsURLConnection) {
                         HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
                         httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
-                        SSLSocketFactory sf = (isOriginSiteHost(host) || usePinnedTls && isOriginSiteHost(host))
-                                ? getPinnedSSLSocketFactory()
-                                : getProtectedSystemSSLSocketFactory();
+                        SSLSocketFactory sf = (isOriginSiteHost(host) || (usePinnedTls && isOriginSiteHost(host)))
+                                ? getPinnedSSLSocketFactory(false)
+                                : getProtectedSystemSSLSocketFactory(false);
                         httpsConn.setSSLSocketFactory(sf);
                     }
                     int proxyCode = conn.getResponseCode();
@@ -1886,21 +2028,24 @@ public class AppUpdateManager {
             if (conn == null) {
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setInstanceFollowRedirects(false);
-                conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
-                conn.setReadTimeout(TIMEOUT_READ_MS);
+                conn.setConnectTimeout(connectTimeoutMs);
+                conn.setReadTimeout(readTimeoutMs);
                 conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
+                if (rangeZeroProbe) {
+                    conn.setRequestProperty("Range", "bytes=0-0");
+                }
                 if (conn instanceof HttpsURLConnection) {
                     HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
                     httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
                     if (isOriginSiteHost(host)) {
                         try {
-                            httpsConn.setSSLSocketFactory(getPinnedSSLSocketFactory());
+                            httpsConn.setSSLSocketFactory(getPinnedSSLSocketFactory(forceDirectBypassVpn));
                         } catch (Exception pinEx) {
                             throw new SSLHandshakeException("Pinned TLS init failed for " + host + ": " + pinEx.getMessage());
                         }
                     } else {
                         try {
-                            httpsConn.setSSLSocketFactory(getProtectedSystemSSLSocketFactory());
+                            httpsConn.setSSLSocketFactory(getProtectedSystemSSLSocketFactory(forceDirectBypassVpn));
                         } catch (Throwable t) {
                             Log.w(TAG, "Socket protect setup skipped: " + t.getMessage());
                         }
@@ -2111,18 +2256,18 @@ public class AppUpdateManager {
      */
     private static class ProtectedSSLSocketFactory extends SSLSocketFactory {
         private final SSLSocketFactory delegate;
+        private final boolean forceDirectBypassVpn;
 
-        ProtectedSSLSocketFactory(SSLSocketFactory delegate) {
+        ProtectedSSLSocketFactory(SSLSocketFactory delegate, boolean forceDirectBypassVpn) {
             this.delegate = delegate;
+            this.forceDirectBypassVpn = forceDirectBypassVpn;
         }
 
         private Socket protect(Socket socket) {
-            // Если туннель VPN активен (CONNECTED), разрешаем загрузку через защищенный рабочий туннель
-            // без принудительного вывода на сырой модем (protectSocket),
-            // чтобы на мобильных сетях с белыми списками или блокировками зарубежных IP
-            // скачивание обновления проходило успешно и беспрепятственно.
+            // При принудительном обходе VPN (быстрое зеркало GitHub) всегда выводим сокет напрямую через Wi-Fi/LTE.
+            // В обычном режиме при CONNECTED идём через защищённый VPN-туннель (для сетей с белыми списками).
             boolean isVpnConnected = ru.llazyrin.goblinvpn.service.GoblinVpnService.getCurrentState() == ru.llazyrin.goblinvpn.service.VpnState.CONNECTED;
-            if (socket != null && !isVpnConnected) {
+            if (socket != null && (forceDirectBypassVpn || !isVpnConnected)) {
                 try {
                     GoblinVpnService.protectSocket(socket);
                 } catch (Throwable ignored) {}

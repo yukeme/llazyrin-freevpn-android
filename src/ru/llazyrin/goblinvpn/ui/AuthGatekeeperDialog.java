@@ -294,6 +294,10 @@ public class AuthGatekeeperDialog extends Dialog {
     }
 
     private void initViews() {
+        StarfieldView authStarfieldView = findViewById(R.id.authStarfieldView);
+        if (authStarfieldView != null) {
+            authStarfieldView.setStarfieldZoomMode(true);
+        }
         layoutAuthScrollContent = findViewById(R.id.layoutAuthScrollContent);
         cardAuthGatekeeperContainer = findViewById(R.id.cardAuthGatekeeperContainer);
         if (cardAuthGatekeeperContainer != null) {
@@ -326,8 +330,14 @@ public class AuthGatekeeperDialog extends Dialog {
         etConfirmPassword = findViewById(R.id.etAuthConfirmPassword);
         etReferralCode = findViewById(R.id.etAuthReferralCode);
         cbRegPrivacy = findViewById(R.id.cbRegPrivacy);
+        if (cbRegPrivacy != null) {
+            cbRegPrivacy.setChecked(false);
+        }
         tvRegPrivacyLabel = findViewById(R.id.tvRegPrivacyLabel);
         cbRegMarketing = findViewById(R.id.cbRegMarketing);
+        if (cbRegMarketing != null) {
+            cbRegMarketing.setChecked(true);
+        }
         tvRegMarketingLabel = findViewById(R.id.tvRegMarketingLabel);
         tvForgotPassword = findViewById(R.id.tvForgotPasswordLink);
         btnSubmit = findViewById(R.id.btnAuthPrimarySubmit);
@@ -360,6 +370,14 @@ public class AuthGatekeeperDialog extends Dialog {
 
     private void setBrandAuthTitle() {
         if (tvAuthTitle == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                tvAuthTitle.setTypeface(Typeface.create(Typeface.SANS_SERIF, 750, false));
+            } else {
+                tvAuthTitle.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+            }
+            tvAuthTitle.getPaint().setFakeBoldText(false);
+        } catch (Throwable ignored) {}
         SpannableStringBuilder sb = new SpannableStringBuilder("llazyrinVPN");
         sb.setSpan(new ForegroundColorSpan(Color.parseColor("#F8FAFC")), 0, 8, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         sb.setSpan(new ForegroundColorSpan(Color.parseColor("#34D399")), 8, 11, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -371,34 +389,43 @@ public class AuthGatekeeperDialog extends Dialog {
         if (layoutAuthScrollContent == null) return;
         final float d = activity.getResources().getDisplayMetrics().density;
         final int sidePad = (int) (16f * d);
-        final int baseVert = (int) (24f * d);
+        final int baseVert = (int) (16f * d);
 
         int fallbackStatusBar = 0;
         int resId = activity.getResources().getIdentifier("status_bar_height", "dimen", "android");
         if (resId > 0) {
             fallbackStatusBar = activity.getResources().getDimensionPixelSize(resId);
         }
+        int fallbackNavBar = (int) (48f * d);
+        int navId = activity.getResources().getIdentifier("navigation_bar_height", "dimen", "android");
+        if (navId > 0) {
+            int measuredNav = activity.getResources().getDimensionPixelSize(navId);
+            if (measuredNav > 0) {
+                fallbackNavBar = measuredNav;
+            }
+        }
         final int minTop = fallbackStatusBar + baseVert;
-        layoutAuthScrollContent.setPadding(sidePad, minTop, sidePad, baseVert);
+        final int minBottom = fallbackNavBar + (int) (18f * d);
+        layoutAuthScrollContent.setPadding(sidePad, minTop, sidePad, minBottom);
 
         if (root != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
             root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
                 @Override
                 public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                     int top = minTop;
-                    int bottom = baseVert;
+                    int bottom = minBottom;
                     int left = sidePad;
                     int right = sidePad;
                     if (Build.VERSION.SDK_INT >= 30) {
                         android.graphics.Insets sys = insets.getInsets(
                                 WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
                         top = Math.max(minTop, sys.top + baseVert);
-                        bottom = Math.max(baseVert, sys.bottom + baseVert);
+                        bottom = Math.max(minBottom, sys.bottom + baseVert);
                         left = Math.max(sidePad, sys.left + sidePad);
                         right = Math.max(sidePad, sys.right + sidePad);
                     } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                         top = Math.max(minTop, insets.getSystemWindowInsetTop() + baseVert);
-                        bottom = Math.max(baseVert, insets.getSystemWindowInsetBottom() + baseVert);
+                        bottom = Math.max(minBottom, insets.getSystemWindowInsetBottom() + baseVert);
                         left = Math.max(sidePad, insets.getSystemWindowInsetLeft() + sidePad);
                         right = Math.max(sidePad, insets.getSystemWindowInsetRight() + sidePad);
                     }

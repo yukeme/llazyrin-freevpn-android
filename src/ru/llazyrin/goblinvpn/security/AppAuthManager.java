@@ -18,11 +18,16 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
@@ -32,13 +37,19 @@ import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -48,7 +59,17 @@ import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLHandshakeException;
 
+import go.Seq;
+import libv2ray.CoreCallbackHandler;
+import libv2ray.CoreController;
+import libv2ray.Libv2ray;
+import ru.llazyrin.goblinvpn.model.VpnServer;
 import ru.llazyrin.goblinvpn.net.AppUpdateManager;
+import ru.llazyrin.goblinvpn.net.CommunityPoolManager;
+import ru.llazyrin.goblinvpn.net.ServerPinger;
+import ru.llazyrin.goblinvpn.net.VpnSubscriptionClient;
+import ru.llazyrin.goblinvpn.net.WhitelistPoolManager;
+import ru.llazyrin.goblinvpn.net.XrayConfigGenerator;
 import ru.llazyrin.goblinvpn.service.AppLogger;
 import ru.llazyrin.goblinvpn.service.GoblinVpnService;
 
@@ -67,12 +88,14 @@ public class AppAuthManager {
             "https://llazyrin.online",
             "https://cdn.llazyrin.online"
     };
-    private static final int DEFAULT_DIRECT_CONNECT_MS = 4000;
-    private static final int DEFAULT_DIRECT_READ_MS = 7000;
-    private static final int HANDOFF_DIRECT_CONNECT_MS = 3500;
-    private static final int HANDOFF_DIRECT_READ_MS = 5000;
+    private static final int DEFAULT_DIRECT_CONNECT_MS = 2500;
+    private static final int DEFAULT_DIRECT_READ_MS = 3500;
+    private static final int HANDOFF_DIRECT_CONNECT_MS = 2500;
+    private static final int HANDOFF_DIRECT_READ_MS = 3500;
     private static final int PROXY_CONNECT_MS = 5000;
     private static final int PROXY_READ_MS = 8000;
+    private static final Object AUTH_XRAY_LOCK = new Object();
+    private static volatile boolean coreEnvReady = false;
     private static final String PREF_NAME = "goblin_account_vault";
     private static final String PREF_OWN_REFS = "goblin_own_refs";
     private static final String KEY_KNOWN_OWN_REFS = "known_own_ref_codes";
@@ -984,11 +1007,11 @@ public class AppAuthManager {
                 connMs = directConnectTimeoutMs;
                 readMs = directReadTimeoutMs;
             } else if (i == 1) {
-                connMs = (directConnectTimeoutMs <= HANDOFF_DIRECT_CONNECT_MS) ? 2000 : 2500;
-                readMs = (directReadTimeoutMs <= HANDOFF_DIRECT_READ_MS) ? 4000 : 4500;
+                connMs = (directConnectTimeoutMs <= HANDOFF_DIRECT_CONNECT_MS) ? 1800 : 2000;
+                readMs = (directReadTimeoutMs <= HANDOFF_DIRECT_READ_MS) ? 2800 : 3000;
             } else {
-                connMs = (directConnectTimeoutMs <= HANDOFF_DIRECT_CONNECT_MS) ? 2500 : 3500;
-                readMs = (directReadTimeoutMs <= HANDOFF_DIRECT_READ_MS) ? 4000 : 5000;
+                connMs = (directConnectTimeoutMs <= HANDOFF_DIRECT_CONNECT_MS) ? 2000 : 2500;
+                readMs = (directReadTimeoutMs <= HANDOFF_DIRECT_READ_MS) ? 3000 : 3500;
             }
             try {
                 JSONObject res = executeRequestJson(ctx, origin, method, path, body, bearer, null, connMs, readMs);
@@ -1004,6 +1027,18 @@ public class AppAuthManager {
             }
         }
 
+        if (!vpnAlive && lastServerErrorJson == null) {
+            try {
+                JSONObject proxyRes = executeViaEphemeralXrayProxy(ctx, method, path, body, bearer);
+                if (proxyRes != null) {
+                    return proxyRes;
+                }
+            } catch (Exception xrayErr) {
+                lastErr = xrayErr;
+                AppLogger.w(TAG, "Auth ephemeral Xray fallback failed: " + xrayErr.getMessage());
+            }
+        }
+
         if (lastServerErrorJson != null) {
             return lastServerErrorJson;
         }
@@ -1011,6 +1046,250 @@ public class AppAuthManager {
             throw lastErr;
         }
         throw new IOException("All API origins failed");
+    }
+
+    private static void ensureXrayCoreEnvReady(Context ctx) {
+        if (coreEnvReady || ctx == null) return;
+        try {
+            Context appCtx = ctx.getApplicationContext();
+            Seq.setContext(appCtx);
+            Libv2ray.initCoreEnv(appCtx.getFilesDir().getAbsolutePath(), "");
+            coreEnvReady = true;
+        } catch (Throwable t) {
+            AppLogger.w(TAG, "initCoreEnv for auth fallback: " + t.getMessage());
+        }
+    }
+
+    private static List<VpnServer> collectAuthProxyCandidates(Context ctx) {
+        Map<String, VpnServer> dedup = new LinkedHashMap<String, VpnServer>();
+        boolean cellular = false;
+        try {
+            cellular = WhitelistPoolManager.isRunningOnCellular(ctx);
+        } catch (Throwable ignored) {}
+
+        try {
+            MobileProvenConfigStorage proven = MobileProvenConfigStorage.getInstance(ctx);
+            List<VpnServer> provenList = cellular ? proven.getProvenMobileServers(false) : proven.getProvenWifiServers();
+            if (provenList != null) {
+                for (VpnServer s : provenList) {
+                    if (s != null && s.getHost() != null && dedup.size() < 16) {
+                        dedup.put(s.getServerKey(), s);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            List<VpnServer> wl = WhitelistPoolManager.getInstance(ctx).getMobileBypassServerPool(ctx);
+            if (wl != null) {
+                for (VpnServer s : wl) {
+                    if (s != null && s.getHost() != null && dedup.size() < 16 && !dedup.containsKey(s.getServerKey())) {
+                        dedup.put(s.getServerKey(), s);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            List<VpnServer> top = CommunityPoolManager.getInstance(ctx).getTopCommunityServers();
+            if (top != null) {
+                for (VpnServer s : top) {
+                    if (s != null && s.getHost() != null && dedup.size() < 16 && !dedup.containsKey(s.getServerKey())) {
+                        dedup.put(s.getServerKey(), s);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        if (dedup.size() < 6) {
+            try (InputStream is = ctx.getApplicationContext().getAssets().open(WhitelistPoolManager.MOBILE_CONFIGS_CACHE_FILE)) {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    bos.write(buf, 0, n);
+                }
+                List<VpnServer> bundled = VpnSubscriptionClient.parseSubscriptionContent(bos.toString("UTF-8"));
+                if (bundled != null) {
+                    for (VpnServer s : bundled) {
+                        if (s != null && s.getHost() != null && dedup.size() < 16 && !dedup.containsKey(s.getServerKey())) {
+                            dedup.put(s.getServerKey(), s);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        if (dedup.size() < 4) {
+            try {
+                String rawSub = VpnSubscriptionClient.downloadSubscription(VpnSubscriptionClient.PRIMARY_SUB_URL, 2500);
+                List<VpnServer> subServers = VpnSubscriptionClient.parseSubscriptionContent(rawSub);
+                if (subServers != null) {
+                    for (VpnServer s : subServers) {
+                        if (s != null && s.getHost() != null && dedup.size() < 16 && !dedup.containsKey(s.getServerKey())) {
+                            dedup.put(s.getServerKey(), s);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        return new ArrayList<VpnServer>(dedup.values());
+    }
+
+    private static List<VpnServer> pickFastAuthProxyNodes(List<VpnServer> pool) {
+        if (pool == null || pool.isEmpty()) return Collections.emptyList();
+        final int probeCount = Math.min(8, pool.size());
+        final List<VpnServer> readyNodes = Collections.synchronizedList(new ArrayList<VpnServer>());
+        final List<VpnServer> tcpAliveNodes = Collections.synchronizedList(new ArrayList<VpnServer>());
+        final AtomicBoolean stopSignal = new AtomicBoolean(false);
+        final CountDownLatch enoughLatch = new CountDownLatch(3);
+        final CountDownLatch allLatch = new CountDownLatch(probeCount);
+        ExecutorService probeExec = Executors.newFixedThreadPool(Math.min(probeCount, 8));
+
+        for (int i = 0; i < probeCount; i++) {
+            final VpnServer cand = pool.get(i);
+            probeExec.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (stopSignal.get()) return;
+                        int rtt = ServerPinger.measureRealProxyDelay(cand, 2200, stopSignal);
+                        if (rtt > 0) {
+                            readyNodes.add(cand);
+                            enoughLatch.countDown();
+                            return;
+                        }
+                        if (!stopSignal.get()) {
+                            Socket tcp = new Socket();
+                            try {
+                                tcp.connect(new InetSocketAddress(cand.getHost(), cand.getPort()), 1100);
+                                tcpAliveNodes.add(cand);
+                            } finally {
+                                try { tcp.close(); } catch (Throwable ignored) {}
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        allLatch.countDown();
+                    }
+                }
+            });
+        }
+
+        try {
+            if (!enoughLatch.await(2400L, TimeUnit.MILLISECONDS)) {
+                allLatch.await(300L, TimeUnit.MILLISECONDS);
+            }
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        } finally {
+            stopSignal.set(true);
+            probeExec.shutdownNow();
+        }
+
+        List<VpnServer> out = new ArrayList<VpnServer>(readyNodes);
+        if (out.isEmpty()) {
+            out.addAll(tcpAliveNodes);
+        }
+        return out;
+    }
+
+    private static int allocateFreeLoopbackPort() throws IOException {
+        try (ServerSocket ss = new ServerSocket(0)) {
+            ss.setReuseAddress(true);
+            return ss.getLocalPort();
+        }
+    }
+
+    private static boolean waitForLoopbackPort(int port, long maxWaitMs) {
+        long deadline = System.currentTimeMillis() + maxWaitMs;
+        while (System.currentTimeMillis() < deadline) {
+            Socket s = new Socket();
+            try {
+                s.connect(new InetSocketAddress("127.0.0.1", port), 120);
+                return true;
+            } catch (IOException ignored) {
+                try {
+                    Thread.sleep(75L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            } finally {
+                try { s.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+
+    private static JSONObject executeViaEphemeralXrayProxy(Context ctx, String method, String path,
+                                                            JSONObject body, String bearer) throws Exception {
+        synchronized (AUTH_XRAY_LOCK) {
+            if (GoblinVpnService.isTunnelActuallyAlive(ctx)) {
+                GoblinVpnService.installLocalProxyAuthenticator();
+                java.net.Proxy activeProxy = new java.net.Proxy(
+                        java.net.Proxy.Type.HTTP,
+                        new InetSocketAddress("127.0.0.1", GoblinVpnService.getLocalHttpProxyPort())
+                );
+                return executeRequestJson(ctx, "https://llazyrin.online", method, path, body, bearer, activeProxy, PROXY_CONNECT_MS, PROXY_READ_MS);
+            }
+
+            AppLogger.i(TAG, "⚡ Direct auth origins timed out with VPN OFF; spinning up ephemeral Xray auth proxy...");
+            ensureXrayCoreEnvReady(ctx);
+
+            List<VpnServer> candidates = collectAuthProxyCandidates(ctx);
+            List<VpnServer> ordered = pickFastAuthProxyNodes(candidates);
+            if (ordered.isEmpty()) {
+                throw new IOException("Нет доступных прокси-узлов для входа без VPN");
+            }
+
+            Exception lastProxyErr = null;
+            int maxTries = Math.min(3, ordered.size());
+            for (int i = 0; i < maxTries; i++) {
+                VpnServer node = ordered.get(i);
+                CoreController cc = null;
+                try {
+                    int localPort = allocateFreeLoopbackPort();
+                    String cfg = XrayConfigGenerator.generateLocalProxyConfig(node, localPort);
+                    if (cfg == null || cfg.isEmpty()) continue;
+
+                    cc = Libv2ray.newCoreController(new CoreCallbackHandler() {
+                        @Override public long startup() { return 0; }
+                        @Override public long shutdown() { return 0; }
+                        @Override public long onEmitStatus(long code, String msg) { return 0; }
+                    });
+                    cc.startLoop(cfg, 0);
+
+                    if (!waitForLoopbackPort(localPort, 900L)) {
+                        throw new IOException("Ephemeral Xray HTTP inbound failed to bind :" + localPort);
+                    }
+
+                    java.net.Proxy epProxy = new java.net.Proxy(
+                            java.net.Proxy.Type.HTTP,
+                            new InetSocketAddress("127.0.0.1", localPort)
+                    );
+                    JSONObject res = executeRequestJson(ctx, "https://llazyrin.online", method, path, body, bearer, epProxy, 4500, 7500);
+                    int code = res.optInt("_http", 500);
+                    if (code < 500) {
+                        AppLogger.i(TAG, "⚡ Auth ephemeral Xray fallback SUCCEEDED via " + node.getHost() + ":" + node.getPort() + " (HTTP " + code + ")");
+                        return res;
+                    }
+                    lastProxyErr = new IOException("Origin returned HTTP " + code + " via " + node.getHost());
+                } catch (Exception ex) {
+                    lastProxyErr = ex;
+                    AppLogger.w(TAG, "Auth ephemeral Xray attempt via " + node.getHost() + " failed: " + ex.getMessage());
+                } finally {
+                    if (cc != null) {
+                        try { cc.stopLoop(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+            if (lastProxyErr != null) {
+                throw lastProxyErr;
+            }
+            return null;
+        }
     }
 
     private static JSONObject executeRequestJson(Context ctx, String originBase, String method, String path, JSONObject body,

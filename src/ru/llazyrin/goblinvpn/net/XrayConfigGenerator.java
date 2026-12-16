@@ -399,6 +399,21 @@ public class XrayConfigGenerator {
      * Contains NO TUN inbound (avoids permission errors), only standard proxy outbound and DNS.
      */
     public static String generateBenchmarkConfig(VpnServer server) {
+        return buildSingleOutboundConfig(server, 0);
+    }
+
+    /**
+     * Loopback-only local HTTP proxy configuration (127.0.0.1:localHttpPort -> proxy) for Libv2ray startLoop(cfg, 0)
+     * without requiring a TUN file descriptor or VPN permission.
+     */
+    public static String generateLocalProxyConfig(VpnServer server, int localHttpPort) {
+        if (localHttpPort <= 0 || localHttpPort > 65535) {
+            return null;
+        }
+        return buildSingleOutboundConfig(server, localHttpPort);
+    }
+
+    private static String buildSingleOutboundConfig(VpnServer server, int localHttpPort) {
         if (server == null) {
             return null;
         }
@@ -483,6 +498,18 @@ public class XrayConfigGenerator {
             log.put("loglevel", "none");
             root.put("log", log);
 
+            // Fail fast on dead cellular nodes instead of holding Libv2ray probe threads for 15-30s
+            JSONObject policy = new JSONObject();
+            JSONObject levels = new JSONObject();
+            JSONObject level8 = new JSONObject();
+            level8.put("handshake", 3);
+            level8.put("connIdle", 5);
+            level8.put("uplinkOnly", 1);
+            level8.put("downlinkOnly", 1);
+            levels.put("8", level8);
+            policy.put("levels", levels);
+            root.put("policy", policy);
+
             JSONObject dns = new JSONObject();
             dns.put("queryStrategy", "UseIPv4");
             JSONArray dnsServers = new JSONArray();
@@ -493,8 +520,19 @@ public class XrayConfigGenerator {
             dns.put("servers", dnsServers);
             root.put("dns", dns);
 
-            // Inbounds: empty array for outbound delay probe
-            root.put("inbounds", new JSONArray());
+            JSONArray inbounds = new JSONArray();
+            if (localHttpPort > 0) {
+                JSONObject httpInbound = new JSONObject();
+                httpInbound.put("tag", "http");
+                httpInbound.put("listen", "127.0.0.1");
+                httpInbound.put("port", localHttpPort);
+                httpInbound.put("protocol", "http");
+                JSONObject httpSettings = new JSONObject();
+                httpSettings.put("allowTransparent", false);
+                httpInbound.put("settings", httpSettings);
+                inbounds.put(httpInbound);
+            }
+            root.put("inbounds", inbounds);
 
             JSONArray outbounds = new JSONArray();
             JSONObject proxyOutbound = new JSONObject();
@@ -570,6 +608,21 @@ public class XrayConfigGenerator {
             outbounds.put(proxyOutbound);
 
             root.put("outbounds", outbounds);
+
+            if (localHttpPort > 0) {
+                JSONObject routing = new JSONObject();
+                routing.put("domainStrategy", "AsIs");
+                JSONArray rules = new JSONArray();
+                JSONObject proxyRule = new JSONObject();
+                proxyRule.put("type", "field");
+                JSONArray inboundTags = new JSONArray();
+                inboundTags.put("http");
+                proxyRule.put("inboundTag", inboundTags);
+                proxyRule.put("outboundTag", "proxy");
+                rules.put(proxyRule);
+                routing.put("rules", rules);
+                root.put("routing", routing);
+            }
 
             return root.toString();
         } catch (Exception e) {

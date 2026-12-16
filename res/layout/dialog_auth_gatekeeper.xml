@@ -6,6 +6,7 @@
     android:background="#080C09">
 
     <ru.llazyrin.goblinvpn.ui.StarfieldView
+        android:id="@+id/authStarfieldView"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
@@ -13,6 +14,7 @@
         android:id="@+id/scrollAuthGatekeeper"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:clipToPadding="false"
         android:fillViewport="true"
         android:overScrollMode="never"
         android:scrollbars="none">
@@ -24,9 +26,9 @@
             android:gravity="center"
             android:orientation="vertical"
             android:paddingStart="16dp"
-            android:paddingTop="32dp"
+            android:paddingTop="18dp"
             android:paddingEnd="16dp"
-            android:paddingBottom="32dp">
+            android:paddingBottom="24dp">
 
             <ru.llazyrin.goblinvpn.ui.AdaptiveContainer
                 android:id="@+id/cardAuthGatekeeperContainer"
@@ -34,7 +36,10 @@
                 android:layout_height="wrap_content"
                 android:background="@drawable/bg_auth_gatekeeper_card"
                 android:orientation="vertical"
-                android:padding="24dp">
+                android:paddingStart="20dp"
+                android:paddingTop="18dp"
+                android:paddingEnd="20dp"
+                android:paddingBottom="18dp">
 
                 <!-- Website-Style Header: Rounded Square Logo Left + Bold Brand Title Right -->
                 <LinearLayout
@@ -45,8 +50,8 @@
 
                     <FrameLayout
                         android:id="@+id/frameAuthIcon"
-                        android:layout_width="48dp"
-                        android:layout_height="48dp"
+                        android:layout_width="42dp"
+                        android:layout_height="42dp"
                         android:background="@drawable/bg_auth_brand_square"
                         android:padding="2dp">
 
@@ -70,11 +75,12 @@
                             android:id="@+id/tvAuthTitle"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
+                            android:fontFamily="sans-serif"
                             android:gravity="start"
                             android:letterSpacing="-0.02"
                             android:text="llazyrinVPN"
                             android:textColor="#F8FAFC"
-                            android:textSize="22sp"
+                            android:textSize="21sp"
                             android:textStyle="bold" />
 
                         <TextView
@@ -85,7 +91,7 @@
                             android:gravity="start"
                             android:text="Вход и регистрация по почте"
                             android:textColor="#94A3B8"
-                            android:textSize="12.5sp" />
+                            android:textSize="12sp" />
                     </LinearLayout>
                 </LinearLayout>
 
@@ -94,10 +100,10 @@
                     android:id="@+id/tvAuthStatus"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
+                    android:layout_marginTop="10dp"
                     android:background="#26EF4444"
                     android:gravity="center"
-                    android:padding="12dp"
+                    android:padding="10dp"
                     android:textColor="#FCA5A5"
                     android:textSize="12.5sp"
                     android:visibility="gone" />
@@ -107,16 +113,16 @@
                     android:id="@+id/panelAuthForms"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
+                    android:layout_marginTop="12dp"
                     android:orientation="vertical">
 
                     <!-- Mode Switcher (Вход / Регистрация) with Sliding Capsule -->
                     <FrameLayout
                         android:id="@+id/authTabTrack"
                         android:layout_width="match_parent"
-                        android:layout_height="44dp"
-                        android:background="@drawable/bg_m3_segmented_flat"
-                        android:padding="4dp">
+                        android:layout_height="40dp"
+                        android:background="@drawable/bg_auth_segmented_pill"
+                        android:padding="3dp">
 
                         <View
                             android:id="@+id/viewAuthTabCapsule"
@@ -164,49 +170,49 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="16dp"
+                        android:layout_marginTop="10dp"
                         android:text="Электронная почта"
                         android:textColor="#94A3B8"
-                        android:textSize="12sp" />
+                        android:textSize="11.5sp" />
 
                     <EditText
                         android:id="@+id/etAuthEmail"
                         android:layout_width="match_parent"
-                        android:layout_height="48dp"
-                        android:layout_marginTop="4dp"
+                        android:layout_height="43dp"
+                        android:layout_marginTop="3dp"
                         android:background="@drawable/bg_m3_input_flat"
                         android:hint="you@example.com"
                         android:inputType="textEmailAddress"
-                        android:paddingStart="16dp"
-                        android:paddingEnd="16dp"
+                        android:paddingStart="14dp"
+                        android:paddingEnd="14dp"
                         android:singleLine="true"
                         android:textColor="#F8FAFC"
                         android:textColorHint="#64748B"
-                        android:textSize="14.5sp" />
+                        android:textSize="14sp" />
 
                     <!-- Password Field -->
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
+                        android:layout_marginTop="8dp"
                         android:text="Пароль"
                         android:textColor="#94A3B8"
-                        android:textSize="12sp" />
+                        android:textSize="11.5sp" />
 
                     <EditText
                         android:id="@+id/etAuthPassword"
                         android:layout_width="match_parent"
-                        android:layout_height="48dp"
-                        android:layout_marginTop="4dp"
+                        android:layout_height="43dp"
+                        android:layout_marginTop="3dp"
                         android:background="@drawable/bg_m3_input_flat"
                         android:hint="Минимум 8 символов"
                         android:inputType="textPassword"
-                        android:paddingStart="16dp"
-                        android:paddingEnd="16dp"
+                        android:paddingStart="14dp"
+                        android:paddingEnd="14dp"
                         android:singleLine="true"
                         android:textColor="#F8FAFC"
                         android:textColorHint="#64748B"
-                        android:textSize="14.5sp" />
+                        android:textSize="14sp" />
 
                     <!-- Register-only extra fields -->
                     <LinearLayout
@@ -219,54 +225,54 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
+                            android:layout_marginTop="8dp"
                             android:text="Повторите пароль"
                             android:textColor="#94A3B8"
-                            android:textSize="12sp" />
+                            android:textSize="11.5sp" />
 
                         <EditText
                             android:id="@+id/etAuthConfirmPassword"
                             android:layout_width="match_parent"
-                            android:layout_height="48dp"
-                            android:layout_marginTop="4dp"
+                            android:layout_height="43dp"
+                            android:layout_marginTop="3dp"
                             android:background="@drawable/bg_m3_input_flat"
                             android:hint="Повторите пароль"
                             android:inputType="textPassword"
-                            android:paddingStart="16dp"
-                            android:paddingEnd="16dp"
+                            android:paddingStart="14dp"
+                            android:paddingEnd="14dp"
                             android:singleLine="true"
                             android:textColor="#F8FAFC"
                             android:textColorHint="#64748B"
-                            android:textSize="14.5sp" />
+                            android:textSize="14sp" />
 
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
+                            android:layout_marginTop="8dp"
                             android:text="Реферальный код друга (необязательно)"
                             android:textColor="#94A3B8"
-                            android:textSize="12sp" />
+                            android:textSize="11.5sp" />
 
                         <EditText
                             android:id="@+id/etAuthReferralCode"
                             android:layout_width="match_parent"
-                            android:layout_height="48dp"
-                            android:layout_marginTop="4dp"
+                            android:layout_height="43dp"
+                            android:layout_marginTop="3dp"
                             android:background="@drawable/bg_m3_input_flat"
                             android:hint="Например: k7m9p2x4q"
                             android:inputType="text"
-                            android:paddingStart="16dp"
-                            android:paddingEnd="16dp"
+                            android:paddingStart="14dp"
+                            android:paddingEnd="14dp"
                             android:singleLine="true"
                             android:textColor="#34D399"
                             android:textColorHint="#64748B"
-                            android:textSize="14sp" />
+                            android:textSize="13.5sp" />
 
                         <!-- Checkbox 1: Privacy Policy (Required) -->
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="16dp"
+                            android:layout_marginTop="10dp"
                             android:gravity="center_vertical"
                             android:orientation="horizontal">
 
@@ -285,17 +291,17 @@
                                 android:layout_weight="1"
                                 android:clickable="true"
                                 android:focusable="true"
-                                android:lineSpacingExtra="2dp"
+                                android:lineSpacingExtra="1dp"
                                 android:text="Принимаю политику конфиденциальности"
                                 android:textColor="#CBD5E1"
-                                android:textSize="12.5sp" />
+                                android:textSize="12sp" />
                         </LinearLayout>
 
                         <!-- Checkbox 2: Marketing Consent -->
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
+                            android:layout_marginTop="6dp"
                             android:gravity="center_vertical"
                             android:orientation="horizontal">
 
@@ -304,7 +310,7 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:button="@drawable/ic_checkbox_brand_selector"
-                                android:checked="false" />
+                                android:checked="true" />
 
                             <TextView
                                 android:id="@+id/tvRegMarketingLabel"
@@ -314,23 +320,23 @@
                                 android:layout_weight="1"
                                 android:text="Разрешаю получать рекламную рассылку"
                                 android:textColor="#CBD5E1"
-                                android:textSize="12.5sp" />
+                                android:textSize="12sp" />
                         </LinearLayout>
 
                         <TextView
                             android:id="@+id/tvRegSpamHint"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
+                            android:layout_marginTop="8dp"
                             android:background="@drawable/bg_m3_input_flat"
-                            android:lineSpacingExtra="2dp"
+                            android:lineSpacingExtra="1dp"
                             android:paddingStart="12dp"
-                            android:paddingTop="10dp"
+                            android:paddingTop="7dp"
                             android:paddingEnd="12dp"
-                            android:paddingBottom="10dp"
-                            android:text="📩 Письмо с подтверждением может попасть в папку «Спам» — пожалуйста, проверьте её."
+                            android:paddingBottom="7dp"
+                            android:text="📩 Письмо с подтверждением может попасть в папку «Спам» — проверьте её."
                             android:textColor="#94A3B8"
-                            android:textSize="12sp" />
+                            android:textSize="11.5sp" />
                     </LinearLayout>
 
                     <TextView
@@ -338,18 +344,18 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_gravity="end"
-                        android:layout_marginTop="12dp"
+                        android:layout_marginTop="10dp"
                         android:clickable="true"
                         android:focusable="true"
                         android:text="Забыли пароль?"
                         android:textColor="#94A3B8"
-                        android:textSize="12.5sp" />
+                        android:textSize="12sp" />
 
                     <FrameLayout
                         android:id="@+id/btnAuthPrimarySubmit"
                         android:layout_width="match_parent"
-                        android:layout_height="48dp"
-                        android:layout_marginTop="16dp"
+                        android:layout_height="44dp"
+                        android:layout_marginTop="12dp"
                         android:background="@drawable/bg_btn_emerald_gradient"
                         android:clickable="true"
                         android:focusable="true">

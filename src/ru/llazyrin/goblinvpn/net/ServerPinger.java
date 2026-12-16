@@ -112,10 +112,10 @@ public class ServerPinger {
 
     // Shared pool for Libv2ray sub-probes inside measureRealProxyDelay.
     // SynchronousQueue avoids queue starvation; AbortPolicy + activeSubProbes cap prevents caller blocking behind hung Go probes.
-    private static final int MAX_CONCURRENT_SUB_PROBES = 48;
+    private static final int MAX_CONCURRENT_SUB_PROBES = 96;
     private static final AtomicInteger activeSubProbes = new AtomicInteger(0);
     private static final ThreadPoolExecutor probeSubPool = new ThreadPoolExecutor(
-            10, 64, 25L, TimeUnit.SECONDS,
+            12, 128, 25L, TimeUnit.SECONDS,
             new SynchronousQueue<Runnable>(),
             new ThreadFactory() {
                 private final AtomicInteger count = new AtomicInteger(0);
@@ -679,18 +679,18 @@ public class ServerPinger {
                         && activeSubProbes.get() <= (MAX_CONCURRENT_SUB_PROBES - 6)) {
                     res = runDualLibv2rayRace(configJson, server.getHost(), probeWaitMs, cancelFlag);
                 } else {
-                    long primaryWaitMs = Math.max(400L, (probeWaitMs * 55L) / 100L);
+                    long primaryWaitMs = Math.max(600L, (probeWaitMs * 70L) / 100L);
                     if (primaryWaitMs > probeWaitMs) primaryWaitMs = probeWaitMs;
-                    int primaryDelay = runSingleLibv2rayProbe(configJson, HTTP_204_CLOUDFLARE, server.getHost(), primaryWaitMs, cancelFlag);
+                    int primaryDelay = runSingleLibv2rayProbe(configJson, HTTP_204_GSTATIC, server.getHost(), primaryWaitMs, cancelFlag);
                     res = primaryDelay;
-                    if (res <= 0) {
+                    if (res <= 0 && activeSubProbes.get() < (MAX_CONCURRENT_SUB_PROBES / 2)) {
                         if (cancelFlag != null && cancelFlag.get()) {
                             return -1;
                         }
                         long elapsedNowMs = (System.nanoTime() / 1_000_000L) - startMs;
                         long remainingMs = overallBudgetMs - elapsedNowMs;
-                        if (remainingMs >= 350L) {
-                            res = runSingleLibv2rayProbe(configJson, HTTP_204_GSTATIC, server.getHost(), remainingMs, cancelFlag);
+                        if (remainingMs >= 650L) {
+                            res = runSingleLibv2rayProbe(configJson, HTTP_204_CLOUDFLARE, server.getHost(), remainingMs, cancelFlag);
                         }
                     }
                 }
@@ -818,6 +818,18 @@ public class ServerPinger {
     private static int runSingleLibv2rayProbe(final String configJson, final String targetUrl, final String host, long waitMs, final AtomicBoolean cancelFlag) {
         if (cancelFlag != null && cancelFlag.get()) {
             return -1;
+        }
+        long waitPoolUntil = SystemClock.elapsedRealtime() + 350L;
+        while (activeSubProbes.get() >= MAX_CONCURRENT_SUB_PROBES && SystemClock.elapsedRealtime() < waitPoolUntil) {
+            if (cancelFlag != null && cancelFlag.get()) {
+                return -1;
+            }
+            try {
+                Thread.sleep(50L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return -1;
+            }
         }
         if (activeSubProbes.get() >= MAX_CONCURRENT_SUB_PROBES) {
             AppLogger.d(TAG, "runSingleLibv2rayProbe skipped: sub-probe pool saturated (" + activeSubProbes.get() + ")");

@@ -36,6 +36,9 @@ public class StarfieldView extends View {
     private static final int COUNT_LAYER_MID = 30;
     private static final int COUNT_LAYER_NEAR = 16;
     private static final int STAR_COUNT = COUNT_LAYER_FAR + COUNT_LAYER_MID + COUNT_LAYER_NEAR;
+    private static final int ZOOM_STAR_COUNT = 78;
+    private static final float ZOOM_Z_MIN = 0.08f;
+    private static final float ZOOM_Z_MAX = 1.0f;
 
     // Shooting star rendering segments (tapered trail, zero allocations)
     private static final int METEOR_SEGMENTS = 10;
@@ -55,6 +58,15 @@ public class StarfieldView extends View {
     private final float[] starTwinkleSpeed = new float[STAR_COUNT];
     private final int[] starLayer = new int[STAR_COUNT];
     private final int[] starColor = new int[STAR_COUNT];
+
+    // Flat primitive 3D zoom-approach star arrays (enabled only when zoomApproachMode = true)
+    private final float[] zoomStarNx = new float[ZOOM_STAR_COUNT];
+    private final float[] zoomStarNy = new float[ZOOM_STAR_COUNT];
+    private final float[] zoomStarZ = new float[ZOOM_STAR_COUNT];
+    private final float[] zoomStarSpeedZ = new float[ZOOM_STAR_COUNT];
+    private final float[] zoomStarBaseRadius = new float[ZOOM_STAR_COUNT];
+    private final float[] zoomStarBaseAlpha = new float[ZOOM_STAR_COUNT];
+    private final int[] zoomStarColor = new int[ZOOM_STAR_COUNT];
 
     // Pre-allocated paints (reused every frame)
     private final Paint topNebulaPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -87,12 +99,14 @@ public class StarfieldView extends View {
     private PowerManager powerManager;
     private boolean activeMode = false;
     private boolean ambientMode = false;
+    private boolean zoomApproachMode = false;
     private boolean paused = false;
     private boolean attached = false;
     private boolean windowFocused = true;
     private float activeBlend = 0f; // smoothly interpolates 0f (idle) <-> 1f (connected)
     private float elapsedSec = 0f;
     private long lastFrameTimeMs = 0L;
+    private long lastFrameTimeNs = 0L;
 
     // Shooting star state (single active meteor at a time)
     private boolean meteorActive = false;
@@ -161,7 +175,7 @@ public class StarfieldView extends View {
         if (this.activeMode != active) {
             this.activeMode = active;
             if (shouldAnimate()) {
-                postInvalidateDelayed(getFrameIntervalMs());
+                scheduleNextFrame();
             } else {
                 invalidate();
             }
@@ -193,8 +207,44 @@ public class StarfieldView extends View {
         return ambientMode;
     }
 
+    /**
+     * Enables or disables looped 3D starfield zoom-approach effect (used on the Login/Register screen).
+     */
+    public void setStarfieldZoomMode(boolean enabled) {
+        if (this.zoomApproachMode != enabled) {
+            this.zoomApproachMode = enabled;
+            resetFrameClock();
+            if (shouldAnimate()) {
+                scheduleNextFrame();
+            } else {
+                invalidate();
+            }
+        }
+    }
+
+    public boolean isStarfieldZoomMode() {
+        return zoomApproachMode;
+    }
+
     private long getFrameIntervalMs() {
         return ambientMode ? FRAME_INTERVAL_AMBIENT_MS : FRAME_INTERVAL_MS;
+    }
+
+    private void resetFrameClock() {
+        lastFrameTimeMs = SystemClock.uptimeMillis();
+        lastFrameTimeNs = System.nanoTime();
+    }
+
+    private void scheduleNextFrame() {
+        if (zoomApproachMode && !ambientMode) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN) {
+                postInvalidateOnAnimation();
+            } else {
+                postInvalidateDelayed(16L);
+            }
+        } else {
+            postInvalidateDelayed(getFrameIntervalMs());
+        }
     }
 
     /**
@@ -204,8 +254,8 @@ public class StarfieldView extends View {
         if (this.paused != paused) {
             this.paused = paused;
             if (!paused && shouldAnimate()) {
-                lastFrameTimeMs = SystemClock.uptimeMillis();
-                postInvalidateDelayed(getFrameIntervalMs());
+                resetFrameClock();
+                scheduleNextFrame();
             }
         }
     }
@@ -237,9 +287,9 @@ public class StarfieldView extends View {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         attached = true;
-        lastFrameTimeMs = SystemClock.uptimeMillis();
+        resetFrameClock();
         if (shouldAnimate()) {
-            postInvalidateDelayed(getFrameIntervalMs());
+            scheduleNextFrame();
         }
     }
 
@@ -253,8 +303,8 @@ public class StarfieldView extends View {
     protected void onVisibilityChanged(View changedView, int visibility) {
         super.onVisibilityChanged(changedView, visibility);
         if (visibility == VISIBLE && shouldAnimate()) {
-            lastFrameTimeMs = SystemClock.uptimeMillis();
-            postInvalidateDelayed(getFrameIntervalMs());
+            resetFrameClock();
+            scheduleNextFrame();
         }
     }
 
@@ -262,8 +312,8 @@ public class StarfieldView extends View {
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
         if (visibility == VISIBLE && shouldAnimate()) {
-            lastFrameTimeMs = SystemClock.uptimeMillis();
-            postInvalidateDelayed(getFrameIntervalMs());
+            resetFrameClock();
+            scheduleNextFrame();
         }
     }
 
@@ -272,8 +322,8 @@ public class StarfieldView extends View {
         super.onWindowFocusChanged(hasWindowFocus);
         this.windowFocused = hasWindowFocus;
         if (hasWindowFocus && shouldAnimate()) {
-            lastFrameTimeMs = SystemClock.uptimeMillis();
-            postInvalidateDelayed(getFrameIntervalMs());
+            resetFrameClock();
+            scheduleNextFrame();
         }
     }
 
@@ -289,7 +339,7 @@ public class StarfieldView extends View {
 
         buildNebulaShaders(w, h);
         initStars(w, h);
-        lastFrameTimeMs = SystemClock.uptimeMillis();
+        resetFrameClock();
     }
 
     private void buildNebulaShaders(int w, int h) {
@@ -404,7 +454,35 @@ public class StarfieldView extends View {
             starColor[idx] = (random.nextFloat() < 0.52f) ? COLOR_STAR_SOFT_WHITE : COLOR_STAR_EMERALD;
         }
 
+        initZoomStars();
         starsInitialized = true;
+    }
+
+    private void initZoomStars() {
+        for (int i = 0; i < ZOOM_STAR_COUNT; i++) {
+            respawnZoomStar(i, true);
+        }
+    }
+
+    private void respawnZoomStar(int idx, boolean initialSpread) {
+        double angle = random.nextDouble() * Math.PI * 2.0;
+        float dist = 0.045f + random.nextFloat() * 0.48f;
+        zoomStarNx[idx] = (float) Math.cos(angle) * dist;
+        zoomStarNy[idx] = (float) Math.sin(angle) * dist;
+        zoomStarZ[idx] = initialSpread
+                ? (0.12f + random.nextFloat() * (ZOOM_Z_MAX - 0.12f))
+                : (0.86f + random.nextFloat() * (ZOOM_Z_MAX - 0.86f));
+        zoomStarSpeedZ[idx] = 0.09f + random.nextFloat() * 0.13f;
+        zoomStarBaseRadius[idx] = (0.75f + random.nextFloat() * 1.10f) * density;
+        zoomStarBaseAlpha[idx] = 0.45f + random.nextFloat() * 0.47f;
+        float tintRoll = random.nextFloat();
+        if (tintRoll < 0.50f) {
+            zoomStarColor[idx] = COLOR_STAR_SOFT_WHITE;
+        } else if (tintRoll < 0.82f) {
+            zoomStarColor[idx] = COLOR_STAR_PALE_EMERALD;
+        } else {
+            zoomStarColor[idx] = COLOR_STAR_EMERALD;
+        }
     }
 
     private void spawnMeteor() {
@@ -449,11 +527,36 @@ public class StarfieldView extends View {
             }
         }
 
+        float w = viewWidth;
+        float h = viewHeight;
+
+        if (zoomApproachMode && !ambientMode && w > 0f && h > 0f) {
+            meteorActive = false;
+            float zoomMul = 1.0f + 0.35f * activeBlend;
+            float cx = w * 0.5f;
+            float cy = h * 0.46f;
+            float fov = Math.min(w, h) * 0.85f;
+            float zoomMargin = 24f * density;
+            for (int i = 0; i < ZOOM_STAR_COUNT; i++) {
+                float nextZ = zoomStarZ[i] - zoomStarSpeedZ[i] * zoomMul * dt;
+                zoomStarZ[i] = nextZ;
+                if (nextZ <= ZOOM_Z_MIN) {
+                    respawnZoomStar(i, false);
+                    continue;
+                }
+                float scale = fov / nextZ;
+                float px = cx + zoomStarNx[i] * scale;
+                float py = cy + zoomStarNy[i] * scale;
+                if (px < -zoomMargin || px > w + zoomMargin || py < -zoomMargin || py > h + zoomMargin) {
+                    respawnZoomStar(i, false);
+                }
+            }
+            return;
+        }
+
         // Gentle speed multiplier for subtle connected warp feel (clamped & slowed in ambient mode)
         float speedMul = ambientMode ? 0.45f : (1.0f + 1.20f * activeBlend);
         float margin = 6f * density;
-        float w = viewWidth;
-        float h = viewHeight;
 
         for (int i = 0; i < STAR_COUNT; i++) {
             starX[i] += starSpeedX[i] * speedMul * dt;
@@ -504,14 +607,25 @@ public class StarfieldView extends View {
             return;
         }
 
-        // Compute frame delta safely
+        // Compute frame delta safely (sub-ms VSync nanoTime on Auth zoom screen; ms on dashboard)
         if (shouldAnimate()) {
-            long nowMs = SystemClock.uptimeMillis();
-            if (lastFrameTimeMs == 0L) {
+            float dt;
+            if (zoomApproachMode && !ambientMode) {
+                long nowNs = System.nanoTime();
+                if (lastFrameTimeNs == 0L) {
+                    lastFrameTimeNs = nowNs;
+                }
+                dt = (nowNs - lastFrameTimeNs) * 1e-9f;
+                lastFrameTimeNs = nowNs;
+                lastFrameTimeMs = SystemClock.uptimeMillis();
+            } else {
+                long nowMs = SystemClock.uptimeMillis();
+                if (lastFrameTimeMs == 0L) {
+                    lastFrameTimeMs = nowMs;
+                }
+                dt = (nowMs - lastFrameTimeMs) * 0.001f;
                 lastFrameTimeMs = nowMs;
             }
-            float dt = (nowMs - lastFrameTimeMs) * 0.001f;
-            lastFrameTimeMs = nowMs;
             if (dt > 0.05f) {
                 dt = 0.05f;
             } else if (dt < 0f) {
@@ -541,19 +655,23 @@ public class StarfieldView extends View {
         bottomNebulaPaint.setAlpha(bottomAlpha);
         canvas.drawCircle(bottomGlowCx, bottomGlowCy, bottomGlowRadius, bottomNebulaPaint);
 
-        // 3. Multi-layered parallax stars
+        // 3. On Auth screen (zoomApproachMode), draw ONLY approaching stars (no old downward sparks/meteors)
         if (starsInitialized) {
-            drawStars(canvas);
+            if (zoomApproachMode && !ambientMode) {
+                drawZoomStars(canvas);
+            } else {
+                drawStars(canvas);
+            }
         }
 
-        // 4. Occasional shooting star streak
-        if (!ambientMode && meteorActive) {
+        // 4. Occasional shooting star streak (not shown on zoom-only Auth screen)
+        if (!ambientMode && !zoomApproachMode && meteorActive) {
             drawMeteor(canvas);
         }
 
-        // Schedule next ~30fps frame only when active and visible
+        // Schedule next frame (VSync 60-120Hz on Auth zoom screen, 30fps battery mode elsewhere)
         if (shouldAnimate()) {
-            postInvalidateDelayed(getFrameIntervalMs());
+            scheduleNextFrame();
         }
     }
 
@@ -595,6 +713,61 @@ public class StarfieldView extends View {
             starPaint.setColor(color);
             starPaint.setAlpha(alpha);
             canvas.drawCircle(x, y, r, starPaint);
+        }
+    }
+
+    private void drawZoomStars(Canvas canvas) {
+        float w = viewWidth;
+        float h = viewHeight;
+        float cx = w * 0.5f;
+        float cy = h * 0.46f;
+        float fov = Math.min(w, h) * 0.85f;
+        float margin = 20f * density;
+
+        for (int i = 0; i < ZOOM_STAR_COUNT; i++) {
+            float z = zoomStarZ[i];
+            if (z <= ZOOM_Z_MIN || z > ZOOM_Z_MAX) {
+                continue;
+            }
+            float invZ = 1f / z;
+            float px = cx + zoomStarNx[i] * fov * invZ;
+            float py = cy + zoomStarNy[i] * fov * invZ;
+            if (px < -margin || px > w + margin || py < -margin || py > h + margin) {
+                continue;
+            }
+
+            // Smooth fade-in from far background and gentle fade near camera clip
+            float depthProgress = (ZOOM_Z_MAX - z) / (ZOOM_Z_MAX - ZOOM_Z_MIN);
+            float farFade = Math.min(1f, (ZOOM_Z_MAX - z) / 0.18f);
+            float nearFade = (z < 0.14f) ? Math.max(0f, (z - ZOOM_Z_MIN) / (0.14f - ZOOM_Z_MIN)) : 1f;
+            float fade = farFade * nearFade * (0.45f + 0.55f * depthProgress);
+            int alpha = clampAlpha((int) (zoomStarBaseAlpha[i] * fade * 255f));
+            if (alpha <= 2) {
+                continue;
+            }
+
+            float radius = zoomStarBaseRadius[i] * (0.45f + 1.45f * depthProgress);
+            int color = zoomStarColor[i];
+
+            if (z < 0.62f) {
+                float prevInvZ = 1f / (z + 0.022f);
+                float prevPx = cx + zoomStarNx[i] * fov * prevInvZ;
+                float prevPy = cy + zoomStarNy[i] * fov * prevInvZ;
+                starPaint.setColor(color);
+                starPaint.setAlpha(clampAlpha((int) (alpha * 0.48f)));
+                starPaint.setStrokeWidth(Math.max(0.8f * density, radius * 1.15f));
+                canvas.drawLine(px, py, prevPx, prevPy, starPaint);
+            }
+
+            if (z < 0.36f) {
+                starGlowPaint.setColor(color);
+                starGlowPaint.setAlpha(clampAlpha((int) (alpha * 0.24f)));
+                canvas.drawCircle(px, py, radius * 2.5f, starGlowPaint);
+            }
+
+            starPaint.setColor(color);
+            starPaint.setAlpha(alpha);
+            canvas.drawCircle(px, py, radius, starPaint);
         }
     }
 

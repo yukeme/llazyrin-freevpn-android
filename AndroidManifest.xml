@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="ru.llazyrin.goblinvpn"
-    android:versionCode="93"
-    android:versionName="3.1.11">
+    android:versionCode="94"
+    android:versionName="3.1.12">
 
     <uses-sdk
         android:minSdkVersion="21"
@@ -38,11 +38,20 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="llazyrinvpn"
+                    android:host="payment-return" />
             </intent-filter>
         </activity>
 

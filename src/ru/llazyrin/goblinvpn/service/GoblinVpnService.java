@@ -1027,6 +1027,7 @@ public class GoblinVpnService extends VpnService {
                             waveSelecting = false;
                             final CountDownLatch wifiLatch = new CountDownLatch(1);
                             final VpnServer[] wifiWinner = new VpnServer[1];
+                            final AtomicBoolean wifiRaceCancel = new AtomicBoolean(false);
                             AutoSwitchEngine.getInstance(GoblinVpnService.this).selectWifiServerFast(
                                     new AutoSwitchEngine.ServerSelectCallback() {
                                         @Override
@@ -1034,21 +1035,28 @@ public class GoblinVpnService extends VpnService {
                                             wifiWinner[0] = selected;
                                             wifiLatch.countDown();
                                         }
-                                    }
+                                    },
+                                    wifiRaceCancel
                             );
                             try {
                                 long wifiWaitStart = SystemClock.elapsedRealtime();
-                                while (wifiLatch.getCount() > 0
-                                        && !currentWaveCancel.get()
-                                        && isRunning
-                                        && activeSessionId.get() == session
-                                        && !isExplicitUserDisconnect) {
-                                    if (SystemClock.elapsedRealtime() - wifiWaitStart > 3000L) {
+                                while (wifiLatch.getCount() > 0) {
+                                    if (currentWaveCancel.get()
+                                            || !isRunning
+                                            || activeSessionId.get() != session
+                                            || isExplicitUserDisconnect) {
+                                        wifiRaceCancel.set(true);
+                                        break;
+                                    }
+                                    if (SystemClock.elapsedRealtime() - wifiWaitStart > 6500L) {
+                                        wifiRaceCancel.set(true);
                                         break;
                                     }
                                     wifiLatch.await(35, TimeUnit.MILLISECONDS);
                                 }
-                            } catch (InterruptedException ignored) {}
+                            } catch (InterruptedException ignored) {
+                                wifiRaceCancel.set(true);
+                            }
                             targetNode = wifiWinner[0];
                             if (targetNode == null && !currentWaveCancel.get() && activeSessionId.get() == session && isRunning && !isExplicitUserDisconnect) {
                                 targetNode = AutoSwitchEngine.getInstance(GoblinVpnService.this).selectFallbackNonCellularServer();
@@ -1165,7 +1173,7 @@ public class GoblinVpnService extends VpnService {
                     final boolean isWarmStartDirect = !needWaveResolution && speculativeWarmStart;
                     final long watchdogDeadlineMs = isCellular
                             ? (isWarmStartDirect ? 2800L : 6500L)
-                            : (isWarmStartDirect ? 2200L : 2600L);
+                            : (isWarmStartDirect ? 4000L : 4500L);
 
                     AppLogger.i(TAG, "Starting Initial Handshake Watchdog (" + watchdogDeadlineMs + "ms deadline, cellular="
                             + isCellular + ", warmStart=" + isWarmStartDirect + ") on node " + (activeTarget != null ? activeTarget.getDisplayName() + " [" + activeTarget.getHost() + ":" + activeTarget.getPort()
@@ -1182,7 +1190,7 @@ public class GoblinVpnService extends VpnService {
                             @Override
                             public void run() {
                                 int tcpRtt = ServerPinger.pingSocketDirectFastWithRtt(
-                                        activeTarget.getHost(), activeTarget.getPort(), isCellular ? 900 : 650);
+                                        activeTarget.getHost(), activeTarget.getPort(), isCellular ? 900 : 1400);
                                 if (tcpRtt <= 0 && !probeConfirmed.get() && isRunning && activeSessionId.get() == session) {
                                     AppLogger.w(TAG, "⚡ [WarmStart Parallel Check] TCP unreachable for "
                                             + activeTarget.getHost() + ":" + activeTarget.getPort()
@@ -1202,7 +1210,7 @@ public class GoblinVpnService extends VpnService {
                             ServerPinger.HTTP_204_CLOUDFLARE
                     };
                     final String[] targets = isCellular ? cellularTargets : wifiTargets;
-                    final int initialWarmupMs = isCellular ? 80 : 35;
+                    final int initialWarmupMs = isCellular ? 80 : 150;
                     final int retrySpacingMs = isCellular ? 300 : 150;
                     final int pollIntervalMs = isCellular ? 50 : 35;
                     final long minRemainingProbeMs = isCellular ? 450L : 250L;

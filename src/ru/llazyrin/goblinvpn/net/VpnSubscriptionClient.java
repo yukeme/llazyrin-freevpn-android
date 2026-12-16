@@ -15,7 +15,10 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -23,10 +26,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLHandshakeException;
+
 import ru.llazyrin.goblinvpn.model.VpnServer;
 import ru.llazyrin.goblinvpn.nodes.NodeId;
 import ru.llazyrin.goblinvpn.nodes.NodeRegistry;
 import ru.llazyrin.goblinvpn.nodes.config.CascadeConfigFailoverNode;
+import ru.llazyrin.goblinvpn.nodes.config.CascadeSource;
 import ru.llazyrin.goblinvpn.security.GoblinSecurityVault;
 
 /**
@@ -64,18 +71,28 @@ public class VpnSubscriptionClient {
         return fallbackCascadeNode;
     }
 
-    // Primary subscription URL
+    // Primary subscription URLs
     public static final String PRIMARY_SUB_URL = "https://vpn.llazyrin.ru/sub";
+    public static final String CDN_SUB_URL = CascadeConfigFailoverNode.CDN_SUB_URL;
+    private static final Set<String> ruPrimaryServerKeys = ConcurrentHashMap.newKeySet();
 
-    // Rich pool of open-source subscription URLs
+    public static boolean isFromRuPrimarySub(String serverKey) {
+        if (serverKey == null || serverKey.trim().isEmpty()) {
+            return false;
+        }
+        return ruPrimaryServerKeys.contains(serverKey.trim().toLowerCase(Locale.ROOT));
+    }
+
+    // Rich pool of open-source subscription URLs (dead 404 sources removed)
     public static final String[] OPEN_SOURCE_SUBSCRIPTION_URLS = new String[] {
-        "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/vless",
-        "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/Sub1.txt",
-        "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/Sub2.txt",
+        // Dead HTTP 404 sources removed:
+        // "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/vless",
+        // "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/Sub1.txt",
+        // "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/Sub2.txt",
         "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
-        "https://raw.githubusercontent.com/freefq/free/master/v2",
-        "https://raw.githubusercontent.com/mfuu/v2ray/master/v2ray",
-        "https://raw.githubusercontent.com/aiboboxx/v2rayfree/main/v2",
+        // "https://raw.githubusercontent.com/freefq/free/master/v2",
+        // "https://raw.githubusercontent.com/mfuu/v2ray/master/v2ray",
+        // "https://raw.githubusercontent.com/aiboboxx/v2rayfree/main/v2",
         // Resilient high-yield open-source mirrors and aggregators
         "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub1.txt",
         "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub2.txt",
@@ -166,56 +183,131 @@ public class VpnSubscriptionClient {
      * 6. Normalizes country names and flag emojis.
      */
     public static List<VpnServer> fetchServersSync(boolean forceOpenSource) throws Exception {
-        List<VpnServer> collectedServers = new ArrayList<>();
+        List<VpnServer> firstPartyServers = new ArrayList<>();
+        List<VpnServer> githubFallbackServers = new ArrayList<>();
 
-        if (NodeRegistry.isNodeEnabled(NodeId.CASCADE_CONFIG_FAILOVER)) {
-            CascadeConfigFailoverNode cascade = getCascadeFailoverNode();
-            CascadeConfigFailoverNode.CascadeResult result = cascade.fetchCascade(
-                    cascade.buildDefaultSubscriptionSources(),
-                    new CascadeConfigFailoverNode.ContentValidator() {
-                        @Override
-                        public boolean isValid(String body) {
-                            return !parseSubscriptionContent(body).isEmpty();
+        // Always fetch primary first-party sources in parallel:
+        // 1) vpn.llazyrin.ru/sub (proven Wi-Fi pool)
+        // 2) CascadeConfigFailoverNode (CDN /api/app/servers?raw=1 -> vpn.llazyrin.ru -> origin -> backup -> GitHub)
+        //    or direct CDN_SUB_URL when CASCADE_CONFIG_FAILOVER is disabled.
+        final List<VpnServer> ruServers = new ArrayList<>();
+        final List<VpnServer> secondaryFirstParty = new ArrayList<>();
+        final List<VpnServer> secondaryGithub = new ArrayList<>();
+        final CountDownLatch primaryLatch = new CountDownLatch(2);
+        ExecutorService fetchPool = Executors.newFixedThreadPool(2);
+
+        fetchPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Log.i(TAG, "Fetching from primary RU sub URL: " + PRIMARY_SUB_URL);
+                    String ruBody = downloadSubscription(PRIMARY_SUB_URL, FETCH_TIMEOUT_MS);
+                    if (ruBody != null && !ruBody.trim().isEmpty()) {
+                        List<VpnServer> parsed = parseSubscriptionContent(ruBody);
+                        if (!parsed.isEmpty()) {
+                            for (VpnServer s : parsed) {
+                                if (s != null && s.getServerKey() != null) {
+                                    ruPrimaryServerKeys.add(s.getServerKey().toLowerCase(Locale.ROOT));
+                                }
+                            }
+                            synchronized (ruServers) {
+                                ruServers.addAll(parsed);
+                            }
+                            Log.i(TAG, "Primary RU sub yielded " + parsed.size() + " Reality configs");
                         }
                     }
-            );
-            if (result != null && result.body != null) {
-                collectedServers.addAll(parseSubscriptionContent(result.body));
-                Log.i(TAG, "Cascade failover [" + result.source.getTier() + "] yielded "
-                        + collectedServers.size() + " Reality configs");
+                } catch (Throwable t) {
+                    Log.w(TAG, "Primary RU sub fetch failed: " + t.getMessage());
+                } finally {
+                    primaryLatch.countDown();
+                }
             }
-            if (collectedServers.isEmpty()) {
-                Log.w(TAG, "Cascade failover exhausted all tiers, using builtin fallback servers");
-                return getBuiltinFallbackServers();
+        });
+
+        fetchPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (NodeRegistry.isNodeEnabled(NodeId.CASCADE_CONFIG_FAILOVER)) {
+                        CascadeConfigFailoverNode cascade = getCascadeFailoverNode();
+                        CascadeConfigFailoverNode.CascadeResult result = cascade.fetchCascade(
+                                cascade.buildDefaultSubscriptionSources(),
+                                new CascadeConfigFailoverNode.ContentValidator() {
+                                    @Override
+                                    public boolean isValid(String body) {
+                                        return !parseSubscriptionContent(body).isEmpty();
+                                    }
+                                }
+                        );
+                        if (result != null && result.body != null) {
+                            List<VpnServer> parsed = parseSubscriptionContent(result.body);
+                            if (result.source != null && PRIMARY_SUB_URL.equalsIgnoreCase(result.source.getUrl())) {
+                                for (VpnServer s : parsed) {
+                                    if (s != null && s.getServerKey() != null) {
+                                        ruPrimaryServerKeys.add(s.getServerKey().toLowerCase(Locale.ROOT));
+                                    }
+                                }
+                            }
+                            if (result.source != null && result.source.getTier() == CascadeSource.Tier.GITHUB) {
+                                synchronized (secondaryGithub) {
+                                    secondaryGithub.addAll(parsed);
+                                }
+                            } else {
+                                synchronized (secondaryFirstParty) {
+                                    secondaryFirstParty.addAll(parsed);
+                                }
+                            }
+                            Log.i(TAG, "Cascade failover [" + (result.source != null ? result.source.getTier() : "?") + "] yielded "
+                                    + parsed.size() + " Reality configs");
+                        }
+                    } else {
+                        String cdnBody = downloadSubscription(CDN_SUB_URL, FETCH_TIMEOUT_MS);
+                        if (cdnBody == null || cdnBody.trim().isEmpty()) {
+                            cdnBody = downloadSubscription(CascadeConfigFailoverNode.PRIMARY_DOMAIN_SUB_URL, FETCH_TIMEOUT_MS);
+                        }
+                        if (cdnBody == null || cdnBody.trim().isEmpty()) {
+                            String vaultPrimary = getPrimaryUrl();
+                            if (vaultPrimary != null && !vaultPrimary.equals(PRIMARY_SUB_URL)) {
+                                Log.w(TAG, "Trying vault primary sub URL: " + vaultPrimary);
+                                cdnBody = downloadSubscription(vaultPrimary, FETCH_TIMEOUT_MS);
+                            }
+                        }
+                        if (cdnBody != null && !cdnBody.trim().isEmpty()) {
+                            List<VpnServer> parsed = parseSubscriptionContent(cdnBody);
+                            synchronized (secondaryFirstParty) {
+                                secondaryFirstParty.addAll(parsed);
+                            }
+                            Log.i(TAG, "CDN/primary endpoint yielded " + parsed.size() + " Reality configs");
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "Cascade/CDN fetch failed: " + t.getMessage());
+                } finally {
+                    primaryLatch.countDown();
+                }
             }
-            List<VpnServer> cleanCascadeList = deduplicateServers(collectedServers);
-            if (cleanCascadeList.isEmpty()) {
-                Log.w(TAG, "No valid servers after cascade deduplication, using builtin fallback servers");
-                return getBuiltinFallbackServers();
-            }
-            return cleanCascadeList;
+        });
+
+        try {
+            primaryLatch.await(FETCH_TIMEOUT_MS + 1200L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        } finally {
+            fetchPool.shutdownNow();
         }
 
-        // Legacy fallback path when CASCADE_CONFIG_FAILOVER is disabled in NodeRegistry
-        // 1. First fetch from primary subscription URL (https://vpn.llazyrin.ru/sub)
-        Log.i(TAG, "Fetching from primary sub URL: " + PRIMARY_SUB_URL);
-        String primaryBody = downloadSubscription(PRIMARY_SUB_URL, FETCH_TIMEOUT_MS);
-        if (primaryBody == null || primaryBody.trim().isEmpty()) {
-            String vaultPrimary = getPrimaryUrl();
-            if (vaultPrimary != null && !vaultPrimary.equals(PRIMARY_SUB_URL)) {
-                Log.w(TAG, "Trying vault primary sub URL: " + vaultPrimary);
-                primaryBody = downloadSubscription(vaultPrimary, FETCH_TIMEOUT_MS);
-            }
+        synchronized (ruServers) {
+            firstPartyServers.addAll(ruServers);
+        }
+        synchronized (secondaryFirstParty) {
+            firstPartyServers.addAll(secondaryFirstParty);
+        }
+        synchronized (secondaryGithub) {
+            githubFallbackServers.addAll(secondaryGithub);
         }
 
-        if (primaryBody != null && !primaryBody.trim().isEmpty()) {
-            List<VpnServer> primaryServers = parseSubscriptionContent(primaryBody);
-            collectedServers.addAll(primaryServers);
-            Log.i(TAG, "Primary endpoint yielded " + primaryServers.size() + " Reality configs");
-        }
-
-        // Try vault mirrors in parallel if primary endpoint was completely empty
-        if (collectedServers.isEmpty()) {
+        // Try vault GitHub mirrors only if all primary first-party sources were empty and Cascade didn't already supply GitHub fallback
+        if (firstPartyServers.isEmpty() && githubFallbackServers.isEmpty()) {
             String[] mirrors = GoblinSecurityVault.getMirrorEndpoints();
             if (mirrors != null && mirrors.length > 0) {
                 final String[] mirrorBodies = new String[mirrors.length];
@@ -246,27 +338,34 @@ public class VpnSubscriptionClient {
                 for (String mirrorBody : mirrorBodies) {
                     if (mirrorBody != null && !mirrorBody.trim().isEmpty()) {
                         List<VpnServer> mirrorServers = parseSubscriptionContent(mirrorBody);
-                        collectedServers.addAll(mirrorServers);
-                        if (!collectedServers.isEmpty()) break;
+                        githubFallbackServers.addAll(mirrorServers);
+                        if (!githubFallbackServers.isEmpty()) break;
                     }
                 }
             }
         }
 
-        // 2. Fallback to builtin vault emergency seeds if all remote sources returned empty
+        List<VpnServer> collectedServers = new ArrayList<>(firstPartyServers.size() + githubFallbackServers.size());
+        collectedServers.addAll(firstPartyServers);
+        if (firstPartyServers.isEmpty()) {
+            collectedServers.addAll(githubFallbackServers);
+        }
+
+        // Fallback to builtin vault emergency seeds if all remote sources returned empty
         if (collectedServers.isEmpty()) {
             Log.w(TAG, "Primary and mirror endpoints empty, using builtin fallback servers");
             return getBuiltinFallbackServers();
         }
 
-        // 4. Strictly deduplicate by IP / Host (1 entry per unique IP, no duplicates)
+        // Strictly deduplicate by IP / Host (1 entry per unique IP, no duplicates)
         List<VpnServer> cleanList = deduplicateServers(collectedServers);
         if (cleanList.isEmpty()) {
             Log.w(TAG, "No valid servers after deduplication, using builtin fallback servers");
             return getBuiltinFallbackServers();
         }
 
-        Log.i(TAG, "Successfully aggregated and deduplicated: " + cleanList.size() + " unique servers");
+        Log.i(TAG, "Successfully aggregated and deduplicated: " + cleanList.size()
+                + " unique servers (firstPartyRaw=" + firstPartyServers.size() + ")");
         return cleanList;
     }
 
@@ -349,8 +448,18 @@ public class VpnSubscriptionClient {
         return downloadSubscription(targetUrl, FETCH_TIMEOUT_MS);
     }
 
+    private static boolean isTrustedSubscriptionHost(String host) {
+        if (host == null) return false;
+        String lower = host.toLowerCase(Locale.ROOT);
+        return "llazyrin.online".equals(lower)
+                || "cdn.llazyrin.online".equals(lower)
+                || "vpn.llazyrin.ru".equals(lower)
+                || "raw.githubusercontent.com".equals(lower)
+                || "objects.githubusercontent.com".equals(lower);
+    }
+
     /**
-     * Downloads subscription with redirect following and custom timeout.
+     * Downloads subscription with hardened redirect following (HTTPS-only, pinned TLS on llazyrin.online).
      */
     public static String downloadSubscription(String targetUrl, int timeoutMs) {
         int effTimeout = timeoutMs > 0 ? timeoutMs : FETCH_TIMEOUT_MS;
@@ -360,24 +469,56 @@ public class VpnSubscriptionClient {
         while (redirects < 4) {
             try {
                 URL url = new URL(currentUrl);
+                if (!"https".equalsIgnoreCase(url.getProtocol())) {
+                    Log.w(TAG, "Rejected non-HTTPS subscription URL: " + currentUrl);
+                    return null;
+                }
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(effTimeout);
                 conn.setReadTimeout(effTimeout);
                 conn.setRequestProperty("User-Agent", "v2rayNG/1.8.5 (Linux; Android)");
                 conn.setRequestProperty("Accept", "*/*");
-                conn.setInstanceFollowRedirects(true);
+                conn.setInstanceFollowRedirects(false);
+
+                if (conn instanceof HttpsURLConnection) {
+                    HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+                    httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
+                    String host = url.getHost();
+                    if ("llazyrin.online".equalsIgnoreCase(host)) {
+                        try {
+                            httpsConn.setSSLSocketFactory(AppUpdateManager.getPinnedSSLSocketFactory());
+                        } catch (Exception pinEx) {
+                            throw new SSLHandshakeException("Pinned TLS init failed for " + host + ": " + pinEx.getMessage());
+                        }
+                    } else {
+                        try {
+                            httpsConn.setSSLSocketFactory(AppUpdateManager.getProtectedSystemSSLSocketFactory());
+                        } catch (Exception ignored) {}
+                    }
+                }
 
                 int code = conn.getResponseCode();
                 if (code == HttpURLConnection.HTTP_MOVED_PERM || code == HttpURLConnection.HTTP_MOVED_TEMP
-                        || code == 307 || code == 308) {
+                        || code == HttpURLConnection.HTTP_SEE_OTHER || code == 307 || code == 308) {
                     String newUrl = conn.getHeaderField("Location");
-                    if (newUrl != null && !newUrl.isEmpty()) {
-                        currentUrl = newUrl;
-                        redirects++;
-                        conn.disconnect();
-                        continue;
+                    if (newUrl == null || newUrl.trim().isEmpty()) {
+                        return null;
                     }
+                    URL resolved = new URL(url, newUrl.trim());
+                    if (!"https".equalsIgnoreCase(resolved.getProtocol())) {
+                        Log.w(TAG, "Rejected HTTPS->HTTP redirect downgrade: " + resolved);
+                        return null;
+                    }
+                    String curHost = url.getHost() != null ? url.getHost().toLowerCase(Locale.ROOT) : "";
+                    String nextHost = resolved.getHost() != null ? resolved.getHost().toLowerCase(Locale.ROOT) : "";
+                    if (!curHost.equals(nextHost) && !isTrustedSubscriptionHost(nextHost)) {
+                        Log.w(TAG, "Rejected untrusted subscription redirect host: " + nextHost);
+                        return null;
+                    }
+                    currentUrl = resolved.toString();
+                    redirects++;
+                    continue;
                 }
 
                 if (code != HttpURLConnection.HTTP_OK) {

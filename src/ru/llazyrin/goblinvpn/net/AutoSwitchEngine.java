@@ -508,25 +508,50 @@ public class AutoSwitchEngine {
         sessionHandshakeFailedKeys.clear();
         sessionWaveFailedKeys.clear();
         recentSwitchedServerKeys.clear();
-        if ((SystemClock.elapsedRealtime() - verifiedQueueTimestampMs) > STANDBY_FRESHNESS_TTL_MS) {
+        long now = SystemClock.elapsedRealtime();
+        if ((now - verifiedQueueTimestampMs) > STANDBY_FRESHNESS_TTL_MS) {
             verifiedCellularQueue.clear();
         }
-        long now = SystemClock.elapsedRealtime();
-        java.util.Iterator<Map.Entry<String, Long>> it = failedServerCooldowns.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<String, Long> entry = it.next();
-            long rem = entry.getValue() - now;
-            if (rem <= 0L) {
-                it.remove();
-                serverFailureCounts.remove(entry.getKey());
-            } else {
-                entry.setValue(now + Math.max(15_000L, rem / 2L));
-            }
+        if ((now - verifiedWifiQueueTimestampMs) > STANDBY_FRESHNESS_TTL_MS) {
+            verifiedWifiQueue.clear();
         }
-        try {
-            ServerPenaltyManager.getInstance(appContext).pruneExpiredAndDecay();
-        } catch (Throwable ignored) {}
-        AppLogger.i(TAG, "⚡ User initiated connect: reset failover counters/queue and pruned expired penalties.");
+        if ((now - standbyPoolTimestampMs) > STANDBY_FRESHNESS_TTL_MS) {
+            standbyPool.clear();
+        }
+        boolean isCellular = WhitelistPoolManager.isRunningOnCellular(appContext);
+        if (!isCellular) {
+            failedServerCooldowns.clear();
+            serverFailureCounts.clear();
+            try {
+                ServerPenaltyManager.getInstance(appContext).resetAll();
+            } catch (Throwable ignored) {}
+        } else {
+            WhitelistPoolManager wpm = WhitelistPoolManager.getInstance(appContext);
+            java.util.Iterator<Map.Entry<String, Long>> it = failedServerCooldowns.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, Long> entry = it.next();
+                String key = entry.getKey();
+                String hostOnly = key;
+                int colonIdx = key.lastIndexOf(':');
+                if (colonIdx > 0) {
+                    hostOnly = key.substring(0, colonIdx);
+                }
+                long rem = entry.getValue() - now;
+                if (rem <= 0L || !wpm.isWhitelistedForMobile(hostOnly)) {
+                    it.remove();
+                    serverFailureCounts.remove(key);
+                    try {
+                        ServerPenaltyManager.getInstance(appContext).clearServerPenalty(key);
+                    } catch (Throwable ignored) {}
+                } else {
+                    entry.setValue(now + Math.max(15_000L, rem / 2L));
+                }
+            }
+            try {
+                ServerPenaltyManager.getInstance(appContext).pruneExpiredAndDecay();
+            } catch (Throwable ignored) {}
+        }
+        AppLogger.i(TAG, "⚡ User initiated connect: reset failover counters/queue and cleared stale penalties (cellular=" + isCellular + ").");
     }
 
     /**
@@ -644,8 +669,27 @@ public class AutoSwitchEngine {
         }
     }
 
+    private void refreshWifiSubscriptionCandidatesAsync() {
+        long nowMs = SystemClock.elapsedRealtime();
+        if (lastWifiSubAttemptMs != 0L && (nowMs - lastWifiSubAttemptMs) <= 30_000L) {
+            return;
+        }
+        scheduler.execute(new Runnable() {
+            @Override
+            public void run() {
+                refreshWifiSubscriptionCandidatesIfNeeded();
+            }
+        });
+    }
+
     private List<VpnServer> assembleWifiCandidateOrder(boolean includeMobileFallbackTail) {
-        refreshWifiSubscriptionCandidatesIfNeeded();
+        return assembleWifiCandidateOrder(includeMobileFallbackTail, true);
+    }
+
+    private List<VpnServer> assembleWifiCandidateOrder(boolean includeMobileFallbackTail, boolean allowBlockingRefresh) {
+        if (allowBlockingRefresh) {
+            refreshWifiSubscriptionCandidatesIfNeeded();
+        }
 
         List<VpnServer> allRaw = new ArrayList<>();
         Set<String> seen = new HashSet<>();
@@ -721,15 +765,52 @@ public class AutoSwitchEngine {
         return diversified;
     }
 
+    private static boolean isPreferredWifiNode(VpnServer s, MobileProvenConfigStorage provenStorage) {
+        if (s == null || isCloudflareTrap(s)) {
+            return false;
+        }
+        String key = s.getServerKey();
+        if (VpnSubscriptionClient.isFromRuPrimarySub(key)) {
+            return true;
+        }
+        return provenStorage != null && provenStorage.isProvenWifi(key);
+    }
+
+    private static VpnServer pickBestWifiFallback(List<VpnServer> list, MobileProvenConfigStorage provenStorage) {
+        if (list == null || list.isEmpty()) {
+            return null;
+        }
+        for (VpnServer s : list) {
+            if (isPreferredWifiNode(s, provenStorage)) {
+                return s;
+            }
+        }
+        for (VpnServer s : list) {
+            if (s != null && !isCloudflareTrap(s)) {
+                return s;
+            }
+        }
+        return list.get(0);
+    }
+
     /**
      * Nearly instant Wi-Fi fast race:
      * 1) Returns a fresh pre-warmed node from verifiedWifiQueue immediately (0ms) if available.
-     * 2) Otherwise races top 24 Wi-Fi candidates with TCP preflight (450ms) -> top 6 TCP-alive
-     *    through Xray HTTP 204 benchmarkBatchSync (1200ms, skipTcpPreflight=true).
+     * 2) Otherwise races top 48 Wi-Fi candidates with TCP preflight (950ms) -> top 8 TCP-alive
+     *    (prioritizing vpn.llazyrin.ru / Proven / non-Cloudflare-trap nodes) through Xray HTTP 204
+     *    benchmarkBatchSync (2400ms, skipTcpPreflight=true), with optional cancelToken abort.
      * 3) Queues #2/#3 survivors into verifiedWifiQueue + standbyPool and returns winner via callback.
      */
     public void selectWifiServerFast(final ServerSelectCallback callback) {
+        selectWifiServerFast(callback, null);
+    }
+
+    public void selectWifiServerFast(final ServerSelectCallback callback, final AtomicBoolean cancelToken) {
         if (callback == null) return;
+        if ((cancelToken != null && cancelToken.get()) || GoblinVpnService.isExplicitUserDisconnect) {
+            callback.onServerSelected(null);
+            return;
+        }
         VpnServer cached = popVerifiedWifiServer();
         if (cached != null) {
             callback.onServerSelected(cached);
@@ -740,37 +821,80 @@ public class AutoSwitchEngine {
             public void run() {
                 VpnServer winner = null;
                 try {
-                    List<VpnServer> candidates = assembleWifiCandidateOrder(true);
-                    if (candidates.isEmpty()) {
+                    if ((cancelToken != null && cancelToken.get()) || GoblinVpnService.isExplicitUserDisconnect) {
+                        callback.onServerSelected(null);
+                        return;
+                    }
+                    List<VpnServer> candidates = assembleWifiCandidateOrder(true, false);
+                    if (candidates.size() >= 8) {
+                        refreshWifiSubscriptionCandidatesAsync();
+                    } else if ((cancelToken == null || !cancelToken.get()) && !GoblinVpnService.isExplicitUserDisconnect) {
+                        refreshWifiSubscriptionCandidatesIfNeeded();
+                        candidates = assembleWifiCandidateOrder(true, false);
+                    }
+                    if (candidates.isEmpty() || (cancelToken != null && cancelToken.get()) || GoblinVpnService.isExplicitUserDisconnect) {
                         callback.onServerSelected(null);
                         return;
                     }
 
-                    int tcpLimit = Math.min(candidates.size(), 24);
-                    List<VpnServer> top24 = new ArrayList<>(candidates.subList(0, tcpLimit));
-                    List<VpnServer> tcpAlive = ServerPinger.preflightTcpBatch(top24, 450);
+                    MobileProvenConfigStorage provenStorage = null;
+                    try {
+                        provenStorage = MobileProvenConfigStorage.getInstance(appContext);
+                    } catch (Throwable ignored) {}
+
+                    int tcpLimit = Math.min(candidates.size(), 48);
+                    List<VpnServer> top48 = new ArrayList<>(candidates.subList(0, tcpLimit));
+                    List<VpnServer> tcpAlive = ServerPinger.preflightTcpBatch(top48, 950, cancelToken);
+
+                    if ((cancelToken != null && cancelToken.get()) || GoblinVpnService.isExplicitUserDisconnect) {
+                        callback.onServerSelected(null);
+                        return;
+                    }
 
                     List<VpnServer> alive = Collections.emptyList();
                     if (!tcpAlive.isEmpty()) {
-                        // Mix direct foreign nodes with fastest local/community relays so <90ms RU bridges never crowd out direct EU Reality nodes
+                        // Prioritize vpn.llazyrin.ru / Proven / non-Cloudflare-trap nodes, mixing foreign EU Reality nodes ahead of local/CF relays
+                        List<VpnServer> preferredAlive = new ArrayList<>();
                         List<VpnServer> foreignAlive = new ArrayList<>();
-                        List<VpnServer> otherAlive = new ArrayList<>();
+                        List<VpnServer> otherNonCfAlive = new ArrayList<>();
+                        List<VpnServer> cfAlive = new ArrayList<>();
                         for (VpnServer s : tcpAlive) {
-                            if (s != null && s.isForeign() && !isCloudflareTrap(s)) {
+                            if (s == null) continue;
+                            if (isCloudflareTrap(s)) {
+                                cfAlive.add(s);
+                            } else if (isPreferredWifiNode(s, provenStorage)) {
+                                preferredAlive.add(s);
+                            } else if (s.isForeign()) {
                                 foreignAlive.add(s);
-                            } else if (s != null) {
-                                otherAlive.add(s);
+                            } else {
+                                otherNonCfAlive.add(s);
                             }
                         }
+                        List<VpnServer> prioritizedTcpAlive = new ArrayList<>(tcpAlive.size());
+                        prioritizedTcpAlive.addAll(preferredAlive);
+                        prioritizedTcpAlive.addAll(foreignAlive);
+                        prioritizedTcpAlive.addAll(otherNonCfAlive);
+                        prioritizedTcpAlive.addAll(cfAlive);
+
                         List<VpnServer> topRace = new ArrayList<>(8);
-                        int fIdx = 0, oIdx = 0;
-                        while (topRace.size() < 8 && (fIdx < foreignAlive.size() || oIdx < otherAlive.size())) {
-                            if (fIdx < foreignAlive.size()) topRace.add(foreignAlive.get(fIdx++));
+                        int pIdx = 0, fIdx = 0, oIdx = 0, cIdx = 0;
+                        while (topRace.size() < 8 && (pIdx < preferredAlive.size() || fIdx < foreignAlive.size()
+                                || oIdx < otherNonCfAlive.size() || cIdx < cfAlive.size())) {
+                            if (pIdx < preferredAlive.size()) topRace.add(preferredAlive.get(pIdx++));
+                            if (topRace.size() < 8 && pIdx < preferredAlive.size()) topRace.add(preferredAlive.get(pIdx++));
                             if (topRace.size() < 8 && fIdx < foreignAlive.size()) topRace.add(foreignAlive.get(fIdx++));
-                            if (topRace.size() < 8 && oIdx < otherAlive.size()) topRace.add(otherAlive.get(oIdx++));
+                            if (topRace.size() < 8 && oIdx < otherNonCfAlive.size()) topRace.add(otherNonCfAlive.get(oIdx++));
+                            if (topRace.size() < 8 && pIdx >= preferredAlive.size() && fIdx >= foreignAlive.size()
+                                    && oIdx >= otherNonCfAlive.size() && cIdx < cfAlive.size()) {
+                                topRace.add(cfAlive.get(cIdx++));
+                            }
                         }
-                        alive = ServerPinger.benchmarkBatchSync(topRace, WIFI_WAVE_TIMEOUT_MS, true);
-                        if (alive.isEmpty() && tcpAlive.size() > 8) {
+                        alive = ServerPinger.benchmarkBatchSync(topRace, WIFI_WAVE_TIMEOUT_MS, true, cancelToken);
+                        if ((cancelToken != null && cancelToken.get()) || GoblinVpnService.isExplicitUserDisconnect) {
+                            callback.onServerSelected(null);
+                            return;
+                        }
+                        if (alive.isEmpty() && prioritizedTcpAlive.size() > 8) {
                             Set<String> racedKeys = new HashSet<>();
                             Set<String> wave1Subnets = new HashSet<>();
                             for (VpnServer s : topRace) {
@@ -783,7 +907,7 @@ public class AutoSwitchEngine {
                             }
                             List<VpnServer> wave2 = new ArrayList<>(8);
                             Set<String> wave2Subnets = new HashSet<>();
-                            for (VpnServer s : tcpAlive) {
+                            for (VpnServer s : prioritizedTcpAlive) {
                                 if (s == null) continue;
                                 String key = s.getServerKey().toLowerCase(Locale.ROOT);
                                 if (racedKeys.contains(key)) continue;
@@ -796,7 +920,7 @@ public class AutoSwitchEngine {
                                 }
                             }
                             if (wave2.size() < 8) {
-                                for (VpnServer s : tcpAlive) {
+                                for (VpnServer s : prioritizedTcpAlive) {
                                     if (s == null) continue;
                                     String key = s.getServerKey().toLowerCase(Locale.ROOT);
                                     if (racedKeys.contains(key)) continue;
@@ -811,9 +935,14 @@ public class AutoSwitchEngine {
                             }
                             if (!wave2.isEmpty()) {
                                 AppLogger.i(TAG, "⚡ [Wi-Fi Fast Race] Wave 1 yielded 0 HTTP 204; racing Wave 2 (" + wave2.size() + " distinct /24 nodes)...");
-                                alive = ServerPinger.benchmarkBatchSync(wave2, WIFI_WAVE_TIMEOUT_MS, true);
+                                alive = ServerPinger.benchmarkBatchSync(wave2, WIFI_WAVE_TIMEOUT_MS, true, cancelToken);
                             }
                         }
+                    }
+
+                    if ((cancelToken != null && cancelToken.get()) || GoblinVpnService.isExplicitUserDisconnect) {
+                        callback.onServerSelected(null);
+                        return;
                     }
 
                     if (!alive.isEmpty()) {
@@ -835,13 +964,13 @@ public class AutoSwitchEngine {
                         AppLogger.i(TAG, "⚡ [Wi-Fi Fast Race] Winner: " + winner.getDisplayName()
                                 + " [" + winner.getHost() + "] (" + winner.getPingMs() + "ms, backups=" + verifiedWifiQueue.size() + ")");
                     } else if (!tcpAlive.isEmpty()) {
-                        winner = tcpAlive.get(0);
-                        AppLogger.w(TAG, "⚠️ [Wi-Fi Fast Race] 0 passed HTTP 204; falling back to fastest TCP node: "
+                        winner = pickBestWifiFallback(tcpAlive, provenStorage);
+                        AppLogger.w(TAG, "⚠️ [Wi-Fi Fast Race] 0 passed HTTP 204; falling back to responsive TCP node: "
                                 + winner.getDisplayName() + " [" + winner.getHost() + "]");
                     } else {
-                        winner = candidates.get(0);
-                        AppLogger.w(TAG, "⚠️ [Wi-Fi Fast Race] 0 passed TCP preflight; falling back to top candidate: "
-                                + winner.getDisplayName() + " [" + winner.getHost() + "]");
+                        winner = pickBestWifiFallback(candidates, provenStorage);
+                        AppLogger.w(TAG, "⚠️ [Wi-Fi Fast Race] All waves yielded 0 responsive nodes; preferring proven/RU fallback: "
+                                + (winner != null ? winner.getDisplayName() + " [" + winner.getHost() + "]" : "null"));
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "selectWifiServerFast error: " + t.getMessage());

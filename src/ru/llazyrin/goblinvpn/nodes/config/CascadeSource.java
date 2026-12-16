@@ -6,9 +6,9 @@ package ru.llazyrin.goblinvpn.nodes.config;
 public class CascadeSource {
 
     public enum Tier {
-        GITHUB(0),
-        PROXY_CDN(1),
-        BACKUP(2);
+        PROXY_CDN(0),
+        BACKUP(1),
+        GITHUB(2);
 
         private final int stageOrder;
 

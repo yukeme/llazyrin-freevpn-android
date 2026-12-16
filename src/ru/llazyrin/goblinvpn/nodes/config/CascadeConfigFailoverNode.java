@@ -41,7 +41,7 @@ import ru.llazyrin.goblinvpn.service.AppLogger;
 import ru.llazyrin.goblinvpn.service.GoblinVpnService;
 
 /**
- * Deterministic 3-stage config failover node: GITHUB -> PROXY_CDN -> BACKUP.
+ * Deterministic 3-stage config failover node: PROXY_CDN -> BACKUP -> GITHUB.
  * Rejects HTML captive portals/error pages and enforces per-tier 300s circuit-breaker cooldowns
  * that automatically reset on network handover.
  */
@@ -52,15 +52,20 @@ public class CascadeConfigFailoverNode implements AppNode {
     private static final int MAX_REDIRECTS = 4;
     private static final int MAX_BODY_CHARS = 4 * 1024 * 1024;
 
-    public static final String CDN_SUB_URL = "https://cdn.llazyrin.online/sub";
-    public static final String PRIMARY_DOMAIN_SUB_URL = "https://llazyrin.online/sub";
+    public static final String CDN_SUB_URL = "https://cdn.llazyrin.online/api/app/servers?raw=1";
+    public static final String PRIMARY_DOMAIN_SUB_URL = "https://llazyrin.online/api/app/servers?raw=1";
     public static final String RU_SUB_URL = "https://vpn.llazyrin.ru/sub";
 
     private static final String[] PINNED_CERT_SHA256 = new String[] {
+            // Current leaf & intermediate CA for origin llazyrin.online (YE1 + Let's Encrypt)
+            "216b6ef20f3e364c5cd27bb99556a30ced41254d8c8f8c70d7177a3f5d65acec",
+            "a2372d06431e9716365eeed47ec020351497d182fcc038e457e58168a03cac07",
+            // Backup leaf & Let's Encrypt intermediate/root CAs
             "08a1edd35587578975f3a8a31b5881c9b368722c1bddd21ea114672db9816892",
             "97658de8c68dfa98ace1e5028a63d54a1aae911b3e21471076c6850cd08cbab4",
             "0fc0901cca2bae9e9fdbb02d50d02f1094f7b36672086991b9e897626dc485f0",
             "ee5f7abd6981bb0255632cd8f49283451b4b18844d12040b44ee00f07b8fe2c6",
+            // Let's Encrypt ISRG Root X1 (valid through 2035)
             "96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6"
     };
 
@@ -189,7 +194,23 @@ public class CascadeConfigFailoverNode implements AppNode {
 
     public List<CascadeSource> buildDefaultSubscriptionSources() {
         List<CascadeSource> sources = new ArrayList<CascadeSource>();
-        // Stage 1: GITHUB mirrors
+        // Stage 1: PROXY_CDN first-party endpoints
+        sources.add(new CascadeSource(CDN_SUB_URL, CascadeSource.Tier.PROXY_CDN, 3000, false, 10));
+        sources.add(new CascadeSource(RU_SUB_URL, CascadeSource.Tier.PROXY_CDN, 3000, false, 20));
+        sources.add(new CascadeSource(PRIMARY_DOMAIN_SUB_URL, CascadeSource.Tier.PROXY_CDN, 3000, true, 30));
+
+        // Stage 2: BACKUP vault endpoint
+        try {
+            String vaultPrimary = GoblinSecurityVault.getPrimaryEndpoint();
+            if (vaultPrimary != null && !vaultPrimary.trim().isEmpty()
+                    && !RU_SUB_URL.equals(vaultPrimary.trim())) {
+                sources.add(new CascadeSource(vaultPrimary, CascadeSource.Tier.BACKUP, 3200, false, 10));
+            }
+        } catch (Throwable t) {
+            logWarn("Failed to resolve backup primary endpoint from vault: " + t.getMessage());
+        }
+
+        // Stage 3: GITHUB mirrors (fallback only if PROXY_CDN and BACKUP fail)
         try {
             String[] mirrors = GoblinSecurityVault.getMirrorEndpoints();
             if (mirrors != null) {
@@ -202,22 +223,6 @@ public class CascadeConfigFailoverNode implements AppNode {
             }
         } catch (Throwable t) {
             logWarn("Failed to resolve GitHub mirror endpoints from vault: " + t.getMessage());
-        }
-
-        // Stage 2: PROXY_CDN endpoints
-        sources.add(new CascadeSource(CDN_SUB_URL, CascadeSource.Tier.PROXY_CDN, 3000, false, 10));
-        sources.add(new CascadeSource(PRIMARY_DOMAIN_SUB_URL, CascadeSource.Tier.PROXY_CDN, 3000, true, 20));
-        sources.add(new CascadeSource(RU_SUB_URL, CascadeSource.Tier.PROXY_CDN, 3000, false, 30));
-
-        // Stage 3: BACKUP vault endpoint
-        try {
-            String vaultPrimary = GoblinSecurityVault.getPrimaryEndpoint();
-            if (vaultPrimary != null && !vaultPrimary.trim().isEmpty()
-                    && !RU_SUB_URL.equals(vaultPrimary.trim())) {
-                sources.add(new CascadeSource(vaultPrimary, CascadeSource.Tier.BACKUP, 3200, false, 10));
-            }
-        } catch (Throwable t) {
-            logWarn("Failed to resolve backup primary endpoint from vault: " + t.getMessage());
         }
         return sources;
     }
@@ -249,7 +254,12 @@ public class CascadeConfigFailoverNode implements AppNode {
             }
         };
 
-        for (CascadeSource.Tier tier : CascadeSource.Tier.values()) {
+        CascadeSource.Tier[] tierOrder = new CascadeSource.Tier[] {
+                CascadeSource.Tier.PROXY_CDN,
+                CascadeSource.Tier.BACKUP,
+                CascadeSource.Tier.GITHUB
+        };
+        for (CascadeSource.Tier tier : tierOrder) {
             List<CascadeSource> tierSources = grouped.get(tier);
             if (tierSources == null || tierSources.isEmpty()) {
                 continue;
@@ -328,6 +338,10 @@ public class CascadeConfigFailoverNode implements AppNode {
             HttpURLConnection conn = null;
             try {
                 URL url = new URL(currentUrl);
+                if (!"https".equalsIgnoreCase(url.getProtocol())) {
+                    logWarn("Cascade [" + source.getTier() + "] rejected non-HTTPS URL: " + currentUrl);
+                    return null;
+                }
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(timeoutMs);
@@ -337,9 +351,11 @@ public class CascadeConfigFailoverNode implements AppNode {
                 conn.setRequestProperty("Accept", "*/*");
 
                 if (conn instanceof HttpsURLConnection) {
+                    HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+                    httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
                     try {
                         SSLSocketFactory base = HttpsURLConnection.getDefaultSSLSocketFactory();
-                        ((HttpsURLConnection) conn).setSSLSocketFactory(new ProtectedSslSocketFactory(base, timeoutMs));
+                        httpsConn.setSSLSocketFactory(new ProtectedSslSocketFactory(base, timeoutMs));
                     } catch (Throwable ignored) {}
                 }
 
@@ -352,6 +368,7 @@ public class CascadeConfigFailoverNode implements AppNode {
                 int code = conn.getResponseCode();
                 if (code == HttpURLConnection.HTTP_MOVED_PERM
                         || code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == HttpURLConnection.HTTP_SEE_OTHER
                         || code == 307
                         || code == 308) {
                     String location = conn.getHeaderField("Location");
@@ -359,8 +376,18 @@ public class CascadeConfigFailoverNode implements AppNode {
                         logWarn("Cascade [" + source.getTier() + "] redirect without Location from " + currentUrl);
                         return null;
                     }
-                    URL resolved = new URL(url, location.trim());
-                    currentUrl = resolved.toString();
+                    URL nextUrl = new URL(url, location.trim());
+                    if (!"https".equalsIgnoreCase(nextUrl.getProtocol())) {
+                        logWarn("Cascade [" + source.getTier() + "] rejected insecure redirect protocol: " + nextUrl);
+                        return null;
+                    }
+                    String curHost = url.getHost() != null ? url.getHost().toLowerCase(Locale.ROOT) : "";
+                    String nextHost = nextUrl.getHost() != null ? nextUrl.getHost().toLowerCase(Locale.ROOT) : "";
+                    if (!curHost.equals(nextHost) && !isTrustedRedirectHost(nextHost)) {
+                        logWarn("Cascade [" + source.getTier() + "] rejected untrusted redirect host: " + nextHost);
+                        return null;
+                    }
+                    currentUrl = nextUrl.toString();
                     redirects++;
                     continue;
                 }
@@ -417,9 +444,20 @@ public class CascadeConfigFailoverNode implements AppNode {
         return null;
     }
 
+    private static boolean isTrustedRedirectHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        String lower = host.toLowerCase(Locale.ROOT);
+        return "llazyrin.online".equals(lower)
+                || "cdn.llazyrin.online".equals(lower)
+                || "vpn.llazyrin.ru".equals(lower)
+                || "raw.githubusercontent.com".equals(lower);
+    }
+
     private static void verifyPinnedCertificate(HttpsURLConnection conn) throws SSLPeerUnverifiedException {
         String host = conn.getURL() != null ? conn.getURL().getHost() : "";
-        if (host == null || !host.toLowerCase(Locale.ROOT).endsWith("llazyrin.online")) {
+        if (host == null || !"llazyrin.online".equalsIgnoreCase(host)) {
             return;
         }
         Certificate[] certs = conn.getServerCertificates();

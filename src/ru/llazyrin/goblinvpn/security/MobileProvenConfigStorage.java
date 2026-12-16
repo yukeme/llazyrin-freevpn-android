@@ -750,6 +750,22 @@ public class MobileProvenConfigStorage {
         }
     }
 
+    public synchronized boolean isProvenWifi(String serverKey) {
+        if (serverKey == null || serverKey.trim().isEmpty()) {
+            return false;
+        }
+        loadWifiFromPrefs();
+        long now = System.currentTimeMillis();
+        for (ProvenEntry e : wifiEntries) {
+            if (e != null && serverKey.equalsIgnoreCase(e.serverKey)
+                    && (now - e.lastSuccessMs <= MAX_AGE_MS)
+                    && e.consecutiveFailures < e.getMaxConsecutiveFailures()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public synchronized VpnServer getStickyOrBestWifiServer() {
         return getStickyOrBestWifiServer(false);
     }

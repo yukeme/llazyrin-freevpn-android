@@ -34,6 +34,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLHandshakeException;
 
 import ru.llazyrin.goblinvpn.net.AppUpdateManager;
 import ru.llazyrin.goblinvpn.service.AppLogger;
@@ -630,9 +631,13 @@ public class AppAuthManager {
                                                  String bearer, java.net.Proxy proxy,
                                                  int connectTimeoutMs, int readTimeoutMs) throws Exception {
         URL url = new URL(BASE_API + path);
+        if (!"https".equalsIgnoreCase(url.getProtocol())) {
+            throw new SecurityException("Insecure protocol rejected for API request: " + url.getProtocol());
+        }
         HttpURLConnection conn = (proxy != null)
                 ? (HttpURLConnection) url.openConnection(proxy)
                 : (HttpURLConnection) url.openConnection();
+        conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout(connectTimeoutMs);
         conn.setReadTimeout(readTimeoutMs);
         conn.setRequestMethod(method);
@@ -645,10 +650,15 @@ public class AppAuthManager {
         if (bearer != null && !bearer.isEmpty()) {
             conn.setRequestProperty("Authorization", "Bearer " + bearer);
         }
-        if (conn instanceof HttpsURLConnection) {
-            try {
-                ((HttpsURLConnection) conn).setSSLSocketFactory(AppUpdateManager.getPinnedSSLSocketFactory());
-            } catch (Throwable ignored) {}
+        if (!(conn instanceof HttpsURLConnection)) {
+            throw new SecurityException("Expected HttpsURLConnection for API request");
+        }
+        HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+        try {
+            httpsConn.setSSLSocketFactory(AppUpdateManager.getPinnedSSLSocketFactory());
+            httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
+        } catch (Exception tlsEx) {
+            throw new SSLHandshakeException("TLS pinning initialization failed: " + tlsEx.getMessage());
         }
         if (body != null) {
             conn.setDoOutput(true);

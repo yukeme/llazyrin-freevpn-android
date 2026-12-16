@@ -441,10 +441,12 @@ public class XrayConfigGenerator {
             root.put("log", log);
 
             JSONObject dns = new JSONObject();
+            dns.put("queryStrategy", "UseIPv4");
             JSONArray dnsServers = new JSONArray();
-            dnsServers.put("localhost");
+            dnsServers.put("tcp://1.1.1.1");
             dnsServers.put("1.1.1.1");
             dnsServers.put("8.8.8.8");
+            dnsServers.put("localhost");
             dns.put("servers", dnsServers);
             root.put("dns", dns);
 

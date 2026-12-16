@@ -78,8 +78,9 @@ public class ServerPinger {
     public static final String HTTP_204_GSTATIC = "http://connectivitycheck.gstatic.com/generate_204";
 
     private static final int WORKER_THREADS = 16;
+    private static final int MAX_WORKER_THREADS = 40;
     private static final ThreadPoolExecutor pool = new ThreadPoolExecutor(
-            WORKER_THREADS, WORKER_THREADS, 30L, TimeUnit.SECONDS,
+            WORKER_THREADS, MAX_WORKER_THREADS, 30L, TimeUnit.SECONDS,
             new LinkedBlockingQueue<Runnable>(),
             new ThreadFactory() {
                 private final AtomicInteger count = new AtomicInteger(0);
@@ -90,6 +91,23 @@ public class ServerPinger {
                     return t;
                 }
             }
+    );
+
+    // Dedicated wave-benchmark pool (SynchronousQueue, up to 40 workers) so expired/hung Go probes
+    // never queue-starve subsequent connect waves or standby benchmarks.
+    private static final ThreadPoolExecutor waveBatchPool = new ThreadPoolExecutor(
+            WORKER_THREADS, MAX_WORKER_THREADS, 30L, TimeUnit.SECONDS,
+            new SynchronousQueue<Runnable>(),
+            new ThreadFactory() {
+                private final AtomicInteger count = new AtomicInteger(0);
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "GoblinWaveBatch-" + count.incrementAndGet());
+                    t.setDaemon(true);
+                    return t;
+                }
+            },
+            new ThreadPoolExecutor.AbortPolicy()
     );
 
     // Shared pool for Libv2ray sub-probes inside measureRealProxyDelay.
@@ -129,6 +147,7 @@ public class ServerPinger {
 
     static {
         pool.allowCoreThreadTimeOut(true);
+        waveBatchPool.allowCoreThreadTimeOut(true);
         probeSubPool.allowCoreThreadTimeOut(true);
         preflightPool.allowCoreThreadTimeOut(true);
     }
@@ -340,6 +359,7 @@ public class ServerPinger {
     private static void setSniHost(SSLSocket sslSocket, String sni) {
         if (sni == null || sni.trim().isEmpty()) return;
         sni = sni.trim();
+        if (VpnServer.isIpv4Literal(sni)) return;
 
         // 1. Android API 24+ standard SSLParameters SNI
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -457,9 +477,16 @@ public class ServerPinger {
                 sslSocket.setSoTimeout(timeoutMs);
 
                 String effectiveSni = (sni != null && !sni.trim().isEmpty()) ? sni.trim() : host;
-                setSniHost(sslSocket, effectiveSni);
+                if (!effectiveSni.isEmpty() && !VpnServer.isIpv4Literal(effectiveSni)) {
+                    setSniHost(sslSocket, effectiveSni);
+                }
 
-                sslSocket.startHandshake();
+                try {
+                    sslSocket.startHandshake();
+                } catch (SSLHandshakeException she) {
+                    // In VLESS Reality, server decoy responses or handshake terminations still confirm host is alive
+                    Log.d(TAG, "pingServerDirect handshake response for " + host + ": " + she.getMessage());
+                }
             }
 
             long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
@@ -648,24 +675,22 @@ public class ServerPinger {
                 }
                 int res;
                 if (!WhitelistPoolManager.isLastKnownCellular()
-                        && probeWaitMs >= 1600L
+                        && probeWaitMs >= 1400L
                         && activeSubProbes.get() <= (MAX_CONCURRENT_SUB_PROBES - 6)) {
                     res = runDualLibv2rayRace(configJson, server.getHost(), probeWaitMs, cancelFlag);
                 } else {
-                    long primaryWaitMs = WhitelistPoolManager.isLastKnownCellular()
-                            ? probeWaitMs
-                            : Math.max(1800L, (probeWaitMs * 72L) / 100L);
+                    long primaryWaitMs = Math.max(400L, (probeWaitMs * 55L) / 100L);
                     if (primaryWaitMs > probeWaitMs) primaryWaitMs = probeWaitMs;
-                    int primaryDelay = runSingleLibv2rayProbe(configJson, HTTP_204_GSTATIC, server.getHost(), primaryWaitMs, cancelFlag);
+                    int primaryDelay = runSingleLibv2rayProbe(configJson, HTTP_204_CLOUDFLARE, server.getHost(), primaryWaitMs, cancelFlag);
                     res = primaryDelay;
                     if (res <= 0) {
                         if (cancelFlag != null && cancelFlag.get()) {
-                            return primaryDelay > 0 ? primaryDelay : -1;
+                            return -1;
                         }
                         long elapsedNowMs = (System.nanoTime() / 1_000_000L) - startMs;
                         long remainingMs = overallBudgetMs - elapsedNowMs;
-                        if (remainingMs >= 500L) {
-                            res = runSingleLibv2rayProbe(configJson, HTTP_204_CLOUDFLARE, server.getHost(), remainingMs, cancelFlag);
+                        if (remainingMs >= 350L) {
+                            res = runSingleLibv2rayProbe(configJson, HTTP_204_GSTATIC, server.getHost(), remainingMs, cancelFlag);
                         }
                     }
                 }
@@ -720,7 +745,7 @@ public class ServerPinger {
         final AtomicInteger winnerPing = new AtomicInteger(-1);
         final CountDownLatch firstSuccessOrAllDone = new CountDownLatch(1);
         final AtomicInteger remaining = new AtomicInteger(2);
-        final String[] urls = new String[] { HTTP_204_GSTATIC, HTTP_204_CLOUDFLARE };
+        final String[] urls = new String[] { HTTP_204_CLOUDFLARE, HTTP_204_GSTATIC };
         int submitted = 0;
 
         for (final String url : urls) {
@@ -822,10 +847,26 @@ public class ServerPinger {
             AppLogger.d(TAG, "runSingleLibv2rayProbe rejected for " + host + ": " + rejected.getMessage());
             return -1;
         }
-        try {
-            latch.await(waitMs, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
+        long deadlineMs = SystemClock.elapsedRealtime() + Math.max(250L, waitMs);
+        while (SystemClock.elapsedRealtime() < deadlineMs) {
+            if (resultPing.get() > 0) {
+                return resultPing.get();
+            }
+            if (cancelFlag != null && cancelFlag.get()) {
+                return resultPing.get();
+            }
+            long remMs = Math.min(100L, deadlineMs - SystemClock.elapsedRealtime());
+            if (remMs <= 0L) {
+                break;
+            }
+            try {
+                if (latch.await(remMs, TimeUnit.MILLISECONDS)) {
+                    break;
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                break;
+            }
         }
         return resultPing.get();
     }
@@ -1028,8 +1069,12 @@ public class ServerPinger {
      * are alive and both >= 350ms since first hit and >= 680ms total have elapsed (while keeping effTimeout on scarce hits).
      */
     public static List<VpnServer> preflightTcpBatch(List<VpnServer> candidates, int timeoutMs) {
+        return preflightTcpBatch(candidates, timeoutMs, null);
+    }
+
+    public static List<VpnServer> preflightTcpBatch(List<VpnServer> candidates, int timeoutMs, final AtomicBoolean cancelFlag) {
         List<VpnServer> reachableList = new ArrayList<>();
-        if (candidates == null || candidates.isEmpty()) {
+        if (candidates == null || candidates.isEmpty() || (cancelFlag != null && cancelFlag.get())) {
             return reachableList;
         }
         final int effTimeout = (timeoutMs > 0) ? timeoutMs : 800;
@@ -1104,6 +1149,9 @@ public class ServerPinger {
         final long hardDeadlineMs = startMs + effTimeout + 250L;
         synchronized (waitLock) {
             while (remaining[0] > 0) {
+                if (cancelFlag != null && cancelFlag.get()) {
+                    break;
+                }
                 if (aliveSubnets.size() >= 28) {
                     break;
                 }
@@ -1126,7 +1174,7 @@ public class ServerPinger {
                     break;
                 }
                 try {
-                    waitLock.wait(toWaitMs);
+                    waitLock.wait(cancelFlag != null ? Math.min(toWaitMs, 80L) : toWaitMs);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     break;
@@ -1343,8 +1391,12 @@ public class ServerPinger {
      * >= 2 alive nodes with ping <= 300ms have finished), and cancels trailing probes on exit.
      */
     public static List<VpnServer> benchmarkBatchSync(List<VpnServer> batch, int timeoutMs, final boolean skipTcpPreflight) {
+        return benchmarkBatchSync(batch, timeoutMs, skipTcpPreflight, null);
+    }
+
+    public static List<VpnServer> benchmarkBatchSync(List<VpnServer> batch, int timeoutMs, final boolean skipTcpPreflight, final AtomicBoolean externalCancelFlag) {
         List<VpnServer> sortedAlive = new ArrayList<>();
-        if (batch == null || batch.isEmpty()) {
+        if (batch == null || batch.isEmpty() || (externalCancelFlag != null && externalCancelFlag.get())) {
             return sortedAlive;
         }
         final int effTimeout = (timeoutMs > 0) ? timeoutMs : 3500;
@@ -1366,12 +1418,16 @@ public class ServerPinger {
 
         for (final VpnServer s : slice) {
             try {
-                pool.execute(new Runnable() {
+                waveBatchPool.execute(new Runnable() {
                     @Override
                     public void run() {
                         boolean aliveNow = false;
                         int delay = -1;
                         try {
+                            if (externalCancelFlag != null && externalCancelFlag.get()) {
+                                batchCancelled.set(true);
+                                return;
+                            }
                             delay = measureRealProxyDelay(s, effTimeout, skipTcpPreflight, batchCancelled);
                             if (delay > 0 && s.isAlive()) {
                                 aliveNow = true;
@@ -1409,6 +1465,10 @@ public class ServerPinger {
         try {
             synchronized (waitLock) {
                 while (remaining[0] > 0) {
+                    if (externalCancelFlag != null && externalCancelFlag.get()) {
+                        batchCancelled.set(true);
+                        break;
+                    }
                     if (fastAliveCount[0] >= 2) {
                         break;
                     }
@@ -1426,7 +1486,7 @@ public class ServerPinger {
                         break;
                     }
                     try {
-                        waitLock.wait(toWaitMs);
+                        waitLock.wait(externalCancelFlag != null ? Math.min(toWaitMs, 80L) : toWaitMs);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         break;

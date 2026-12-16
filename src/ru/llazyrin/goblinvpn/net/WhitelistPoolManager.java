@@ -775,28 +775,37 @@ public class WhitelistPoolManager {
             boolean wifiValidated = false;
             boolean wifiUnvalidated = false;
             boolean cellularConnected = false;
+            boolean activeDefaultIsWifi = false;
+            boolean activeDefaultIsCellular = false;
 
             // 1. Direct check of active default physical network (Android 6.0+) when not masked by VPN
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 Network activeNet = cm.getActiveNetwork();
                 if (activeNet != null) {
                     NetworkCapabilities activeCaps = cm.getNetworkCapabilities(activeNet);
-                    if (activeCaps != null && !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    if (activeCaps != null) {
                         boolean hasNet = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
                         boolean notSusp = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED);
                         boolean validated = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                        boolean isVpnOverlay = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
                         if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
                                 && !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                                 && !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
                                 && (hasNet || notSusp)) {
-                            lastKnownCellular = true;
-                            return true;
+                            activeDefaultIsCellular = true;
+                            if (!isVpnOverlay) {
+                                lastKnownCellular = true;
+                                return true;
+                            }
                         }
                         if ((activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                                 || activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
-                                && hasNet && notSusp && validated) {
-                            lastKnownCellular = false;
-                            return false;
+                                && hasNet && notSusp) {
+                            activeDefaultIsWifi = true;
+                            if (validated || !isVpnOverlay) {
+                                lastKnownCellular = false;
+                                return false;
+                            }
                         }
                     }
                 }
@@ -841,18 +850,14 @@ public class WhitelistPoolManager {
                 }
             }
 
-            // Genuinely validated Wi-Fi takes priority; unvalidated Wi-Fi yields to active cellular
-            if (wifiValidated) {
+            // Validated Wi-Fi, active default Wi-Fi, or Wi-Fi in data-stall re-evaluation without active default cellular takes priority over lingering OplusSLA cellular
+            if (wifiValidated || activeDefaultIsWifi || (wifiUnvalidated && !activeDefaultIsCellular)) {
                 lastKnownCellular = false;
                 return false;
             }
             if (cellularConnected) {
                 lastKnownCellular = true;
                 return true;
-            }
-            if (wifiUnvalidated) {
-                lastKnownCellular = false;
-                return false;
             }
 
             // 3. Fallback for active default network (Android 6.0+)

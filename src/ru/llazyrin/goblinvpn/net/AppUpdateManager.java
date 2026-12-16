@@ -546,59 +546,86 @@ public class AppUpdateManager {
 
     private static UpdateInfo fetchSiteManifest(Context context, String baseUrl, String sourceLabel,
                                               boolean allowSystemTlsFallback, int currentCode, String currentName) throws Exception {
-        URL url = new URL(baseUrl + "?version_code=" + currentCode + "&version_name=" + currentName);
+        String currentUrl = baseUrl + "?version_code=" + currentCode + "&version_name=" + currentName;
 
-        if (!"https".equalsIgnoreCase(url.getProtocol())) {
-            throw new SecurityException("Незащищенный протокол URL обновления: " + url.getProtocol());
-        }
-        if (!isTrustedSiteHost(url.getHost())) {
-            throw new SecurityException("Попытка перенаправления на недоверенный хост: " + url.getHost());
-        }
+        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            URL url = new URL(currentUrl);
+            if (!"https".equalsIgnoreCase(url.getProtocol())) {
+                throw new SecurityException("Незащищенный протокол URL обновления: " + url.getProtocol());
+            }
+            if (!isTrustedSiteHost(url.getHost())) {
+                throw new SecurityException("Попытка перенаправления на недоверенный хост: " + url.getHost());
+            }
 
-        HttpURLConnection conn = null;
-        boolean preferPinned = isOriginSiteHost(url.getHost());
-        try {
-            conn = openJsonConnection(context, url, preferPinned);
-            int code = conn.getResponseCode();
-            if (code != 200) {
-                AppLogger.w(TAG, "Источник " + sourceLabel + " вернул HTTP код: " + code);
-                return null;
-            }
-            return parseSiteManifestJson(readResponseBody(conn), sourceLabel, currentCode);
-        } catch (SSLHandshakeException sslEx) {
-            if (!preferPinned || !allowSystemTlsFallback) {
-                throw sslEx;
-            }
-            if (conn != null) {
-                try { conn.disconnect(); } catch (Exception ignored) {}
-            }
-            conn = openJsonConnection(context, url, false);
-            int code = conn.getResponseCode();
-            if (code != 200) {
-                AppLogger.w(TAG, "Источник " + sourceLabel + " (system TLS) вернул HTTP код: " + code);
-                return null;
-            }
-            return parseSiteManifestJson(readResponseBody(conn), sourceLabel, currentCode);
-        } finally {
-            if (conn != null) {
-                try { conn.disconnect(); } catch (Exception ignored) {}
+            HttpURLConnection conn = null;
+            boolean isOrigin = isOriginSiteHost(url.getHost());
+            boolean preferPinned = isOrigin;
+            try {
+                conn = openJsonConnection(context, url, preferPinned);
+                int code = conn.getResponseCode();
+                if (code == HttpURLConnection.HTTP_MOVED_PERM
+                        || code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == HttpURLConnection.HTTP_SEE_OTHER
+                        || code == 307
+                        || code == 308) {
+                    String location = conn.getHeaderField("Location");
+                    if (location == null || location.trim().isEmpty()) {
+                        return null;
+                    }
+                    currentUrl = new URL(url, location.trim()).toString();
+                    continue;
+                }
+                if (code != 200) {
+                    AppLogger.w(TAG, "Источник " + sourceLabel + " вернул HTTP код: " + code);
+                    return null;
+                }
+                return parseSiteManifestJson(readResponseBody(conn), sourceLabel, currentCode);
+            } catch (SSLHandshakeException sslEx) {
+                if (!preferPinned || !allowSystemTlsFallback || isOrigin) {
+                    throw sslEx;
+                }
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                }
+                conn = openJsonConnection(context, url, false);
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    AppLogger.w(TAG, "Источник " + sourceLabel + " (system TLS) вернул HTTP код: " + code);
+                    return null;
+                }
+                return parseSiteManifestJson(readResponseBody(conn), sourceLabel, currentCode);
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                }
             }
         }
+        throw new IOException("Превышен лимит перенаправлений при проверке обновления");
     }
 
     private static HttpURLConnection openJsonConnection(Context context, URL url, boolean usePinnedTls) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
         conn.setReadTimeout(TIMEOUT_READ_MS);
         conn.setRequestMethod("GET");
         conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
         conn.setRequestProperty("Accept", "application/json");
         if (conn instanceof HttpsURLConnection) {
-            try {
-                SSLSocketFactory sf = usePinnedTls ? getPinnedSSLSocketFactory() : getProtectedSystemSSLSocketFactory();
-                ((HttpsURLConnection) conn).setSSLSocketFactory(sf);
-            } catch (Throwable t) {
-                Log.w(TAG, "Socket protect setup skipped: " + t.getMessage());
+            HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+            httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
+            if (usePinnedTls) {
+                try {
+                    httpsConn.setSSLSocketFactory(getPinnedSSLSocketFactory());
+                } catch (Exception pinEx) {
+                    throw new SSLHandshakeException("Pinned TLS init failed: " + pinEx.getMessage());
+                }
+            } else {
+                try {
+                    httpsConn.setSSLSocketFactory(getProtectedSystemSSLSocketFactory());
+                } catch (Throwable t) {
+                    Log.w(TAG, "Socket protect setup skipped: " + t.getMessage());
+                }
             }
         }
         return conn;
@@ -651,20 +678,45 @@ public class AppUpdateManager {
     private static UpdateInfo fetchGithubReleaseInfo(Context context, int currentCode) {
         HttpURLConnection conn = null;
         try {
-            URL url = new URL(GITHUB_RELEASES_API_URL);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
-            conn.setReadTimeout(TIMEOUT_READ_MS);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
-            conn.setRequestProperty("Accept", "application/vnd.github+json");
-            if (conn instanceof HttpsURLConnection) {
-                try {
-                    ((HttpsURLConnection) conn).setSSLSocketFactory(getProtectedSystemSSLSocketFactory());
-                } catch (Throwable ignored) {}
+            String currentUrl = GITHUB_RELEASES_API_URL;
+            int code = -1;
+            for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                URL url = new URL(currentUrl);
+                if (!"https".equalsIgnoreCase(url.getProtocol()) || !isGithubDownloadHost(url.getHost())) {
+                    throw new SecurityException("Недопустимый URL GitHub Releases API: " + currentUrl);
+                }
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                }
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
+                conn.setReadTimeout(TIMEOUT_READ_MS);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
+                conn.setRequestProperty("Accept", "application/vnd.github+json");
+                if (conn instanceof HttpsURLConnection) {
+                    HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+                    httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
+                    try {
+                        httpsConn.setSSLSocketFactory(getProtectedSystemSSLSocketFactory());
+                    } catch (Throwable ignored) {}
+                }
+                code = conn.getResponseCode();
+                if (code == HttpURLConnection.HTTP_MOVED_PERM
+                        || code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == HttpURLConnection.HTTP_SEE_OTHER
+                        || code == 307
+                        || code == 308) {
+                    String location = conn.getHeaderField("Location");
+                    if (location == null || location.trim().isEmpty()) {
+                        return null;
+                    }
+                    currentUrl = new URL(url, location.trim()).toString();
+                    continue;
+                }
+                break;
             }
-
-            int code = conn.getResponseCode();
             if (code != 200) {
                 AppLogger.w(TAG, "GitHub Releases API вернул HTTP код: " + code);
                 return null;
@@ -1725,15 +1777,22 @@ public class AppUpdateManager {
                     conn.setReadTimeout(TIMEOUT_READ_MS);
                     conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
                     if (conn instanceof HttpsURLConnection) {
-                        SSLSocketFactory sf = (usePinnedTls && isOriginSiteHost(host))
+                        HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+                        httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
+                        SSLSocketFactory sf = (isOriginSiteHost(host) || usePinnedTls && isOriginSiteHost(host))
                                 ? getPinnedSSLSocketFactory()
                                 : getProtectedSystemSSLSocketFactory();
-                        ((HttpsURLConnection) conn).setSSLSocketFactory(sf);
+                        httpsConn.setSSLSocketFactory(sf);
                     }
                     int proxyCode = conn.getResponseCode();
                     if (proxyCode > 0) {
                         // Reuse already opened proxied response flow below
                     }
+                } catch (SSLHandshakeException sslEx) {
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Throwable ignored) {}
+                    }
+                    throw sslEx;
                 } catch (Throwable proxyErr) {
                     if (conn != null) {
                         try { conn.disconnect(); } catch (Throwable ignored) {}
@@ -1748,13 +1807,20 @@ public class AppUpdateManager {
                 conn.setReadTimeout(TIMEOUT_READ_MS);
                 conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
                 if (conn instanceof HttpsURLConnection) {
-                    try {
-                        SSLSocketFactory sf = (usePinnedTls && isOriginSiteHost(host))
-                                ? getPinnedSSLSocketFactory()
-                                : getProtectedSystemSSLSocketFactory();
-                        ((HttpsURLConnection) conn).setSSLSocketFactory(sf);
-                    } catch (Throwable t) {
-                        Log.w(TAG, "Socket protect setup skipped: " + t.getMessage());
+                    HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+                    httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
+                    if (isOriginSiteHost(host)) {
+                        try {
+                            httpsConn.setSSLSocketFactory(getPinnedSSLSocketFactory());
+                        } catch (Exception pinEx) {
+                            throw new SSLHandshakeException("Pinned TLS init failed for " + host + ": " + pinEx.getMessage());
+                        }
+                    } else {
+                        try {
+                            httpsConn.setSSLSocketFactory(getProtectedSystemSSLSocketFactory());
+                        } catch (Throwable t) {
+                            Log.w(TAG, "Socket protect setup skipped: " + t.getMessage());
+                        }
                     }
                 }
             }

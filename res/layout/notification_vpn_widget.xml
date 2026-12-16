@@ -68,25 +68,48 @@
             android:textColor="#CBD5E1"
             android:textSize="12sp" />
 
-        <!-- Action Button: Graphite Pill -->
-        <Button
-            android:id="@+id/notifBtnAction"
+        <!-- Action Row: Pause/Resume + Full Stop Graphite Pills -->
+        <LinearLayout
             android:layout_width="wrap_content"
-            android:layout_height="32dp"
+            android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:background="@drawable/bg_notif_pill_btn"
-            android:gravity="center"
-            android:paddingStart="18dp"
-            android:paddingEnd="18dp"
-            android:paddingTop="0dp"
-            android:paddingBottom="0dp"
-            android:minHeight="0dp"
-            android:minWidth="0dp"
-            android:text="Отключить"
-            android:textAllCaps="false"
-            android:textColor="#FFFFFF"
-            android:textSize="12sp"
-            android:textStyle="bold" />
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/notifBtnPause"
+                android:layout_width="40dp"
+                android:layout_height="32dp"
+                android:background="@drawable/bg_notif_pill_btn"
+                android:gravity="center"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:padding="0dp"
+                android:text="⏸"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/notifBtnAction"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_notif_pill_btn"
+                android:gravity="center"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:paddingStart="18dp"
+                android:paddingTop="0dp"
+                android:paddingEnd="18dp"
+                android:paddingBottom="0dp"
+                android:text="Отключить"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
 
     </LinearLayout>
 </LinearLayout>

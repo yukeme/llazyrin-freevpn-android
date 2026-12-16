@@ -18,6 +18,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -58,6 +59,20 @@ import ru.llazyrin.goblinvpn.service.GoblinVpnService;
 public class AppAuthManager {
     private static final String TAG = "AppAuthManager";
     private static final String BASE_API = "https://llazyrin.online/api/app";
+    private static final String[] API_ORIGINS = new String[] {
+            "https://llazyrin.online",
+            "https://cdn.llazyrin.online"
+    };
+    private static final String[] PROXY_API_ORIGINS = new String[] {
+            "https://llazyrin.online",
+            "https://cdn.llazyrin.online"
+    };
+    private static final int DEFAULT_DIRECT_CONNECT_MS = 4000;
+    private static final int DEFAULT_DIRECT_READ_MS = 7000;
+    private static final int HANDOFF_DIRECT_CONNECT_MS = 3500;
+    private static final int HANDOFF_DIRECT_READ_MS = 5000;
+    private static final int PROXY_CONNECT_MS = 5000;
+    private static final int PROXY_READ_MS = 8000;
     private static final String PREF_NAME = "goblin_account_vault";
     private static final String PREF_OWN_REFS = "goblin_own_refs";
     private static final String KEY_KNOWN_OWN_REFS = "known_own_ref_codes";
@@ -860,7 +875,8 @@ public class AppAuthManager {
                         });
                         return;
                     }
-                    JSONObject d = postJson(ctx, "/account/cabinet-handoff", new JSONObject(), tok);
+                    JSONObject d = postJsonWithTimeouts(ctx, "/account/cabinet-handoff", new JSONObject(), tok,
+                            HANDOFF_DIRECT_CONNECT_MS, HANDOFF_DIRECT_READ_MS);
                     final boolean ok = d.optBoolean("ok", false);
                     final String url = d.optString("handoff_url", "");
                     final String msg = d.optString("message", d.optString("error", ""));
@@ -909,42 +925,98 @@ public class AppAuthManager {
     }
 
     private static JSONObject postJson(Context ctx, String path, JSONObject body, String bearer) throws Exception {
-        return requestJson(ctx, "POST", path, body, bearer);
+        return requestJson(ctx, "POST", path, body, bearer, DEFAULT_DIRECT_CONNECT_MS, DEFAULT_DIRECT_READ_MS);
+    }
+
+    private static JSONObject postJsonWithTimeouts(Context ctx, String path, JSONObject body, String bearer,
+                                                   int directConnectTimeoutMs, int directReadTimeoutMs) throws Exception {
+        return requestJson(ctx, "POST", path, body, bearer, directConnectTimeoutMs, directReadTimeoutMs);
     }
 
     private static JSONObject getJson(Context ctx, String path, String bearer) throws Exception {
-        return requestJson(ctx, "GET", path, null, bearer);
+        return requestJson(ctx, "GET", path, null, bearer, DEFAULT_DIRECT_CONNECT_MS, DEFAULT_DIRECT_READ_MS);
     }
 
-    private static JSONObject requestJson(Context ctx, String method, String path, JSONObject body, String bearer) throws Exception {
-        boolean vpnAlive = ru.llazyrin.goblinvpn.service.GoblinVpnService.isTunnelActuallyAlive(ctx);
+    private static boolean isAllowedApiHost(String host) {
+        if (host == null) return false;
+        String lower = host.toLowerCase(Locale.ROOT);
+        return "llazyrin.online".equals(lower)
+                || "ru.llazyrin.online".equals(lower)
+                || "cdn.llazyrin.online".equals(lower);
+    }
+
+    private static JSONObject requestJson(Context ctx, String method, String path, JSONObject body, String bearer,
+                                          int directConnectTimeoutMs, int directReadTimeoutMs) throws Exception {
+        boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(ctx);
         Exception lastErr = null;
+        JSONObject lastServerErrorJson = null;
+
         if (vpnAlive) {
+            GoblinVpnService.installLocalProxyAuthenticator();
+            java.net.Proxy localHttpProxy = new java.net.Proxy(
+                    java.net.Proxy.Type.HTTP,
+                    new java.net.InetSocketAddress("127.0.0.1", GoblinVpnService.getLocalHttpProxyPort())
+            );
+            int pConn = (directConnectTimeoutMs <= HANDOFF_DIRECT_CONNECT_MS) ? directConnectTimeoutMs : PROXY_CONNECT_MS;
+            int pRead = (directConnectTimeoutMs <= HANDOFF_DIRECT_CONNECT_MS) ? directReadTimeoutMs : PROXY_READ_MS;
+            for (int i = 0; i < PROXY_API_ORIGINS.length; i++) {
+                String origin = PROXY_API_ORIGINS[i];
+                try {
+                    JSONObject res = executeRequestJson(ctx, origin, method, path, body, bearer, localHttpProxy, pConn, pRead);
+                    int code = res.optInt("_http", 500);
+                    if (code < 500) {
+                        return res;
+                    }
+                    lastServerErrorJson = res;
+                    AppLogger.w(TAG, "API proxy origin " + origin + " returned HTTP " + code + ", trying fallback...");
+                } catch (IOException proxyErr) {
+                    lastErr = proxyErr;
+                    AppLogger.w(TAG, "API proxy request failed on " + origin + ": " + proxyErr.getMessage());
+                }
+            }
+        }
+
+        for (int i = 0; i < API_ORIGINS.length; i++) {
+            String origin = API_ORIGINS[i];
+            int connMs;
+            int readMs;
+            if (i == 0) {
+                connMs = directConnectTimeoutMs;
+                readMs = directReadTimeoutMs;
+            } else if (i == 1) {
+                connMs = (directConnectTimeoutMs <= HANDOFF_DIRECT_CONNECT_MS) ? 2000 : 2500;
+                readMs = (directReadTimeoutMs <= HANDOFF_DIRECT_READ_MS) ? 4000 : 4500;
+            } else {
+                connMs = (directConnectTimeoutMs <= HANDOFF_DIRECT_CONNECT_MS) ? 2500 : 3500;
+                readMs = (directReadTimeoutMs <= HANDOFF_DIRECT_READ_MS) ? 4000 : 5000;
+            }
             try {
-                ru.llazyrin.goblinvpn.service.GoblinVpnService.installLocalProxyAuthenticator();
-                java.net.Proxy localHttpProxy = new java.net.Proxy(
-                        java.net.Proxy.Type.HTTP,
-                        new java.net.InetSocketAddress("127.0.0.1", ru.llazyrin.goblinvpn.service.GoblinVpnService.getLocalHttpProxyPort())
-                );
-                return executeRequestJson(ctx, method, path, body, bearer, localHttpProxy, 6000, 10000);
-            } catch (Exception proxyErr) {
-                lastErr = proxyErr;
+                JSONObject res = executeRequestJson(ctx, origin, method, path, body, bearer, null, connMs, readMs);
+                int code = res.optInt("_http", 500);
+                if (code < 500) {
+                    return res;
+                }
+                lastServerErrorJson = res;
+                AppLogger.w(TAG, "API direct origin " + origin + " returned HTTP " + code + ", trying fallback...");
+            } catch (IOException directErr) {
+                lastErr = directErr;
+                AppLogger.w(TAG, "API direct request failed on " + origin + ": " + directErr.getMessage());
             }
         }
-        try {
-            return executeRequestJson(ctx, method, path, body, bearer, null, 5000, 10000);
-        } catch (Exception directErr) {
-            if (lastErr != null) {
-                throw lastErr;
-            }
-            throw directErr;
+
+        if (lastServerErrorJson != null) {
+            return lastServerErrorJson;
         }
+        if (lastErr != null) {
+            throw lastErr;
+        }
+        throw new IOException("All API origins failed");
     }
 
-    private static JSONObject executeRequestJson(Context ctx, String method, String path, JSONObject body,
+    private static JSONObject executeRequestJson(Context ctx, String originBase, String method, String path, JSONObject body,
                                                  String bearer, java.net.Proxy proxy,
                                                  int connectTimeoutMs, int readTimeoutMs) throws Exception {
-        String currentUrl = BASE_API + path;
+        String currentUrl = originBase + "/api/app" + path;
         String currentMethod = method;
         JSONObject currentBody = body;
 
@@ -954,7 +1026,7 @@ public class AppAuthManager {
                 throw new SecurityException("Insecure protocol rejected for API request: " + url.getProtocol());
             }
             String host = url.getHost() != null ? url.getHost().toLowerCase(Locale.ROOT) : "";
-            if (!"llazyrin.online".equals(host) && !"cdn.llazyrin.online".equals(host)) {
+            if (!isAllowedApiHost(host)) {
                 throw new SecurityException("Untrusted API host rejected: " + host);
             }
 
@@ -1017,7 +1089,7 @@ public class AppAuthManager {
                     throw new SecurityException("Insecure API redirect rejected: " + nextUrl);
                 }
                 String nextHost = nextUrl.getHost() != null ? nextUrl.getHost().toLowerCase(Locale.ROOT) : "";
-                if (!"llazyrin.online".equals(nextHost) && !"cdn.llazyrin.online".equals(nextHost)) {
+                if (!isAllowedApiHost(nextHost)) {
                     throw new SecurityException("Untrusted API redirect host rejected: " + nextHost);
                 }
                 if (code == HttpURLConnection.HTTP_SEE_OTHER) {

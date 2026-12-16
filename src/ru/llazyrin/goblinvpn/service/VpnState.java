@@ -4,5 +4,6 @@ public enum VpnState {
     DISCONNECTED,
     CONNECTING,
     CONNECTED,
+    PAUSED,
     ERROR
 }

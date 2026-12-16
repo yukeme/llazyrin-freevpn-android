@@ -268,6 +268,9 @@ public class MainActivity extends Activity {
     private TextView tvOpenCabinetBtnText;
     private LinearLayout rowPromoAndReferral;
     private boolean cabinetHandoffInFlight = false;
+    private boolean pendingOpenCabinetAfterVpn = false;
+    private boolean cabinetAutoConnectInFlight = false;
+    private Runnable pendingCabinetAutoTimeout = null;
     private boolean launchAdTriggeredThisSession = false;
 
     // VIP Ticker
@@ -422,7 +425,7 @@ public class MainActivity extends Activity {
                                 pendingWaveSelectUi = false;
                             }
                         }
-                        if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING) {
+                        if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING || currentState == VpnState.PAUSED) {
                             VpnServer active = GoblinVpnService.getCurrentServer();
                             if (active != null) {
                                 selectedServer = active;
@@ -431,6 +434,9 @@ public class MainActivity extends Activity {
                         updateUi();
                         if (currentState == VpnState.CONNECTED && previousState != VpnState.CONNECTED) {
                             checkBatteryOptimization();
+                        }
+                        if (currentState == VpnState.CONNECTED && pendingOpenCabinetAfterVpn) {
+                            completeSilentVpnCabinetOpen();
                         }
                     } catch (Exception ignored) {}
                 }
@@ -592,12 +598,15 @@ public class MainActivity extends Activity {
                 public void onStateChanged(VpnState state, VpnServer server) {
                     VpnState previousState = currentState;
                     currentState = state;
-                    if (server != null && (state == VpnState.CONNECTED || state == VpnState.CONNECTING)) {
+                    if (server != null && (state == VpnState.CONNECTED || state == VpnState.CONNECTING || state == VpnState.PAUSED)) {
                         selectedServer = server;
                     }
                     updateUi();
                     if (state == VpnState.CONNECTED && previousState != VpnState.CONNECTED) {
                         checkBatteryOptimization();
+                    }
+                    if (state == VpnState.CONNECTED && pendingOpenCabinetAfterVpn) {
+                        completeSilentVpnCabinetOpen();
                     }
                 }
             });
@@ -1724,7 +1733,59 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void completeSilentVpnCabinetOpen() {
+        pendingOpenCabinetAfterVpn = false;
+        cabinetAutoConnectInFlight = false;
+        if (pendingCabinetAutoTimeout != null) {
+            vipTickerHandler.removeCallbacks(pendingCabinetAutoTimeout);
+            pendingCabinetAutoTimeout = null;
+        }
+        continueCabinetHandoffAndOpen();
+    }
+
     private void openPersonalCabinetInBrowser() {
+        if (isFinishing() || cabinetHandoffInFlight || cabinetAutoConnectInFlight) return;
+        boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(this);
+        if (!vpnAlive) {
+            Intent prep = null;
+            try {
+                prep = VpnService.prepare(this);
+            } catch (Throwable ignored) {}
+            if (prep == null && currentState != VpnState.CONNECTED) {
+                cabinetAutoConnectInFlight = true;
+                pendingOpenCabinetAfterVpn = true;
+                if (tvOpenCabinetBtnText != null) {
+                    tvOpenCabinetBtnText.setText("Подключение VPN…");
+                }
+                Toast.makeText(this, "Подключаем VPN для быстрого входа в кабинет…", Toast.LENGTH_SHORT).show();
+                AppLogger.i("MainActivity", "Silent Auto-VPN initiated for Personal Cabinet");
+                startVpnService();
+                if (GoblinVpnService.isTunnelActuallyAlive(this) && pendingOpenCabinetAfterVpn) {
+                    completeSilentVpnCabinetOpen();
+                    return;
+                }
+                pendingCabinetAutoTimeout = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (pendingOpenCabinetAfterVpn) {
+                            AppLogger.w("MainActivity", "Silent Auto-VPN timed out after 12s; proceeding with handoff");
+                            pendingOpenCabinetAfterVpn = false;
+                            cabinetAutoConnectInFlight = false;
+                            pendingCabinetAutoTimeout = null;
+                            if (!isFinishing()) {
+                                continueCabinetHandoffAndOpen();
+                            }
+                        }
+                    }
+                };
+                vipTickerHandler.postDelayed(pendingCabinetAutoTimeout, 12000L);
+                return;
+            }
+        }
+        continueCabinetHandoffAndOpen();
+    }
+
+    private void continueCabinetHandoffAndOpen() {
         if (isFinishing() || cabinetHandoffInFlight) return;
         cabinetHandoffInFlight = true;
         if (tvOpenCabinetBtnText != null) {
@@ -2196,9 +2257,12 @@ public class MainActivity extends Activity {
     }
 
     private void showManageDevicesDialog() {
+        if (isFinishing()) return;
         try {
             JSONArray arr = new JSONArray(AppAuthManager.getDevicesJson(this));
             final boolean currentBound = AppAuthManager.isCurrentDeviceBound(this);
+            final String myDid = AppAuthManager.getDeviceId(this);
+
             if (arr.length() == 0) {
                 AppAuthManager.syncEntitlement(this, new AppAuthManager.AuthCallback() {
                     @Override
@@ -2208,63 +2272,204 @@ public class MainActivity extends Activity {
                         updateUi();
                     }
                 });
-                new AlertDialog.Builder(this)
-                        .setTitle("Устройства (0 / 3)")
-                        .setMessage("Активные устройства не найдены. Синхронизация запущена — вы можете привязать это устройство прямо сейчас.")
-                        .setPositiveButton("🔗 Привязать это устройство", new DialogInterface.OnClickListener() {
-                            @Override
-                            public void onClick(DialogInterface dialog, int which) {
-                                bindCurrentDeviceFromDialog();
-                            }
-                        })
-                        .setNegativeButton("Закрыть", null)
-                        .show();
-                return;
             }
-            final String[] labels = new String[arr.length()];
-            final String[] ids = new String[arr.length()];
-            final String myDid = AppAuthManager.getDeviceId(this);
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
-                ids[i] = o.optString("device_id", "");
-                String suffix = ids[i].equals(myDid) ? " (Это устройство)" : "";
-                labels[i] = "Слот #" + o.optInt("slot_index", i + 1) + " • " + o.optString("device_model", "Android") + suffix;
+
+            final Dialog dialog = new Dialog(this);
+            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+            dialog.setContentView(R.layout.dialog_manage_devices);
+            dialog.setCancelable(true);
+            dialog.setCanceledOnTouchOutside(true);
+            configureBrandedDialogWindow(dialog, 390);
+
+            TextView tvDevicesTitle = dialog.findViewById(R.id.tvDevicesTitle);
+            View btnCloseDevicesDialog = dialog.findViewById(R.id.btnCloseDevicesDialog);
+            View cardDevicesEmptyNotice = dialog.findViewById(R.id.cardDevicesEmptyNotice);
+            LinearLayout layoutDeviceSlotsContainer = dialog.findViewById(R.id.layoutDeviceSlotsContainer);
+            View btnBindCurrentDevice = dialog.findViewById(R.id.btnBindCurrentDevice);
+
+            if (tvDevicesTitle != null) {
+                tvDevicesTitle.setText("Устройства (" + arr.length() + " / 3)");
             }
-            AlertDialog.Builder builder = new AlertDialog.Builder(this)
-                    .setTitle("Устройства (" + arr.length() + " / 3) — нажмите для отвязки")
-                    .setItems(labels, new DialogInterface.OnClickListener() {
-                        @Override public void onClick(DialogInterface dialog, final int which) {
-                            final String targetDid = ids[which];
-                            if (targetDid != null && targetDid.equals(myDid)) {
-                                new AlertDialog.Builder(MainActivity.this)
-                                        .setTitle("Отвязать текущее устройство?")
-                                        .setMessage("Это устройство будет удалено из списка доверенных слотов. После отвязки потребуется повторно войти или привязать устройство. Продолжить?")
-                                        .setPositiveButton("Отвязать", new DialogInterface.OnClickListener() {
-                                            @Override
-                                            public void onClick(DialogInterface d, int w) {
-                                                performRemoveDevice(targetDid);
-                                            }
-                                        })
-                                        .setNegativeButton("Отмена", null)
-                                        .show();
-                            } else {
-                                performRemoveDevice(targetDid);
-                            }
-                        }
-                    })
-                    .setNegativeButton("Закрыть", null);
-            if (!currentBound) {
-                builder.setPositiveButton("🔗 Привязать это устройство", new DialogInterface.OnClickListener() {
+
+            if (btnCloseDevicesDialog != null) {
+                btnCloseDevicesDialog.setOnClickListener(new View.OnClickListener() {
                     @Override
-                    public void onClick(DialogInterface dialog, int which) {
+                    public void onClick(View v) {
+                        HapticFeedbackHelper.performTick(v);
+                        dialog.dismiss();
+                    }
+                });
+            }
+
+            if (arr.length() == 0) {
+                if (cardDevicesEmptyNotice != null) {
+                    cardDevicesEmptyNotice.setVisibility(View.VISIBLE);
+                }
+                if (layoutDeviceSlotsContainer != null) {
+                    layoutDeviceSlotsContainer.setVisibility(View.GONE);
+                }
+            } else {
+                if (cardDevicesEmptyNotice != null) {
+                    cardDevicesEmptyNotice.setVisibility(View.GONE);
+                }
+                if (layoutDeviceSlotsContainer != null) {
+                    layoutDeviceSlotsContainer.setVisibility(View.VISIBLE);
+                    layoutDeviceSlotsContainer.removeAllViews();
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject o = arr.getJSONObject(i);
+                        final String targetDid = o.optString("device_id", "");
+                        int slotIndex = o.optInt("slot_index", i + 1);
+                        String model = o.optString("device_model", "Android");
+                        if (model == null || model.trim().isEmpty()) {
+                            model = "Android";
+                        }
+                        final boolean isCurrent = targetDid != null && !targetDid.isEmpty() && targetDid.equals(myDid);
+
+                        View row = getLayoutInflater().inflate(R.layout.item_device_slot, layoutDeviceSlotsContainer, false);
+                        TextView tvSlotBadge = row.findViewById(R.id.tvSlotBadge);
+                        TextView tvDeviceModel = row.findViewById(R.id.tvDeviceModel);
+                        TextView tvCurrentDeviceBadge = row.findViewById(R.id.tvCurrentDeviceBadge);
+                        View btnUnbindDevice = row.findViewById(R.id.btnUnbindDevice);
+
+                        if (tvSlotBadge != null) {
+                            tvSlotBadge.setText("#" + slotIndex);
+                            tvSlotBadge.setBackgroundResource(isCurrent ? R.drawable.bg_m3_chip_active : R.drawable.bg_m3_chip);
+                            tvSlotBadge.setTextColor(Color.parseColor(isCurrent ? "#34D399" : "#94A3B8"));
+                        }
+                        if (tvDeviceModel != null) {
+                            tvDeviceModel.setText(model);
+                        }
+                        if (tvCurrentDeviceBadge != null) {
+                            tvCurrentDeviceBadge.setVisibility(isCurrent ? View.VISIBLE : View.GONE);
+                        }
+                        if (btnUnbindDevice != null) {
+                            btnUnbindDevice.setOnClickListener(new View.OnClickListener() {
+                                @Override
+                                public void onClick(View v) {
+                                    HapticFeedbackHelper.performSoftTap(v);
+                                    if (isCurrent) {
+                                        showUnbindCurrentDeviceConfirmDialog(dialog, targetDid);
+                                    } else {
+                                        dialog.dismiss();
+                                        performRemoveDevice(targetDid);
+                                    }
+                                }
+                            });
+                        }
+                        layoutDeviceSlotsContainer.addView(row);
+                    }
+                }
+            }
+
+            if (btnBindCurrentDevice != null) {
+                btnBindCurrentDevice.setVisibility((!currentBound || arr.length() == 0) ? View.VISIBLE : View.GONE);
+                btnBindCurrentDevice.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        HapticFeedbackHelper.performButtonClick(v);
+                        dialog.dismiss();
                         bindCurrentDeviceFromDialog();
                     }
                 });
             }
-            builder.show();
+
+            dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+                @Override
+                public void onDismiss(DialogInterface d) {
+                    hideDialogScrim();
+                }
+            });
+
+            showDialogScrim();
+            try {
+                dialog.show();
+            } catch (Throwable t) {
+                hideDialogScrim();
+            }
         } catch (Exception e) {
             Toast.makeText(this, "Ошибка списка устройств", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    private void showUnbindCurrentDeviceConfirmDialog(final Dialog parentDialog, final String targetDid) {
+        if (isFinishing()) return;
+        final Dialog confirmDialog = new Dialog(this);
+        confirmDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        confirmDialog.setContentView(R.layout.dialog_logout_confirm);
+        confirmDialog.setCancelable(true);
+        confirmDialog.setCanceledOnTouchOutside(true);
+        configureBrandedDialogWindow(confirmDialog, 360);
+
+        TextView tvTitle = confirmDialog.findViewById(R.id.tvLogoutTitle);
+        TextView tvMessage = confirmDialog.findViewById(R.id.tvLogoutMessage);
+        View btnConfirm = confirmDialog.findViewById(R.id.btnConfirmLogout);
+        TextView tvConfirmText = confirmDialog.findViewById(R.id.tvConfirmLogoutText);
+        View btnCancel = confirmDialog.findViewById(R.id.btnCancelLogout);
+        TextView tvCancelText = confirmDialog.findViewById(R.id.tvCancelLogoutText);
+
+        if (tvTitle != null) {
+            tvTitle.setText("Отвязать текущее устройство?");
+        }
+        if (tvMessage != null) {
+            tvMessage.setText("Это устройство будет удалено из списка доверенных слотов. После отвязки потребуется повторно войти или привязать устройство. Продолжить?");
+        }
+        if (tvConfirmText != null) {
+            tvConfirmText.setText("Отвязать");
+        }
+        if (tvCancelText != null) {
+            tvCancelText.setText("Отмена");
+        }
+
+        if (btnConfirm != null) {
+            GradientDrawable crimsonGrad = new GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[] { Color.parseColor("#EF4444"), Color.parseColor("#B91C1C") }
+            );
+            crimsonGrad.setCornerRadius(dpToPx(14));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                btnConfirm.setBackground(new RippleDrawable(
+                        ColorStateList.valueOf(Color.parseColor("#40FFFFFF")),
+                        crimsonGrad,
+                        null
+                ));
+            } else {
+                btnConfirm.setBackground(crimsonGrad);
+            }
+            btnConfirm.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performButtonClick(v);
+                    confirmDialog.dismiss();
+                    if (parentDialog != null && parentDialog.isShowing()) {
+                        parentDialog.dismiss();
+                    }
+                    performRemoveDevice(targetDid);
+                }
+            });
+        }
+
+        if (btnCancel != null) {
+            btnCancel.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performTick(v);
+                    confirmDialog.dismiss();
+                }
+            });
+        }
+
+        confirmDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface d) {
+                if (parentDialog == null || !parentDialog.isShowing()) {
+                    hideDialogScrim();
+                }
+            }
+        });
+
+        try {
+            confirmDialog.show();
+        } catch (Throwable ignored) {}
     }
 
     private void bindCurrentDeviceFromDialog() {
@@ -2345,7 +2550,7 @@ public class MainActivity extends Activity {
         }
         currentState = serviceState;
         VpnServer active = GoblinVpnService.getCurrentServer();
-        if (active != null && (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING)) {
+        if (active != null && (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING || currentState == VpnState.PAUSED)) {
             selectedServer = active;
         }
     }
@@ -2950,6 +3155,31 @@ public class MainActivity extends Activity {
             Intent dcIntent = new Intent(this, GoblinVpnService.class);
             dcIntent.setAction(GoblinVpnService.ACTION_DISCONNECT);
             startService(dcIntent);
+        } else if (currentState == VpnState.PAUSED) {
+            if (AppAuthManager.isAccountBanned(this) || !AppAuthManager.isLoggedInAndVerified(this)) {
+                AuthGatekeeperDialog.checkAndShowIfNeeded(this);
+                return;
+            }
+            if (!AppAuthManager.isApkSignatureValid(this)) {
+                Toast.makeText(this, "Ошибка проверки подлинности приложения", Toast.LENGTH_LONG).show();
+                return;
+            }
+            Intent prepareIntent = VpnService.prepare(this);
+            if (prepareIntent != null) {
+                currentState = VpnState.CONNECTING;
+                updateUi();
+                startActivityForResult(prepareIntent, VPN_REQUEST_CODE);
+                return;
+            }
+            currentState = VpnState.CONNECTING;
+            updateUi();
+            Intent resumeIntent = new Intent(this, GoblinVpnService.class);
+            resumeIntent.setAction(GoblinVpnService.ACTION_RESUME);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(resumeIntent);
+            } else {
+                startService(resumeIntent);
+            }
         } else {
             if (AppAuthManager.isAccountBanned(this) || !AppAuthManager.isLoggedInAndVerified(this)) {
                 AuthGatekeeperDialog.checkAndShowIfNeeded(this);
@@ -4013,6 +4243,21 @@ public class MainActivity extends Activity {
                 }
                 break;
 
+            case PAUSED:
+                statusPill.setBackgroundResource(R.drawable.bg_m3_status_pill_connecting);
+                if (viewStatusDot != null) {
+                    viewStatusDot.setBackgroundResource(R.drawable.bg_status_dot_connecting);
+                }
+                if (tvStatusText != null) {
+                    tvStatusText.setText("НА ПАУЗЕ");
+                    tvStatusText.setTextColor(Color.parseColor("#FBBF24"));
+                }
+                if (tvStatusIp != null) {
+                    tvStatusIp.setText("Туннель приостановлен");
+                    tvStatusIp.setTextColor(Color.parseColor("#FDE68A"));
+                }
+                break;
+
             case ERROR:
             case DISCONNECTED:
             default:
@@ -4127,6 +4372,58 @@ public class MainActivity extends Activity {
                 if (!isSpeedTestActive) {
                     tvPing.setText("...");
                     tvPing.setTextColor(Color.parseColor("#E3B341"));
+                    if (tvPingUnit != null) {
+                        tvPingUnit.setText("мс");
+                    }
+                    if (tvTotalTraffic != null) {
+                        tvTotalTraffic.setText("0.0");
+                        tvTotalTraffic.setTextColor(Color.parseColor("#829484"));
+                    }
+                    if (tvTrafficUnit != null) {
+                        tvTrafficUnit.setText("МБ");
+                    }
+                    if (tvTrafficSubtext != null) {
+                        tvTrafficSubtext.setText("↓ 0 КБ/с • ↑ 0 КБ/с");
+                    }
+                }
+                break;
+
+            case PAUSED:
+                if (isSpeedTestActive) {
+                    restoreTelemetryCardsFromSpeedTest();
+                }
+                pendingWaveSelectUi = false;
+                animatePowerButtonColor(Color.parseColor("#134E3A"));
+                viewPowerBezel.setBackgroundResource(R.drawable.bg_m3_inner_bezel_connecting);
+                viewPowerGlow.setAlpha(0.35f);
+                ivPowerIcon.setImageResource(R.drawable.ic_power_icon);
+                ivPowerIcon.setColorFilter(Color.parseColor("#34D399"));
+                tvPowerStatus.setVisibility(View.VISIBLE);
+                tvPowerStatus.setText("ПРОДОЛЖИТЬ");
+                tvPowerStatus.setTextSize(9.5f);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    tvPowerStatus.setLetterSpacing(0.08f);
+                }
+                tvPowerStatus.setTextColor(Color.parseColor("#34D399"));
+
+                if (starfieldView != null) {
+                    starfieldView.setActiveMode(false);
+                }
+
+                VpnServer pausedTarget = GoblinVpnService.getCurrentServer() != null
+                        ? GoblinVpnService.getCurrentServer()
+                        : getTargetServer();
+                updateSecurityStatusPill(VpnState.PAUSED, pausedTarget);
+
+                stopConnectingPulse();
+                stopGreenWavePulse();
+                stopTelemetry();
+                stopLivePing();
+
+                tvTimer.setText("00:00:00");
+                if (!isSpeedTestActive) {
+                    tvPing.setText("0");
+                    tvPing.setTextColor(Color.parseColor("#829484"));
                     if (tvPingUnit != null) {
                         tvPingUnit.setText("мс");
                     }

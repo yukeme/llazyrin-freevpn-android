@@ -26,6 +26,7 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Log;
+import android.view.View;
 import android.widget.RemoteViews;
 
 import ru.llazyrin.goblinvpn.net.LocalHttpProxyBridge;
@@ -79,6 +80,8 @@ public class GoblinVpnService extends VpnService {
 
     public static final String ACTION_CONNECT = "ru.llazyrin.goblinvpn.CONNECT";
     public static final String ACTION_DISCONNECT = "ru.llazyrin.goblinvpn.DISCONNECT";
+    public static final String ACTION_PAUSE = "ru.llazyrin.goblinvpn.PAUSE";
+    public static final String ACTION_RESUME = "ru.llazyrin.goblinvpn.RESUME";
     public static final String ACTION_STATE_CHANGED = "ru.llazyrin.goblinvpn.STATE_CHANGED";
     public static final String ACTION_RESTORE_NOTIFICATION = "ru.llazyrin.goblinvpn.action.RESTORE_NOTIFICATION";
     public static final String ACTION_FREE_LIMIT_REACHED = "ru.llazyrin.goblinvpn.FREE_LIMIT_REACHED";
@@ -142,6 +145,8 @@ public class GoblinVpnService extends VpnService {
     private static volatile long lastNotifRx = 0;
     private static volatile long lastNotifTx = 0;
     public static volatile boolean isExplicitUserDisconnect = false;
+    private static volatile boolean isPausedByUser = false;
+    private static volatile VpnServer pausedServer = null;
     private static volatile long lastNotifTimeMs = 0;
     private static volatile long lastSpeedRx = 0;
     private static volatile long lastSpeedTx = 0;
@@ -609,6 +614,8 @@ public class GoblinVpnService extends VpnService {
         final GoblinVpnService svc = activeInstance;
 
         isExplicitUserDisconnect = false;
+        isPausedByUser = false;
+        pausedServer = null;
         connectionStageHint = null;
         waveSelecting = false;
         connectedTimestamp = 0;
@@ -941,6 +948,10 @@ public class GoblinVpnService extends VpnService {
         return connectedTimestamp;
     }
 
+    public static boolean isPausedByUser() {
+        return isPausedByUser;
+    }
+
     public static long getFreeSessionRemainingMs() {
         long exp = freeSessionExpireElapsedMs;
         if (exp <= 0L) return 0L;
@@ -1045,8 +1056,12 @@ public class GoblinVpnService extends VpnService {
             connect(server, restrictedTelegram, autoWaveSelect, speculativeWarmStart);
         } else if (ACTION_DISCONNECT.equals(action)) {
             disconnect();
+        } else if (ACTION_PAUSE.equals(action)) {
+            pauseVpn();
+        } else if (ACTION_RESUME.equals(action)) {
+            resumeVpn();
         } else if (ACTION_RESTORE_NOTIFICATION.equals(action)) {
-            if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING) {
+            if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING || currentState == VpnState.PAUSED) {
                 updateNotification(null);
             }
         }
@@ -1057,7 +1072,7 @@ public class GoblinVpnService extends VpnService {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         Log.i(TAG, "onTaskRemoved: Activity task removed/swiped, keeping VPN foreground service active.");
-        if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING) {
+        if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING || currentState == VpnState.PAUSED) {
             updateNotification(null);
         }
         super.onTaskRemoved(rootIntent);
@@ -1112,6 +1127,8 @@ public class GoblinVpnService extends VpnService {
         rotateProxyCredentials();
         ensureHttpProxyBridge();
         isExplicitUserDisconnect = false;
+        isPausedByUser = false;
+        pausedServer = null;
         this.isRestrictedTelegramOnly = restrictedTelegramOnly;
         final AtomicBoolean currentWaveCancel = new AtomicBoolean(false);
         this.waveCancelToken = currentWaveCancel;
@@ -1853,12 +1870,66 @@ public class GoblinVpnService extends VpnService {
     }
 
     /**
+     * Pauses the VPN tunnel while keeping the foreground notification visible with a quick Resume button.
+     */
+    public void pauseVpn() {
+        Log.i(TAG, "Pausing llazyrinVPN service...");
+        isPausedByUser = true;
+        isExplicitUserDisconnect = true;
+        isRunning = false;
+        connectionStageHint = null;
+        waveSelecting = false;
+        pausedServer = currentServer;
+        persistSessionActive(false, null);
+        try {
+            if (waveCancelToken != null) waveCancelToken.set(true);
+        } catch (Throwable ignored) {}
+        activeSessionId.incrementAndGet();
+        synchronized (tunnelLock) {
+            tunnelLock.notifyAll();
+        }
+        final Thread prevWorker = workerThread;
+        if (prevWorker != null) {
+            try { prevWorker.interrupt(); } catch (Exception ignored) {}
+            workerThread = null;
+        }
+        releaseWakeLocks();
+        updateState(VpnState.PAUSED);
+        createNotificationChannel();
+        startForegroundCompat(buildNotification("Пауза", false));
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                stopTunnel();
+                if (!isRunning) {
+                    stopHttpProxyBridge();
+                }
+            }
+        }, "GoblinVpn-Pause").start();
+    }
+
+    /**
+     * Resumes a paused VPN session onto the previously active server (or auto-selects if none).
+     */
+    public void resumeVpn() {
+        Log.i(TAG, "Resuming llazyrinVPN service...");
+        VpnServer target = pausedServer != null ? pausedServer : currentServer;
+        isPausedByUser = false;
+        isExplicitUserDisconnect = false;
+        pausedServer = null;
+        connect(target, isRestrictedTelegramOnly, target == null);
+    }
+
+    /**
      * Safely disconnects the VPN service, closes ParcelFileDescriptor,
      * removes foreground notifications, and stops the service.
      */
     public void disconnect() {
         Log.i(TAG, "Disconnecting llazyrinVPN service asynchronously...");
         isExplicitUserDisconnect = true;
+        isPausedByUser = false;
+        pausedServer = null;
         isRunning = false;
         connectionStageHint = null;
         persistSessionActive(false, null);
@@ -2058,6 +2129,25 @@ public class GoblinVpnService extends VpnService {
                 MAIN_HANDLER.post(notifTrafficRunnable);
             }
             AppLogger.i(TAG, "VPN CONNECTING to " + (currentServer != null ? currentServer.getDisplayName() : "Auto") + "...");
+        } else if (state == VpnState.PAUSED) {
+            releaseWakeLocks();
+            connectedTimestamp = 0;
+            initialUidRxBytes = 0;
+            initialUidTxBytes = 0;
+            lastNotifRx = 0;
+            lastNotifTx = 0;
+            lastNotifTimeMs = 0;
+            lastSpeedRx = 0;
+            lastSpeedTx = 0;
+            lastWasIdleZero = false;
+            MAIN_HANDLER.removeCallbacks(notifTrafficRunnable);
+            AppLogger.i(TAG, "VPN PAUSED");
+            AppTelemetryClient.sendHeartbeat(this, false, null);
+            try {
+                AutoSwitchEngine.getInstance(this).onVpnDisconnected();
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to notify AutoSwitchEngine on pause: " + e.getMessage());
+            }
         }
 
         final StateListener listener = stateListener;
@@ -2195,11 +2285,25 @@ public class GoblinVpnService extends VpnService {
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0
         );
 
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
+                | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+
         Intent dcIntent = new Intent(this, GoblinVpnService.class);
         dcIntent.setAction(ACTION_DISCONNECT);
         PendingIntent piDisconnect = PendingIntent.getService(
-                this, 1, dcIntent,
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0
+                this, 1, dcIntent, piFlags
+        );
+
+        Intent pauseIntent = new Intent(this, GoblinVpnService.class);
+        pauseIntent.setAction(ACTION_PAUSE);
+        PendingIntent piPause = PendingIntent.getService(
+                this, 2, pauseIntent, piFlags
+        );
+
+        Intent resumeIntent = new Intent(this, GoblinVpnService.class);
+        resumeIntent.setAction(ACTION_RESUME);
+        PendingIntent piResume = PendingIntent.getService(
+                this, 2, resumeIntent, piFlags
         );
 
         Notification.Builder builder;
@@ -2229,6 +2333,8 @@ public class GoblinVpnService extends VpnService {
             statusText = "llazyrinVPN: Защита активна";
         } else if (currentState == VpnState.CONNECTING) {
             statusText = "llazyrinVPN: Подключение...";
+        } else if (currentState == VpnState.PAUSED) {
+            statusText = "llazyrinVPN: На паузе";
         } else {
             statusText = "llazyrinVPN: Отключено";
         }
@@ -2238,7 +2344,7 @@ public class GoblinVpnService extends VpnService {
 
         builder.setSmallIcon(R.drawable.ic_launcher)
                 .setContentIntent(piContent)
-                .setOngoing(currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING)
+                .setOngoing(currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING || currentState == VpnState.PAUSED)
                 .setAutoCancel(false)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setPriority(Notification.PRIORITY_MAX)
@@ -2324,7 +2430,17 @@ public class GoblinVpnService extends VpnService {
                 rvExpanded.setTextViewText(R.id.notifTrafficRx, rxStr);
                 rvExpanded.setTextViewText(R.id.notifTrafficTx, txStr);
 
-                // Quick Action Pill Button (Отключить)
+                // Quick Action Pill Buttons (⏸ + Отключить)
+                rvCollapsed.setViewVisibility(R.id.notifBtnPause, View.VISIBLE);
+                rvCollapsed.setTextViewText(R.id.notifBtnPause, "⏸");
+                rvCollapsed.setTextColor(R.id.notifBtnPause, Color.parseColor("#FFFFFF"));
+                rvCollapsed.setOnClickPendingIntent(R.id.notifBtnPause, piPause);
+
+                rvExpanded.setViewVisibility(R.id.notifBtnPause, View.VISIBLE);
+                rvExpanded.setTextViewText(R.id.notifBtnPause, "⏸");
+                rvExpanded.setTextColor(R.id.notifBtnPause, Color.parseColor("#FFFFFF"));
+                rvExpanded.setOnClickPendingIntent(R.id.notifBtnPause, piPause);
+
                 rvCollapsed.setTextViewText(R.id.notifBtnAction, "Отключить");
                 rvCollapsed.setTextColor(R.id.notifBtnAction, Color.parseColor("#FFFFFF"));
                 rvCollapsed.setOnClickPendingIntent(R.id.notifBtnAction, piDisconnect);
@@ -2347,11 +2463,49 @@ public class GoblinVpnService extends VpnService {
                 rvExpanded.setTextViewText(R.id.notifTrafficRx, "Получено: 0 Б");
                 rvExpanded.setTextViewText(R.id.notifTrafficTx, "Передано: 0 Б");
 
-                rvCollapsed.setTextViewText(R.id.notifBtnAction, "Отмена");
+                rvCollapsed.setViewVisibility(R.id.notifBtnPause, View.VISIBLE);
+                rvCollapsed.setTextViewText(R.id.notifBtnPause, "⏸");
+                rvCollapsed.setTextColor(R.id.notifBtnPause, Color.parseColor("#FFFFFF"));
+                rvCollapsed.setOnClickPendingIntent(R.id.notifBtnPause, piPause);
+
+                rvExpanded.setViewVisibility(R.id.notifBtnPause, View.VISIBLE);
+                rvExpanded.setTextViewText(R.id.notifBtnPause, "⏸");
+                rvExpanded.setTextColor(R.id.notifBtnPause, Color.parseColor("#FFFFFF"));
+                rvExpanded.setOnClickPendingIntent(R.id.notifBtnPause, piPause);
+
+                rvCollapsed.setTextViewText(R.id.notifBtnAction, "Отключить");
                 rvCollapsed.setTextColor(R.id.notifBtnAction, Color.parseColor("#FFFFFF"));
                 rvCollapsed.setOnClickPendingIntent(R.id.notifBtnAction, piDisconnect);
 
-                rvExpanded.setTextViewText(R.id.notifBtnAction, "Отмена");
+                rvExpanded.setTextViewText(R.id.notifBtnAction, "Отключить");
+                rvExpanded.setTextColor(R.id.notifBtnAction, Color.parseColor("#FFFFFF"));
+                rvExpanded.setOnClickPendingIntent(R.id.notifBtnAction, piDisconnect);
+            } else if (currentState == VpnState.PAUSED) {
+                String pausedStr = "На паузе • " + serverName;
+                rvCollapsed.setTextViewText(R.id.notifStatusText, pausedStr);
+                rvCollapsed.setTextColor(R.id.notifStatusText, Color.parseColor("#FBBF24"));
+                rvExpanded.setTextViewText(R.id.notifStatusText, pausedStr);
+                rvExpanded.setTextColor(R.id.notifStatusText, Color.parseColor("#FBBF24"));
+
+                rvCollapsed.setTextViewText(R.id.notifTrafficText, "↓ 0 КБ/с • ↑ 0 КБ/с");
+                rvExpanded.setTextViewText(R.id.notifTrafficRx, "Пауза (нажмите ▶ для возобновления)");
+                rvExpanded.setTextViewText(R.id.notifTrafficTx, "↓ 0 КБ/с • ↑ 0 КБ/с");
+
+                rvCollapsed.setViewVisibility(R.id.notifBtnPause, View.VISIBLE);
+                rvCollapsed.setTextViewText(R.id.notifBtnPause, "▶");
+                rvCollapsed.setTextColor(R.id.notifBtnPause, Color.parseColor("#34D399"));
+                rvCollapsed.setOnClickPendingIntent(R.id.notifBtnPause, piResume);
+
+                rvExpanded.setViewVisibility(R.id.notifBtnPause, View.VISIBLE);
+                rvExpanded.setTextViewText(R.id.notifBtnPause, "▶");
+                rvExpanded.setTextColor(R.id.notifBtnPause, Color.parseColor("#34D399"));
+                rvExpanded.setOnClickPendingIntent(R.id.notifBtnPause, piResume);
+
+                rvCollapsed.setTextViewText(R.id.notifBtnAction, "Отключить");
+                rvCollapsed.setTextColor(R.id.notifBtnAction, Color.parseColor("#FFFFFF"));
+                rvCollapsed.setOnClickPendingIntent(R.id.notifBtnAction, piDisconnect);
+
+                rvExpanded.setTextViewText(R.id.notifBtnAction, "Отключить");
                 rvExpanded.setTextColor(R.id.notifBtnAction, Color.parseColor("#FFFFFF"));
                 rvExpanded.setOnClickPendingIntent(R.id.notifBtnAction, piDisconnect);
             } else {
@@ -2363,6 +2517,9 @@ public class GoblinVpnService extends VpnService {
                 rvCollapsed.setTextViewText(R.id.notifTrafficText, "Туннель выключен");
                 rvExpanded.setTextViewText(R.id.notifTrafficRx, "Получено: 0 Б");
                 rvExpanded.setTextViewText(R.id.notifTrafficTx, "Передано: 0 Б");
+
+                rvCollapsed.setViewVisibility(R.id.notifBtnPause, View.GONE);
+                rvExpanded.setViewVisibility(R.id.notifBtnPause, View.GONE);
 
                 rvCollapsed.setTextViewText(R.id.notifBtnAction, "Подключить");
                 rvCollapsed.setTextColor(R.id.notifBtnAction, Color.parseColor("#FFFFFF"));
@@ -2399,7 +2556,7 @@ public class GoblinVpnService extends VpnService {
         }
 
         Notification notification = builder.build();
-        if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING) {
+        if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING || currentState == VpnState.PAUSED) {
             notification.flags |= Notification.FLAG_ONGOING_EVENT | Notification.FLAG_NO_CLEAR | Notification.FLAG_FOREGROUND_SERVICE;
         }
         return notification;

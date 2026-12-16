@@ -79,6 +79,20 @@ public class VpnTileService extends TileService {
             dcIntent.setAction(GoblinVpnService.ACTION_DISCONNECT);
             startService(dcIntent);
             updateTileState(Tile.STATE_INACTIVE, "Отключено");
+        } else if (currentState == VpnState.PAUSED) {
+            Intent prepIntent = VpnService.prepare(this);
+            if (prepIntent != null) {
+                launchMainActivity();
+            } else {
+                Intent resumeIntent = new Intent(this, GoblinVpnService.class);
+                resumeIntent.setAction(GoblinVpnService.ACTION_RESUME);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(resumeIntent);
+                } else {
+                    startService(resumeIntent);
+                }
+                updateTileState(Tile.STATE_ACTIVE, "Подключение...");
+            }
         } else {
             // Check if VpnService permission has already been granted
             Intent prepIntent = VpnService.prepare(this);
@@ -145,6 +159,8 @@ public class VpnTileService extends TileService {
             updateTileState(Tile.STATE_ACTIVE, subtitle);
         } else if (state == VpnState.CONNECTING) {
             updateTileState(Tile.STATE_ACTIVE, "Подключение...");
+        } else if (state == VpnState.PAUSED) {
+            updateTileState(Tile.STATE_INACTIVE, "На паузе");
         } else {
             updateTileState(Tile.STATE_INACTIVE, "Отключено");
         }

@@ -13,6 +13,7 @@ import android.net.NetworkInfo;
 import android.net.TrafficStats;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
@@ -34,6 +35,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -120,6 +122,10 @@ public class AutoSwitchEngine {
 
     private final Context appContext;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Handler retryHandler;
+    private final Object retryScheduleLock = new Object();
+    private volatile Runnable pendingRetryRunnable = null;
+    private final java.util.concurrent.atomic.AtomicInteger connectRetryRound = new java.util.concurrent.atomic.AtomicInteger(0);
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, new ThreadFactory() {
         private int count = 0;
         @Override
@@ -246,6 +252,10 @@ public class AutoSwitchEngine {
 
     private AutoSwitchEngine(Context context) {
         this.appContext = context;
+        HandlerThread retryThread = new HandlerThread("GoblinPersistentRetry", Process.THREAD_PRIORITY_BACKGROUND);
+        retryThread.setDaemon(true);
+        retryThread.start();
+        this.retryHandler = new Handler(retryThread.getLooper());
         loadInitialCandidates();
         registerNetworkListener();
         initPredictiveRoutingNode();
@@ -461,6 +471,8 @@ public class AutoSwitchEngine {
      * Сбрасывает счетчики сбоев и историю неудавшихся попыток текущей сессии.
      */
     public synchronized void notifyHandshakeSucceeded(VpnServer server) {
+        cancelPendingConnectRetry();
+        connectRetryRound.set(0);
         initialFailoverAttempts.set(0);
         waveSweepsInConnectCycle.set(0);
         emergencySweepRetries.set(0);
@@ -489,6 +501,162 @@ public class AutoSwitchEngine {
         void onServerSelected(VpnServer server);
     }
 
+    private void cancelPendingConnectRetry() {
+        synchronized (retryScheduleLock) {
+            if (pendingRetryRunnable != null) {
+                retryHandler.removeCallbacks(pendingRetryRunnable);
+                pendingRetryRunnable = null;
+            }
+        }
+    }
+
+    private boolean hasPendingConnectRetry() {
+        synchronized (retryScheduleLock) {
+            return pendingRetryRunnable != null;
+        }
+    }
+
+    private void clearTransientRetryState(int round) {
+        sessionHandshakeFailedKeys.clear();
+        sessionWaveFailedKeys.clear();
+        synchronized (recentSwitchedServerKeys) {
+            recentSwitchedServerKeys.clear();
+        }
+        failedServerCooldowns.clear();
+        serverFailureCounts.clear();
+        try {
+            ServerPenaltyManager spm = ServerPenaltyManager.getInstance(appContext);
+            if (round >= 2) {
+                spm.resetAll();
+            } else {
+                spm.pruneExpiredAndDecay();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void ensureEmergencyReserveInCandidateMix() {
+        try {
+            List<VpnServer> reserve = EmergencyConfigStorage.loadEmergencyReserve(appContext);
+            if (reserve == null || reserve.isEmpty()) return;
+            Set<String> existingKeys = new HashSet<>();
+            for (VpnServer cs : candidateServers) {
+                if (cs != null && cs.getServerKey() != null) {
+                    existingKeys.add(cs.getServerKey().toLowerCase(Locale.ROOT));
+                }
+            }
+            for (VpnServer rs : reserve) {
+                if (rs != null && rs.getHost() != null && !rs.getHost().trim().isEmpty()) {
+                    String k = rs.getServerKey().toLowerCase(Locale.ROOT);
+                    if (existingKeys.add(k)) {
+                        candidateServers.add(rs);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void triggerPersistentRetryRound(final VpnServer failedServer, final boolean isCellular) {
+        if (GoblinVpnService.isExplicitUserDisconnect) {
+            cancelPendingConnectRetry();
+            connectRetryRound.set(0);
+            return;
+        }
+        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+        if (!prefs.isAutoServerMode() && !prefs.isAutoSwitchServerEnabled()) {
+            GoblinVpnService.onPinnedConnectionFailed(failedServer,
+                    "Сервер " + (failedServer != null ? failedServer.getDisplayName() : "") + " не отвечает (автопереключение выключено)");
+            return;
+        }
+        if (hasPendingConnectRetry()) {
+            AppLogger.d(TAG, "Persistent retry round already scheduled; skipping duplicate trigger.");
+            return;
+        }
+
+        final int round = connectRetryRound.incrementAndGet();
+        initialFailoverAttempts.set(0);
+        waveSweepsInConnectCycle.set(0);
+        emergencySweepRetries.set(0);
+        clearTransientRetryState(round);
+
+        if (isCellular) {
+            try {
+                WhitelistPoolManager.getInstance(appContext).triggerEmergencyRefresh();
+            } catch (Throwable ignored) {}
+        } else {
+            refreshWifiSubscriptionCandidatesAsync();
+            try {
+                CommunityPoolManager.getInstance(appContext).fetchTopServersAsync(null);
+            } catch (Throwable ignored) {}
+        }
+        ensureEmergencyReserveInCandidateMix();
+
+        GoblinVpnService.setConnectionStageHint("Поиск рабочего узла (раунд " + round + ")…");
+        scheduleNextConnectRound(round, isCellular);
+    }
+
+    private void scheduleNextConnectRound(final int round, final boolean isCellular) {
+        if (GoblinVpnService.isExplicitUserDisconnect) {
+            cancelPendingConnectRetry();
+            connectRetryRound.set(0);
+            return;
+        }
+        long baseMs = (round <= 1) ? 3000L : ((round == 2) ? 5000L : 8000L);
+        long maxJitterMs = (round <= 1) ? 750L : ((round == 2) ? 1000L : 2000L);
+        long jitterMs = ThreadLocalRandom.current().nextLong(maxJitterMs + 1L);
+        final long delayMs = Math.min(10_000L, baseMs + jitterMs);
+
+        final Runnable retryTask = new Runnable() {
+            @Override
+            public void run() {
+                synchronized (retryScheduleLock) {
+                    if (pendingRetryRunnable != this) {
+                        return;
+                    }
+                    pendingRetryRunnable = null;
+                }
+                if (GoblinVpnService.isExplicitUserDisconnect) {
+                    connectRetryRound.set(0);
+                    return;
+                }
+                final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+                if (!prefs.isAutoServerMode() && !prefs.isAutoSwitchServerEnabled()) {
+                    return;
+                }
+                boolean cellularNow = WhitelistPoolManager.isRunningOnCellular(appContext);
+                AppLogger.i(TAG, "🔄 [Persistent Retry #" + round + "] Launching fresh "
+                        + (cellularNow ? "cellular wave" : "Wi-Fi fast-race") + " reconnect round...");
+                if (cellularNow) {
+                    seamlessConnectToWaveSearch("Поиск рабочего узла (раунд " + round + ")");
+                } else {
+                    selectWifiServerFast(new ServerSelectCallback() {
+                        @Override
+                        public void onServerSelected(VpnServer selected) {
+                            if (GoblinVpnService.isExplicitUserDisconnect) return;
+                            if (selected != null) {
+                                AppLogger.i(TAG, "⚡ [Persistent Retry #" + round + "] Wi-Fi fast-race selected "
+                                        + selected.getDisplayName() + " [" + selected.getHost() + "]");
+                                seamlessConnectToServer(selected, "Поиск рабочего узла Wi-Fi (раунд " + round + ")");
+                            } else {
+                                AppLogger.w(TAG, "⚠️ [Persistent Retry #" + round + "] Wi-Fi fast-race yielded null; scheduling next round...");
+                                triggerPersistentRetryRound(null, false);
+                            }
+                        }
+                    });
+                }
+            }
+        };
+
+        synchronized (retryScheduleLock) {
+            if (pendingRetryRunnable != null) {
+                retryHandler.removeCallbacks(pendingRetryRunnable);
+            }
+            pendingRetryRunnable = retryTask;
+            retryHandler.postDelayed(retryTask, delayMs);
+        }
+        AppLogger.i(TAG, "⏳ [Persistent Retry #" + round + "] Scheduled next "
+                + (isCellular ? "cellular" : "Wi-Fi") + " reconnect round in " + delayMs + "ms.");
+    }
+
     public synchronized void clearServerCooldownAndPenalty(String serverKey) {
         if (serverKey == null || serverKey.trim().isEmpty()) return;
         failedServerCooldowns.remove(serverKey);
@@ -502,6 +670,8 @@ public class AutoSwitchEngine {
     }
 
     public synchronized void notifyUserInitiatedConnect() {
+        cancelPendingConnectRetry();
+        connectRetryRound.set(0);
         initialFailoverAttempts.set(0);
         waveSweepsInConnectCycle.set(0);
         emergencySweepRetries.set(0);
@@ -731,6 +901,14 @@ public class AutoSwitchEngine {
             List<VpnServer> comm = CommunityPoolManager.getInstance(appContext).getTopCommunityServers();
             if (comm != null) {
                 for (VpnServer cs : comm) addUniqueWifiCandidate(cs, allRaw, seen);
+            }
+        } catch (Throwable ignored) {}
+
+        // 5b. EmergencyConfigStorage reserve nodes
+        try {
+            List<VpnServer> emergency = EmergencyConfigStorage.loadEmergencyReserve(appContext);
+            if (emergency != null) {
+                for (VpnServer es : emergency) addUniqueWifiCandidate(es, allRaw, seen);
             }
         } catch (Throwable ignored) {}
 
@@ -1130,6 +1308,14 @@ public class AutoSwitchEngine {
         try {
             for (VpnServer subS : candidateServers) {
                 addUniqueCellularCandidate(subS, allRaw, seen, excluded);
+            }
+        } catch (Throwable ignored) {}
+
+        // 4b. EmergencyConfigStorage reserve nodes
+        try {
+            List<VpnServer> emergency = EmergencyConfigStorage.loadEmergencyReserve(appContext);
+            if (emergency != null) {
+                for (VpnServer es : emergency) addUniqueCellularCandidate(es, allRaw, seen, excluded);
             }
         } catch (Throwable ignored) {}
 
@@ -1543,12 +1729,18 @@ public class AutoSwitchEngine {
             }
         }
 
-        AppLogger.w(TAG, "⚠️ Cellular waves scanned " + maxScan + " TCP-alive nodes with 0 HTTP-204 hits; stopping cleanly without blind fallback.");
+        AppLogger.w(TAG, "⚠️ Cellular waves scanned " + maxScan + " TCP-alive nodes with 0 HTTP-204 hits; triggering persistent retry round.");
+        if (!GoblinVpnService.isExplicitUserDisconnect && (cancelFlag == null || !cancelFlag.get())) {
+            final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+            if (prefs.isAutoServerMode() || prefs.isAutoSwitchServerEnabled()) {
+                triggerPersistentRetryRound(null, true);
+            }
+        }
         return null;
     }
 
     public synchronized void onInitialConnectFailed(final VpnServer failedServer) {
-        NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
         boolean isCellular = WhitelistPoolManager.isRunningOnCellular(appContext);
 
         // If user selected a specific manual server AND disabled auto-switch, NEVER change servers!
@@ -1586,16 +1778,8 @@ public class AutoSwitchEngine {
 
         int maxAttempts = isCellular ? 4 : (prefs.isAutoSwitchServerEnabled() ? 8 : 4);
         if (attempt > maxAttempts) {
-            AppLogger.w(TAG, "🛑 Failover cycle reached " + maxAttempts + " attempts without establishing tunnel. Stopping cleanly instead of endless wave loop.");
-            initialFailoverAttempts.set(0);
-            waveSweepsInConnectCycle.set(0);
-            if (isCellular) {
-                WhitelistPoolManager.getInstance(appContext).triggerEmergencyRefresh();
-            }
-            GoblinVpnService.onPinnedConnectionFailed(failedServer,
-                    isCellular
-                            ? "Не удалось автоматически подключиться на мобильной сети. Выберите сервер вручную или повторите попытку"
-                            : "Не удалось автоматически подключиться по Wi-Fi. Выберите сервер вручную или повторите попытку");
+            AppLogger.w(TAG, "🔄 Failover cycle reached " + maxAttempts + " attempts without establishing tunnel. Entering persistent retry orchestrator...");
+            triggerPersistentRetryRound(failedServer, isCellular);
             return;
         }
 
@@ -1632,10 +1816,7 @@ public class AutoSwitchEngine {
                             + next.getDisplayName() + " [" + next.getHost() + "]");
                     seamlessConnectToServer(next, "Прямой подбор узла (попытка " + attempt + ")");
                 } else {
-                    initialFailoverAttempts.set(0);
-                    waveSweepsInConnectCycle.set(0);
-                    GoblinVpnService.onPinnedConnectionFailed(failedServer,
-                            "Не удалось автоматически подключиться на мобильной сети. Выберите сервер вручную или повторите попытку");
+                    triggerPersistentRetryRound(failedServer, true);
                 }
             }
             return;
@@ -1676,9 +1857,7 @@ public class AutoSwitchEngine {
                                     + selected.getDisplayName() + " [" + selected.getHost() + "]");
                             seamlessConnectToServer(selected, "Быстрый автоподбор Wi-Fi (попытка " + attempt + ")");
                         } else {
-                            initialFailoverAttempts.set(0);
-                            GoblinVpnService.onPinnedConnectionFailed(failedServer,
-                                    "Не удалось автоматически подключиться по Wi-Fi. Выберите сервер вручную или повторите попытку");
+                            triggerPersistentRetryRound(failedServer, false);
                         }
                     }
                 });
@@ -1909,6 +2088,8 @@ public class AutoSwitchEngine {
             return;
         }
         if (state == VpnState.CONNECTED || state == VpnState.CONNECTING) {
+            cancelPendingConnectRetry();
+            connectRetryRound.set(0);
             handoverExecutor.execute(new Runnable() {
                 @Override
                 public void run() {
@@ -2009,6 +2190,8 @@ public class AutoSwitchEngine {
             return;
         }
 
+        cancelPendingConnectRetry();
+        connectRetryRound.set(0);
         standbyPool.clear();
         verifiedCellularQueue.clear();
         isEmergencySweeping.set(false);
@@ -2025,7 +2208,7 @@ public class AutoSwitchEngine {
                         return;
                     }
 
-                    NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+                    final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
                     String selectedHost = prefs.getSelectedServerHost();
                     boolean isCellular = WhitelistPoolManager.isRunningOnCellular(appContext);
 
@@ -2174,6 +2357,8 @@ public class AutoSwitchEngine {
     }
 
     public synchronized void onVpnConnected(VpnServer server) {
+        cancelPendingConnectRetry();
+        connectRetryRound.set(0);
         this.currentConnectedServer = server;
         this.lastSwitchTimestampMs = SystemClock.elapsedRealtime();
         this.connectedSessionStartMs = this.lastSwitchTimestampMs;
@@ -2205,6 +2390,13 @@ public class AutoSwitchEngine {
         this.consecutiveDropCount = 0;
         this.consecutiveDegradationCount = 0;
         this.currentSwitchCooldownMs = BASE_SWITCH_COOLDOWN_MS;
+        if (GoblinVpnService.isExplicitUserDisconnect || !hasPendingConnectRetry()) {
+            cancelPendingConnectRetry();
+            connectRetryRound.set(0);
+        } else {
+            AppLogger.i(TAG, "⏳ Preserving pending persistent retry round #" + connectRetryRound.get()
+                    + " across non-explicit disconnect.");
+        }
         stopMonitoring();
     }
 
@@ -2213,7 +2405,7 @@ public class AutoSwitchEngine {
      * или непредвиденном завершении цикла Xray.
      */
     public synchronized void onTunnelDroppedUnexpectedly(VpnServer failedServer, String reason) {
-        NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
         boolean isCellular = WhitelistPoolManager.isRunningOnCellular(appContext);
 
         // If Auto-Switch is OFF or user locked a manual server with Auto-Switch OFF, never switch servers!
@@ -2323,7 +2515,7 @@ public class AutoSwitchEngine {
     }
 
     public synchronized void onAutoSwitchPreferenceChanged() {
-        NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
         if (prefs.isAutoSwitchServerEnabled()) {
             if (GoblinVpnService.getCurrentState() == VpnState.CONNECTED) {
                 startMonitoring();
@@ -2349,7 +2541,7 @@ public class AutoSwitchEngine {
         }, BENCHMARK_INTERVAL_SECONDS, BENCHMARK_INTERVAL_SECONDS, TimeUnit.SECONDS);
 
         // 2. Периодическая проверка качества соединения только при включённом автопереключении
-        NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
         if (prefs.isAutoSwitchServerEnabled()) {
             startHealthCheckSchedule();
         }
@@ -2438,7 +2630,7 @@ public class AutoSwitchEngine {
                             || GoblinVpnService.getCurrentState() != VpnState.CONNECTED) {
                         return;
                     }
-                    NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+                    final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
                     VpnServer active = currentConnectedServer;
 
                     if (!GoblinVpnService.isTunnelActuallyAlive(appContext)) {
@@ -2493,7 +2685,7 @@ public class AutoSwitchEngine {
 
     private void recoverAfterWakeDrop(final VpnServer stalledServer, final String reason) {
         if (GoblinVpnService.isExplicitUserDisconnect) return;
-        NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
         if (prefs.isAutoSwitchServerEnabled()) {
             onTunnelDroppedUnexpectedly(stalledServer, reason);
             return;
@@ -2526,6 +2718,8 @@ public class AutoSwitchEngine {
                             seamlessConnectToServer(selected, reason);
                         } else if (stalledServer != null) {
                             seamlessConnectToServer(stalledServer, reason);
+                        } else if (prefs.isAutoServerMode() || prefs.isAutoSwitchServerEnabled()) {
+                            triggerPersistentRetryRound(null, false);
                         } else {
                             GoblinVpnService.syncDisconnectedFromSystem(appContext);
                         }
@@ -2588,6 +2782,7 @@ public class AutoSwitchEngine {
                     }
                     if (allBypass == null || allBypass.isEmpty()) {
                         AppLogger.w(TAG, "No candidate bypass servers found in storage!");
+                        triggerPersistentRetryRound(currentConnectedServer, WhitelistPoolManager.isRunningOnCellular(appContext));
                         return;
                     }
 
@@ -2618,6 +2813,7 @@ public class AutoSwitchEngine {
                     int total = eligible.size();
                     if (total == 0) {
                         AppLogger.w(TAG, "No eligible servers to sweep!");
+                        triggerPersistentRetryRound(active, WhitelistPoolManager.isRunningOnCellular(appContext));
                         return;
                     }
 
@@ -2696,11 +2892,10 @@ public class AutoSwitchEngine {
                     } else {
                         int retryCount = emergencySweepRetries.incrementAndGet();
                         if (retryCount > MAX_EMERGENCY_SWEEP_RETRIES) {
-                            AppLogger.w(TAG, "🛑 Emergency pool sweep exceeded " + MAX_EMERGENCY_SWEEP_RETRIES
-                                    + " retries without finding a working node. Stopping cleanly.");
+                            AppLogger.w(TAG, "🔄 Emergency pool sweep exceeded " + MAX_EMERGENCY_SWEEP_RETRIES
+                                    + " retries without finding a working node. Falling back to persistent retry orchestrator...");
                             emergencySweepRetries.set(0);
-                            GoblinVpnService.onPinnedConnectionFailed(active,
-                                    "Не удалось найти рабочий узел. Повторите попытку позже");
+                            triggerPersistentRetryRound(active, WhitelistPoolManager.isRunningOnCellular(appContext));
                         } else {
                             AppLogger.w(TAG, "Full pool sweep completed (" + retryCount + "/" + MAX_EMERGENCY_SWEEP_RETRIES
                                     + "), no nodes responded. Retrying in 8s...");
@@ -2744,7 +2939,7 @@ public class AutoSwitchEngine {
      * Фоновый бенчмарк: тестирует доступные узлы и обновляет горячий резерв (Hot Standby).
      */
     private void runStandbyBenchmark() {
-        NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
         boolean isCellular = WhitelistPoolManager.isRunningOnCellular(appContext);
         if (isCellular && !prefs.isAutoSwitchServerEnabled()) {
             return; // Zero background cellular benchmarking when Auto-Switch is OFF
@@ -2941,7 +3136,7 @@ public class AutoSwitchEngine {
             }
         }
 
-        NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
         if (!prefs.isAutoSwitchServerEnabled()) {
             return;
         }
@@ -3179,7 +3374,7 @@ public class AutoSwitchEngine {
         intent.setAction(GoblinVpnService.ACTION_CONNECT);
         intent.putExtra(GoblinVpnService.EXTRA_AUTO_WAVE_SELECT, true);
 
-        NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
         if (prefs.isRestrictedTelegramOnly()) {
             intent.putExtra(GoblinVpnService.EXTRA_RESTRICTED_TELEGRAM_ONLY, true);
         }
@@ -3215,7 +3410,7 @@ public class AutoSwitchEngine {
             intent.putExtra(GoblinVpnService.EXTRA_SPECULATIVE_WARM_START, true);
         }
 
-        NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
         if (prefs.isRestrictedTelegramOnly()) {
             intent.putExtra(GoblinVpnService.EXTRA_RESTRICTED_TELEGRAM_ONLY, true);
         }

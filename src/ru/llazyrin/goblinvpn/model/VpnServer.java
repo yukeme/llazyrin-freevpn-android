@@ -20,6 +20,9 @@ public class VpnServer implements Serializable {
     private int mobileTier = 0; // 1 = High probability (~15), 2 = Medium (~10), 3 = Low (~5)
     private String transport;
     private String flow;
+    private transient boolean provenOnWifi;
+    private transient boolean provenOnCellular;
+    private transient long provenLastSuccessMs;
 
     public VpnServer(String rawUri, String host, int port, String flag, String country, String remark, int pingMs) {
         this.rawUri = rawUri;
@@ -196,6 +199,34 @@ public class VpnServer implements Serializable {
 
     public void setMobileTier(int mobileTier) {
         this.mobileTier = mobileTier;
+    }
+
+    public boolean isProvenOnWifi() {
+        return provenOnWifi;
+    }
+
+    public void setProvenOnWifi(boolean provenOnWifi) {
+        this.provenOnWifi = provenOnWifi;
+    }
+
+    public boolean isProvenOnCellular() {
+        return provenOnCellular;
+    }
+
+    public void setProvenOnCellular(boolean provenOnCellular) {
+        this.provenOnCellular = provenOnCellular;
+    }
+
+    public long getProvenLastSuccessMs() {
+        return provenLastSuccessMs;
+    }
+
+    public void setProvenLastSuccessMs(long provenLastSuccessMs) {
+        this.provenLastSuccessMs = provenLastSuccessMs;
+    }
+
+    public boolean isProvenAny() {
+        return provenOnWifi || provenOnCellular;
     }
 
     public String getDisplayName() {

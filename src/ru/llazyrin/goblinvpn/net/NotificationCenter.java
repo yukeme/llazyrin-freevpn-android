@@ -56,6 +56,7 @@ public class NotificationCenter {
     public static final String KEY_INSTALLED_CHANGELOG = "installed_patch_changelog";
     public static final String KEY_INSTALLED_CHANGELOG_VC = "installed_patch_changelog_vc";
     public static final String KEY_LAST_READ_PATCH_VC = "last_read_patch_vc";
+    public static final String KEY_NOTIFICATIONS_ENABLED = "notifications_enabled";
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static volatile NotificationListener activeListener = null;
@@ -190,11 +191,34 @@ public class NotificationCenter {
         }
     }
 
+    public static boolean isNotificationsEnabled(Context context) {
+        if (context == null) return true;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        return prefs.getBoolean(KEY_NOTIFICATIONS_ENABLED, true);
+    }
+
+    public static void setNotificationsEnabled(Context context, boolean enabled) {
+        if (context == null) return;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit().putBoolean(KEY_NOTIFICATIONS_ENABLED, enabled).apply();
+        if (!enabled) {
+            try {
+                NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.cancel(NOTIF_ID_ANNOUNCEMENT);
+                    nm.cancel(NOTIF_ID_UPDATE);
+                    nm.cancel(AppUpdateManager.NOTIF_ID_UPDATE_TRAY);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
     /**
      * Отправка системного push/tray уведомления через NotificationManager.
      */
     public static void sendTrayNotification(Context context, int notificationId, String title, String summary, String fullBody) {
         if (context == null) return;
+        if (!isNotificationsEnabled(context)) return;
         ensureChannelCreated(context);
 
         try {

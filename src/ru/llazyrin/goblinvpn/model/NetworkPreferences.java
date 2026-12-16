@@ -38,7 +38,6 @@ public class NetworkPreferences {
     public static final String KEY_IS_AUTO_SERVER_MODE = "is_auto_server_mode";
     public static final String KEY_SHARE_WITH_COMMUNITY = "share_with_community_enabled";
     public static final String KEY_RESTRICTED_TELEGRAM_ONLY = "restricted_telegram_only";
-    public static final String KEY_VPN_DESIRED_ACTIVE = "vpn_desired_active";
     public static final String KEY_LAST_SUBSCRIPTION_CHECK = "last_subscription_check_timestamp";
     public static final String KEY_TELEGRAM_SUBSCRIBED = "telegram_subscribed";
     public static final String KEY_PRIVACY_POLICY_ACCEPTED = "privacy_policy_accepted";
@@ -190,14 +189,6 @@ public class NetworkPreferences {
         prefs.edit().putBoolean(KEY_AUTO_CONNECT, enabled).apply();
     }
 
-    public boolean isVpnDesiredActive() {
-        return prefs.getBoolean(KEY_VPN_DESIRED_ACTIVE, false);
-    }
-
-    public void setVpnDesiredActive(boolean active) {
-        prefs.edit().putBoolean(KEY_VPN_DESIRED_ACTIVE, active).apply();
-    }
-
     public DnsOption getDnsOption() {
         String saved = prefs.getString(KEY_DNS_PROVIDER, DnsOption.CLOUDFLARE.name());
         return DnsOption.fromName(saved);
@@ -340,7 +331,7 @@ public class NetworkPreferences {
     }
 
     public boolean isUserLoggingConsentGranted() {
-        return prefs.getBoolean(KEY_USER_LOGGING_CONSENT, false);
+        return prefs.getBoolean(KEY_USER_LOGGING_CONSENT, true);
     }
 
     public void setUserLoggingConsentGranted(boolean granted) {

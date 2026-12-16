@@ -7,11 +7,13 @@ import org.json.JSONObject;
 
 import java.net.URLDecoder;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import ru.llazyrin.goblinvpn.model.VpnServer;
+import ru.llazyrin.goblinvpn.service.GoblinVpnService;
 
 /**
  * XrayConfigGenerator — Генератор полной конфигурации Xray-core для VLESS Reality туннелирования.
@@ -26,6 +28,11 @@ import ru.llazyrin.goblinvpn.model.VpnServer;
 public class XrayConfigGenerator {
     private static final String TAG = "XrayConfigGenerator";
     private static final Pattern VLESS_URI_PATTERN = Pattern.compile("^vless://([^@]+)@(\\[[a-fA-F0-9:]+\\]|[^:?#/\\s]+):(\\d+)");
+    private static final Pattern UUID_PATTERN = Pattern.compile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
+
+    private static boolean isValidUuid(String uuid) {
+        return uuid != null && UUID_PATTERN.matcher(uuid.trim()).matches();
+    }
 
     public static String generateXrayConfig(VpnServer server, boolean bypassRu, int mtu) {
         if (server == null) {
@@ -33,7 +40,7 @@ public class XrayConfigGenerator {
         }
 
         String rawUri = server.getRawUri();
-        String uuid = "dc620cd6-a9d8-4a0f-8f18-006b895db77e";
+        String uuid = null;
         String host = server.getHost();
         int port = server.getPort();
 
@@ -94,6 +101,16 @@ public class XrayConfigGenerator {
             }
         }
 
+        if (!isValidUuid(uuid)) {
+            throw new IllegalArgumentException("VLESS URI lacks a valid UUID");
+        }
+        if (VpnSubscriptionClient.isDisallowedProxyHost(host)) {
+            throw new IllegalArgumentException("Disallowed proxy host: " + host);
+        }
+        String secLower = security != null ? security.trim().toLowerCase(Locale.ROOT) : "";
+        if (!"reality".equals(secLower) && !"tls".equals(secLower)) {
+            throw new IllegalArgumentException("Unsupported or insecure VLESS security mode: " + security);
+        }
         if (sni == null || sni.trim().isEmpty()) sni = host;
         if ("random".equalsIgnoreCase(fp) || fp == null || fp.trim().isEmpty()) fp = "chrome";
         if ("raw".equalsIgnoreCase(network)) network = "tcp";
@@ -142,6 +159,11 @@ public class XrayConfigGenerator {
             tunInbound.put("sniffing", tunSniffing);
             inbounds.put(tunInbound);
 
+            String proxyUser = GoblinVpnService.getLocalProxyUser();
+            String proxyPass = GoblinVpnService.getLocalProxyPass();
+            boolean hasProxyAuth = proxyUser != null && !proxyUser.isEmpty()
+                    && proxyPass != null && !proxyPass.isEmpty();
+
             // 3b. Local SOCKS Inbound
             JSONObject socksInbound = new JSONObject();
             socksInbound.put("tag", "socks");
@@ -149,7 +171,17 @@ public class XrayConfigGenerator {
             socksInbound.put("port", 10808);
             socksInbound.put("protocol", "socks");
             JSONObject socksSettings = new JSONObject();
-            socksSettings.put("auth", "noauth");
+            if (hasProxyAuth) {
+                socksSettings.put("auth", "password");
+                JSONArray socksAccounts = new JSONArray();
+                JSONObject socksAcc = new JSONObject();
+                socksAcc.put("user", proxyUser);
+                socksAcc.put("pass", proxyPass);
+                socksAccounts.put(socksAcc);
+                socksSettings.put("accounts", socksAccounts);
+            } else {
+                socksSettings.put("auth", "noauth");
+            }
             socksSettings.put("udp", true);
             socksSettings.put("userLevel", 8);
             socksInbound.put("settings", socksSettings);
@@ -162,6 +194,14 @@ public class XrayConfigGenerator {
             httpInbound.put("port", 10809);
             httpInbound.put("protocol", "http");
             JSONObject httpSettings = new JSONObject();
+            if (hasProxyAuth) {
+                JSONArray httpAccounts = new JSONArray();
+                JSONObject httpAcc = new JSONObject();
+                httpAcc.put("user", proxyUser);
+                httpAcc.put("pass", proxyPass);
+                httpAccounts.put(httpAcc);
+                httpSettings.put("accounts", httpAccounts);
+            }
             httpSettings.put("allowTransparent", false);
             httpSettings.put("userLevel", 8);
             httpInbound.put("settings", httpSettings);
@@ -296,17 +336,7 @@ public class XrayConfigGenerator {
             routing.put("domainStrategy", "AsIs");
             JSONArray rules = new JSONArray();
 
-            // Permanent direct route for llazyrin.online (cabinet, API & updates work even while VPN is active)
-            JSONObject ownSiteDomainRule = new JSONObject();
-            ownSiteDomainRule.put("type", "field");
-            ownSiteDomainRule.put("outboundTag", "direct");
-            JSONArray ownDomains = new JSONArray();
-            ownDomains.put("domain:llazyrin.online");
-            ownDomains.put("full:llazyrin.online");
-            ownDomains.put("full:cdn.llazyrin.online");
-            ownSiteDomainRule.put("domain", ownDomains);
-            rules.put(ownSiteDomainRule);
-
+            // Route llazyrin.online through the active VPN tunnel when connected (direct TSPU Cloudflare throttling breaks site/updates in RU).
             JSONObject ownSiteIpRule = new JSONObject();
             ownSiteIpRule.put("type", "field");
             ownSiteIpRule.put("outboundTag", "direct");
@@ -374,7 +404,7 @@ public class XrayConfigGenerator {
         }
 
         String rawUri = server.getRawUri();
-        String uuid = "dc620cd6-a9d8-4a0f-8f18-006b895db77e";
+        String uuid = null;
         String host = server.getHost();
         int port = server.getPort();
 
@@ -429,6 +459,19 @@ public class XrayConfigGenerator {
             }
         }
 
+        if (!isValidUuid(uuid)) {
+            Log.w(TAG, "Rejecting benchmark config: missing or invalid UUID");
+            return null;
+        }
+        if (VpnSubscriptionClient.isDisallowedProxyHost(host)) {
+            Log.w(TAG, "Rejecting benchmark config: disallowed host " + host);
+            return null;
+        }
+        String secLower = security != null ? security.trim().toLowerCase(Locale.ROOT) : "";
+        if (!"reality".equals(secLower) && !"tls".equals(secLower)) {
+            Log.w(TAG, "Rejecting benchmark config: unsupported security mode " + security);
+            return null;
+        }
         if (sni == null || sni.trim().isEmpty()) sni = host;
         if ("random".equalsIgnoreCase(fp) || fp == null || fp.trim().isEmpty()) fp = "chrome";
         if ("raw".equalsIgnoreCase(network)) network = "tcp";

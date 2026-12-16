@@ -229,11 +229,12 @@ public class AppTelemetryClient {
             public void run() {
                 HttpURLConnection conn = null;
                 try {
+                    boolean loggingConsent = NetworkPreferences.getInstance(currentContext).isUserLoggingConsentGranted();
                     String clientId = getOrCreateClientId(currentContext);
-                    String deviceModel = getDeviceModel();
+                    String deviceModel = loggingConsent ? getDeviceModel() : "Android";
                     String appVersion = getAppVersion(currentContext);
-                    String country = (server != null && server.getCountry() != null) ? server.getCountry() : "";
-                    String host = (server != null && server.getHost() != null) ? server.getHost() : "";
+                    String country = (loggingConsent && server != null && server.getCountry() != null) ? server.getCountry() : "";
+                    String host = (loggingConsent && server != null && server.getHost() != null) ? server.getHost() : "";
 
                     JSONObject json = new JSONObject();
                     json.put("client_id", clientId);
@@ -242,7 +243,7 @@ public class AppTelemetryClient {
                     json.put("is_connected", isConnected);
                     json.put("server_country", country);
                     json.put("server_host", host);
-                    json.put("logging_consent", NetworkPreferences.getInstance(currentContext).isUserLoggingConsentGranted());
+                    json.put("logging_consent", loggingConsent);
 
                     byte[] postData = json.toString().getBytes(StandardCharsets.UTF_8);
 
@@ -472,6 +473,11 @@ public class AppTelemetryClient {
      * /api/app/community/servers/share if enabled in NetworkPreferences.
      */
     public static void reportCommunityServerShare(final Context context, final VpnServer server, final int latencyMs, final long speedKbps) {
+        reportCommunityServerShare(context, server, latencyMs, speedKbps, null, true);
+    }
+
+    public static void reportCommunityServerShare(final Context context, final VpnServer server, final int latencyMs,
+                                                  final long speedKbps, final String networkTypeHint, final boolean success) {
         if (context == null || server == null) return;
         init(context);
         final Context currentContext = (appContext != null) ? appContext : context.getApplicationContext();
@@ -480,11 +486,18 @@ public class AppTelemetryClient {
         if (!prefs.isShareWithCommunityEnabled()) {
             return;
         }
-
-        final int effPing = latencyMs > 0 ? latencyMs : server.getPingMs();
-        if (effPing <= 0) {
+        if (CommunityPoolManager.isPrivateOrReservedHost(server.getHost())) {
             return;
         }
+
+        final int effPing = latencyMs > 0 ? latencyMs : server.getPingMs();
+        if (success && effPing <= 0) {
+            return;
+        }
+
+        final String resolvedNetType = (networkTypeHint != null && !networkTypeHint.trim().isEmpty())
+                ? (networkTypeHint.toLowerCase(Locale.ROOT).contains("cell") ? "cellular" : "wifi")
+                : (WhitelistPoolManager.isRunningOnCellular(currentContext) ? "cellular" : "wifi");
 
         String rawKey = server.getServerKey();
         if (rawKey == null || rawKey.trim().isEmpty()) {
@@ -513,6 +526,8 @@ public class AppTelemetryClient {
                     json.put("port", server.getPort());
                     json.put("country", server.getCountry() != null ? server.getCountry() : "");
                     json.put("flag", server.getFlag() != null ? server.getFlag() : "");
+                    json.put("network_type", resolvedNetType);
+                    json.put("success", success);
                     json.put("latency_ms", effPing);
                     json.put("speed_kbps", speedKbps);
                     json.put("timestamp", System.currentTimeMillis());
@@ -524,6 +539,12 @@ public class AppTelemetryClient {
                     conn.setDoOutput(true);
                     conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                     conn.setRequestProperty("Accept", "application/json");
+                    if (AppAuthManager.isLoggedInAndVerified(currentContext)) {
+                        String jwt = AppAuthManager.getAuthToken(currentContext);
+                        if (jwt != null && !jwt.isEmpty()) {
+                            conn.setRequestProperty("Authorization", "Bearer " + jwt);
+                        }
+                    }
                     conn.setFixedLengthStreamingMode(postData.length);
 
                     try (OutputStream os = conn.getOutputStream()) {
@@ -532,7 +553,7 @@ public class AppTelemetryClient {
                     }
 
                     int code = conn.getResponseCode();
-                    Log.d(TAG, "reportCommunityServerShare sent for " + server.getHost() + " (code=" + code + ")");
+                    Log.d(TAG, "reportCommunityServerShare sent for " + server.getHost() + " (net=" + resolvedNetType + ", code=" + code + ")");
                 } catch (Exception e) {
                     Log.w(TAG, "reportCommunityServerShare failed: " + e.getMessage());
                 } finally {
@@ -728,17 +749,40 @@ public class AppTelemetryClient {
 
     private static HttpURLConnection openHttpsConnection(String urlStr) throws IOException {
         URL url = new URL(urlStr);
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        if (!"https".equalsIgnoreCase(url.getProtocol())) {
+            throw new IOException("Rejected non-HTTPS telemetry URL: " + urlStr);
+        }
+        HttpURLConnection conn;
+        if (appContext != null && GoblinVpnService.isTunnelActuallyAlive(appContext)) {
+            java.net.Proxy proxy = new java.net.Proxy(
+                    java.net.Proxy.Type.HTTP,
+                    new java.net.InetSocketAddress("127.0.0.1", 10809)
+            );
+            conn = (HttpURLConnection) url.openConnection(proxy);
+            String proxyAuth = GoblinVpnService.getLocalProxyAuthHeader();
+            if (proxyAuth != null && !proxyAuth.isEmpty()) {
+                conn.setRequestProperty("Proxy-Authorization", proxyAuth);
+            }
+        } else {
+            conn = (HttpURLConnection) url.openConnection();
+        }
+        conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout(TIMEOUT_MS);
         conn.setReadTimeout(TIMEOUT_MS);
-        conn.setRequestProperty("User-Agent", "GoblinVPN/2.4.0 (Android)");
+        conn.setRequestProperty("User-Agent", "GoblinVPN/3.1.7 (Android)");
 
         if (conn instanceof HttpsURLConnection) {
+            HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+            httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
             try {
-                SSLSocketFactory defaultFactory = HttpsURLConnection.getDefaultSSLSocketFactory();
-                ((HttpsURLConnection) conn).setSSLSocketFactory(new TelemetrySSLSocketFactory(defaultFactory));
+                if ("llazyrin.online".equalsIgnoreCase(url.getHost())) {
+                    httpsConn.setSSLSocketFactory(AppUpdateManager.getPinnedSSLSocketFactory());
+                } else {
+                    SSLSocketFactory defaultFactory = HttpsURLConnection.getDefaultSSLSocketFactory();
+                    httpsConn.setSSLSocketFactory(new TelemetrySSLSocketFactory(defaultFactory));
+                }
             } catch (Throwable t) {
-                Log.w(TAG, "Custom SSLSocketFactory setup skipped: " + t.getMessage());
+                throw new IOException("TLS pinning initialization failed: " + t.getMessage(), t);
             }
         }
         return conn;

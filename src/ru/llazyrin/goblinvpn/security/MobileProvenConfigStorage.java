@@ -15,7 +15,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import ru.llazyrin.goblinvpn.MainActivity;
@@ -54,6 +57,25 @@ public class MobileProvenConfigStorage {
     private boolean isLoaded = false;
     private final List<ProvenEntry> wifiEntries = new CopyOnWriteArrayList<>();
     private boolean isWifiLoaded = false;
+
+    public static class ProvenServerRecord {
+        public final VpnServer server;
+        public final boolean workedOnWifi;
+        public final boolean workedOnCellular;
+        public final long lastSuccessMs;
+        public final int successCount;
+        public final int lastLatencyMs;
+
+        public ProvenServerRecord(VpnServer server, boolean workedOnWifi, boolean workedOnCellular,
+                                  long lastSuccessMs, int successCount, int lastLatencyMs) {
+            this.server = server;
+            this.workedOnWifi = workedOnWifi;
+            this.workedOnCellular = workedOnCellular;
+            this.lastSuccessMs = lastSuccessMs;
+            this.successCount = successCount;
+            this.lastLatencyMs = lastLatencyMs;
+        }
+    }
 
     public static class ProvenEntry {
         public String serverKey;
@@ -142,31 +164,25 @@ public class MobileProvenConfigStorage {
             return (now - lastFailureMs) < cooldownMs;
         }
 
-        public VpnServer toVpnServer() {
-            VpnServer s;
-            if (rawUri != null && !rawUri.isEmpty()) {
-                s = VpnSubscriptionClient.parseVlessLine(rawUri);
-                if (s == null) {
-                    s = new VpnServer(rawUri, host, port, flag, country, remark, lastLatencyMs, sni, security);
-                }
-            } else {
-                s = new VpnServer("", host, port, flag, country, remark, lastLatencyMs, sni, security);
-            }
-            s.setAlive(true);
-            s.setPingMs(lastLatencyMs > 0 ? lastLatencyMs : 45);
-            s.setRemark("⭐ Проверен на сотовой связи: " + remark);
-            return s;
+        private static String cleanRemarkText(String raw) {
+            if (raw == null) return "";
+            String cleaned = raw.replace("⭐ Проверен на сотовой связи:", "")
+                    .replace("Проверен на сотовой связи:", "")
+                    .replace("⭐", "")
+                    .trim();
+            return cleaned;
         }
 
-        public VpnServer toWifiVpnServer() {
+        public VpnServer toCleanVpnServer() {
+            String cleanRemark = cleanRemarkText(remark);
             VpnServer s;
             if (rawUri != null && !rawUri.isEmpty()) {
                 s = VpnSubscriptionClient.parseVlessLine(rawUri);
                 if (s == null) {
-                    s = new VpnServer(rawUri, host, port, flag, country, remark, lastLatencyMs, sni, security);
+                    s = new VpnServer(rawUri, host, port, flag, country, cleanRemark, lastLatencyMs, sni, security);
                 }
             } else {
-                s = new VpnServer("", host, port, flag, country, remark, lastLatencyMs, sni, security);
+                s = new VpnServer("", host, port, flag, country, cleanRemark, lastLatencyMs, sni, security);
             }
             s.setAlive(true);
             if (lastLatencyMs > 0 && lastLatencyMs < 9999) {
@@ -175,10 +191,20 @@ public class MobileProvenConfigStorage {
                 s.setPingMs(45);
                 s.setPingMeasured(false);
             }
-            if (remark != null && !remark.trim().isEmpty()) {
-                s.setRemark(remark);
+            if (!cleanRemark.isEmpty()) {
+                s.setRemark(cleanRemark);
             }
             return s;
+        }
+
+        public VpnServer toVpnServer() {
+            VpnServer s = toCleanVpnServer();
+            s.setPingMs(lastLatencyMs > 0 ? lastLatencyMs : 45);
+            return s;
+        }
+
+        public VpnServer toWifiVpnServer() {
+            return toCleanVpnServer();
         }
 
         public double calculateScore() {
@@ -932,6 +958,136 @@ public class MobileProvenConfigStorage {
     public synchronized int getCount() {
         loadFromStash();
         return entries.size();
+    }
+
+    public synchronized boolean isWorkedOnWifi(String serverKey) {
+        if (serverKey == null || serverKey.trim().isEmpty()) return false;
+        loadWifiFromPrefs();
+        long now = System.currentTimeMillis();
+        for (ProvenEntry e : wifiEntries) {
+            if (e != null && serverKey.equalsIgnoreCase(e.serverKey)
+                    && !isDeadOrPrivateHost(e.host)
+                    && (now - e.lastSuccessMs <= MAX_AGE_MS)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public synchronized boolean isWorkedOnCellular(String serverKey) {
+        if (serverKey == null || serverKey.trim().isEmpty()) return false;
+        loadFromStash();
+        long now = System.currentTimeMillis();
+        for (ProvenEntry e : entries) {
+            if (e != null && serverKey.equalsIgnoreCase(e.serverKey)
+                    && !isDeadOrPrivateHost(e.host)
+                    && (now - e.lastSuccessMs <= MAX_AGE_MS)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public synchronized List<ProvenServerRecord> getAllProvenHistory() {
+        loadFromStash();
+        loadWifiFromPrefs();
+        long now = System.currentTimeMillis();
+
+        Map<String, ProvenEntry> cellMap = new LinkedHashMap<>();
+        for (ProvenEntry e : entries) {
+            if (isValidHistoryEntry(e, now)) {
+                String k = normalizeServerKey(e);
+                ProvenEntry prev = cellMap.get(k);
+                if (prev == null || e.lastSuccessMs > prev.lastSuccessMs) {
+                    cellMap.put(k, e);
+                }
+            }
+        }
+
+        Map<String, ProvenEntry> wifiMap = new LinkedHashMap<>();
+        for (ProvenEntry e : wifiEntries) {
+            if (isValidHistoryEntry(e, now)) {
+                String k = normalizeServerKey(e);
+                ProvenEntry prev = wifiMap.get(k);
+                if (prev == null || e.lastSuccessMs > prev.lastSuccessMs) {
+                    wifiMap.put(k, e);
+                }
+            }
+        }
+
+        Map<String, Boolean> allKeys = new LinkedHashMap<>();
+        for (String k : cellMap.keySet()) allKeys.put(k, Boolean.TRUE);
+        for (String k : wifiMap.keySet()) allKeys.put(k, Boolean.TRUE);
+
+        List<ProvenServerRecord> records = new ArrayList<>(allKeys.size());
+        for (String k : allKeys.keySet()) {
+            ProvenEntry cell = cellMap.get(k);
+            ProvenEntry wifi = wifiMap.get(k);
+            boolean workedCell = (cell != null);
+            boolean workedWifi = (wifi != null);
+
+            ProvenEntry primary;
+            if (cell != null && wifi != null) {
+                primary = (cell.lastSuccessMs >= wifi.lastSuccessMs) ? cell : wifi;
+            } else {
+                primary = (cell != null) ? cell : wifi;
+            }
+            if (primary == null) continue;
+
+            long lastSuccess = Math.max(
+                    cell != null ? cell.lastSuccessMs : 0L,
+                    wifi != null ? wifi.lastSuccessMs : 0L
+            );
+            int totalSuccess = (cell != null ? Math.max(1, cell.successCount) : 0)
+                    + (wifi != null ? Math.max(1, wifi.successCount) : 0);
+            int latency = primary.lastLatencyMs;
+            if (latency <= 0 || latency >= 9999) {
+                ProvenEntry secondary = (primary == cell) ? wifi : cell;
+                if (secondary != null && secondary.lastLatencyMs > 0 && secondary.lastLatencyMs < 9999) {
+                    latency = secondary.lastLatencyMs;
+                }
+            }
+
+            VpnServer server = primary.toCleanVpnServer();
+            if (latency > 0 && latency < 9999) {
+                server.setPingMs(latency);
+            }
+            server.setProvenOnWifi(workedWifi);
+            server.setProvenOnCellular(workedCell);
+            server.setProvenLastSuccessMs(lastSuccess);
+            records.add(new ProvenServerRecord(server, workedWifi, workedCell, lastSuccess, totalSuccess, latency));
+        }
+
+        Collections.sort(records, new Comparator<ProvenServerRecord>() {
+            @Override
+            public int compare(ProvenServerRecord a, ProvenServerRecord b) {
+                int tsComp = Long.compare(b.lastSuccessMs, a.lastSuccessMs);
+                if (tsComp != 0) return tsComp;
+                return Integer.compare(b.successCount, a.successCount);
+            }
+        });
+
+        return records;
+    }
+
+    private static String normalizeServerKey(ProvenEntry e) {
+        if (e.serverKey != null && !e.serverKey.trim().isEmpty()) {
+            return e.serverKey.trim().toLowerCase(Locale.ROOT);
+        }
+        String h = e.host != null ? e.host.trim().toLowerCase(Locale.ROOT) : "";
+        return h + ":" + e.port;
+    }
+
+    private static boolean isValidHistoryEntry(ProvenEntry e, long now) {
+        if (e == null || e.host == null || e.host.trim().isEmpty()) return false;
+        if (now - e.lastSuccessMs > MAX_AGE_MS) return false;
+        return !isDeadOrPrivateHost(e.host);
+    }
+
+    private static boolean isDeadOrPrivateHost(String host) {
+        if (host == null || host.trim().isEmpty()) return true;
+        if (MainActivity.isKnownDeadHost(host)) return true;
+        return ru.llazyrin.goblinvpn.net.CommunityPoolManager.isPrivateOrReservedHost(host);
     }
 
     private static byte[] encryptWithDeviceSalt(Context context, String text) {

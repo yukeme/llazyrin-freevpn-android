@@ -69,7 +69,42 @@ public class NotificationInboxDialog {
 
         // Header Views
         final View dotInboxPulse = dialog.findViewById(R.id.dotInboxPulse);
+        final View btnToggleNotifications = dialog.findViewById(R.id.btnToggleNotifications);
+        final TextView tvToggleNotifications = dialog.findViewById(R.id.tvToggleNotifications);
         final FrameLayout btnClose = dialog.findViewById(R.id.btnCloseInboxDialog);
+
+        if (btnToggleNotifications != null && tvToggleNotifications != null) {
+            Runnable refreshNotifToggleUi = new Runnable() {
+                @Override
+                public void run() {
+                    boolean enabled = NotificationCenter.isNotificationsEnabled(activity);
+                    btnToggleNotifications.setBackgroundResource(
+                            enabled ? R.drawable.bg_m3_chip_active : R.drawable.bg_close_btn
+                    );
+                    tvToggleNotifications.setText(enabled ? "🔔 Вкл" : "🔕 Выкл");
+                    tvToggleNotifications.setTextColor(enabled ? 0xFF34D399 : 0xFF94A3B8);
+                }
+            };
+            refreshNotifToggleUi.run();
+            btnToggleNotifications.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performButtonClick(v);
+                    boolean nextState = !NotificationCenter.isNotificationsEnabled(activity);
+                    NotificationCenter.setNotificationsEnabled(activity, nextState);
+                    btnToggleNotifications.setBackgroundResource(
+                            nextState ? R.drawable.bg_m3_chip_active : R.drawable.bg_close_btn
+                    );
+                    tvToggleNotifications.setText(nextState ? "🔔 Вкл" : "🔕 Выкл");
+                    tvToggleNotifications.setTextColor(nextState ? 0xFF34D399 : 0xFF94A3B8);
+                    Toast.makeText(
+                            activity,
+                            nextState ? "Уведомления включены" : "Уведомления выключены",
+                            Toast.LENGTH_SHORT
+                    ).show();
+                }
+            });
+        }
 
         if (dotInboxPulse != null) {
             AlphaAnimation pulse = new AlphaAnimation(0.35f, 1.0f);
@@ -118,7 +153,11 @@ public class NotificationInboxDialog {
                     public void onClick(View v) {
                         HapticFeedbackHelper.performButtonClick(v);
                         dialog.dismiss();
-                        AppUpdateManager.showUpdateDialog(activity, updateInfo, currentVersionName);
+                        if (updateInfo.signature == null || updateInfo.signature.isEmpty() || updateInfo.sha256.isEmpty()) {
+                            AppUpdateManager.checkForUpdates(activity, true);
+                        } else {
+                            AppUpdateManager.showUpdateDialog(activity, updateInfo, currentVersionName);
+                        }
                     }
                 });
             }
@@ -152,6 +191,7 @@ public class NotificationInboxDialog {
         final TextView tvInboxAnnouncementText = dialog.findViewById(R.id.tvInboxAnnouncementText);
         final TextView btnInboxCopyPromo = dialog.findViewById(R.id.btnInboxCopyPromo);
         final TextView btnInboxOpenChannel = dialog.findViewById(R.id.btnInboxOpenChannel);
+        final TextView btnInboxDonate = dialog.findViewById(R.id.btnInboxDonate);
         final LinearLayout rowInboxSupport = dialog.findViewById(R.id.rowInboxSupport);
         final TextView btnDismissInbox = dialog.findViewById(R.id.btnDismissInbox);
 
@@ -175,7 +215,17 @@ public class NotificationInboxDialog {
                 @Override
                 public void onClick(View v) {
                     HapticFeedbackHelper.performButtonClick(v);
-                    openUrl(activity, "https://t.me/llazyrin");
+                    ru.llazyrin.goblinvpn.security.SecureExternalLinks.openTelegram(activity);
+                }
+            });
+        }
+
+        if (btnInboxDonate != null) {
+            btnInboxDonate.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performButtonClick(v);
+                    ru.llazyrin.goblinvpn.security.SecureExternalLinks.openDonate(activity);
                 }
             });
         }

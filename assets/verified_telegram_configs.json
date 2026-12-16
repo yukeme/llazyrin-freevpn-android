@@ -1,38 +1,200 @@
-[
-  {
-    "delay": 70,
-    "host": "178.248.236.229",
-    "tag": "🇩🇪 Германия (Hexdey)",
-    "uri": "vless://a71d6c6d-c95e-4ec1-a892-22e21733bf09@178.248.236.229:443?encryption=none&flow=xtls-rprx-vision&fp=firefox&pbk=_3mkK8SY6YVqws73SUVPKL77tzxDVNUt4ag9J9ec-D0&security=reality&sid=d05a120d3506d2cc&sni=144.hexdey.com&type=raw#%F0%9F%87%A9%F0%9F%87%AA%20%D0%93%D0%B5%D1%80%D0%BC%D0%B0%D0%BD%D0%B8%D1%8F%20%28Hexdey%29"
-  },
-  {
-    "delay": 85,
-    "host": "193.233.199.233",
-    "tag": "🇷🇺 Обход глушилок (Yandex)",
-    "uri": "vless://aefad5ba-0f2f-4ff9-bbb6-33c3c954efce@193.233.199.233:8445?encryption=none&flow=xtls-rprx-vision&security=reality&sni=ya.ru&fp=chrome&pbk=RWBj-TA4G08ldLZg-IZ9tyEhi3WCJKzTZ7qfeyYhXQo&sid=5f72ca3cb6ccd3f7&type=tcp#%F0%9F%87%B7%F0%9F%87%BA%20%D0%9E%D0%B1%D1%85%D0%BE%D0%B4%20%D0%B3%D0%BB%D1%83%D1%88%D0%B8%D0%BB%D0%BE%D0%BA%20%28Yandex%29"
-  },
-  {
-    "delay": 95,
-    "host": "191.217.244.244",
-    "tag": "🇵🇱 Польша",
-    "uri": "vless://e1cf85dd-8de4-44de-86f9-86dd81ae677a@191.217.244.244:443?encryption=none&flow=xtls-rprx-vision&fp=firefox&pbk=n7jBvniXhdIPJbvDf85x0Q9o067VlnnnJplSJd5KDX8&security=reality&sni=gmb.bachidze.com&type=tcp#%F0%9F%87%B5%F0%9F%87%B1%20%D0%9F%D0%BE%D0%BB%D1%8C%D1%88%D0%B0"
-  },
-  {
-    "delay": 115,
-    "host": "193.233.198.117",
-    "tag": "🇩🇪 Германия (Neverspy)",
-    "uri": "vless://03786aa4-21a5-4e7c-83d6-873aafc41217@193.233.198.117:443?encryption=none&flow=xtls-rprx-vision&fp=firefox&pbk=zT-G11tZiOO7DFJD23MCeZC3TwaUJr6NMDHW4CLif1Y&security=reality&sid=5eebb4b74e873b14&sni=de-03.neverspy.tech&type=tcp#%F0%9F%87%A9%F0%9F%87%AA%20%D0%93%D0%B5%D1%80%D0%BC%D0%B0%D0%BD%D0%B8%D1%8F%20%28Neverspy%29"
-  },
-  {
-    "delay": 120,
-    "host": "193.233.199.233",
-    "tag": "🇸🇪 Stockholm Ultra (iCloud)",
-    "uri": "vless://aefad5ba-0f2f-4ff9-bbb6-33c3c954efce@193.233.199.233:8443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=gateway.icloud.com&fp=chrome&pbk=G-gvvhMGDyYjowI5r23AuPbWe4INjqIAIZCFN5lCI2M&sid=5f72ca3cb6ccd3f7&type=tcp#%F0%9F%87%B8%F0%9F%87%AA%20Stockholm%20Ultra"
-  },
-  {
-    "delay": 140,
-    "host": "77.232.40.206",
-    "tag": "🇨🇭 Швейцария",
-    "uri": "vless://c50eae6b-18de-4bdc-a22f-9edda40a57ed@77.232.40.206:443?encryption=none&flow=xtls-rprx-vision&pbk=pPGE5Uacj1AGAB_WLOXB_UUnVBOmuJGH0vTSfmRBKzM&security=reality&sid=2e40144ddc07e8e1&sni=ch02.tunnely.space&type=tcp#%F0%9F%87%A8%F0%9F%87%AD%20%D0%A8%D0%B2%D0%B5%D0%B9%D1%86%D0%B0%D1%80%D0%B8%D1%8F"
-  }
-]
+{
+  "verified_telegram_nodes": [
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=chrome&host=wholebeam.com&mode=auto&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%231"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=chrome&host=wholebeam.com&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%232"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=edge&host=wholebeam.com&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%233"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=qq&host=wholebeam.com&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%234"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?alpn=h2%2Chttp%2F1.1&encryption=none&extra=null&fp=firefox&host=wholebeam.com&mode=auto&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%235"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=ios&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%236"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=edge&host=wholebeam.com&mode=auto&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%237"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=qq&host=wholebeam.com&mode=auto&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%238"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?alpn=h2%2Chttp%2F1.1&encryption=none&extra=null&fp=safari&host=wholebeam.com&mode=auto&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%239"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?alpn=h2%2Chttp%2F1.1&encryption=none&extra=null&fp=edge&host=wholebeam.com&mode=auto&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%2310"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=chrome&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%2311"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=firefox&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%2312"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=ios&host=wholebeam.com&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%2313"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=firefox&host=wholebeam.com&mode=auto&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%2314"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=chrome&mode=auto&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%2315"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=chrome&host=185.86.145.173&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%2316"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=qq&host=185.86.145.173&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%2317"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@185.86.145.173:443?encryption=none&extra=null&fp=ios&host=wholebeam.com&path=api%2Fv1%2Fupload&security=tls&sni=wholebeam.com&type=xhttp#%F0%9F%87%B7%F0%9F%87%BA%20VK%20%E2%80%94%20%2318"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@78.159.240.72:8443?encryption=none&extra=null&fp=chrome&host=plaindune.com&mode=auto&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=plaindune.com&type=xhttp#%F0%9F%87%A7%F0%9F%87%AC%20Bulgaria%20%E2%80%94%20%2319"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@78.159.250.155:8443?encryption=none&extra=null&host=plaindune.com&mode=auto&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=plaindune.com&type=xhttp#%F0%9F%87%A7%F0%9F%87%AC%20Bulgaria%20%E2%80%94%20%2320"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@78.159.240.72:8443?encryption=none&extra=null&host=plaindune.com&mode=auto&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=plaindune.com&type=xhttp#%F0%9F%87%A7%F0%9F%87%AC%20Bulgaria%20%E2%80%94%20%2321"
+    },
+    {
+      "uri": "vless://37af0181-5598-4aad-a040-d926bcb65757@78.159.240.72:8443?encryption=none&extra=null&fp=firefox&host=plaindune.com&mode=auto&path=%2Fapi%2Fv1%2Fupload&security=tls&sni=plaindune.com&type=xhttp#%F0%9F%87%A7%F0%9F%87%AC%20Bulgaria%20%E2%80%94%20%2322"
+    },
+    {
+      "uri": "vless://88e79aa6-f431-4453-8dcc-652a0c747198@188.225.57.185:443?encryption=none&fp=safari&mode=gun&pbk=4JggwEKhrkrIjQjO8kRX6iGvHQJixIFkiDOnE7zd3xE&security=reality&sni=flintstack.dev&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2329"
+    },
+    {
+      "uri": "vless://88e79aa6-f431-4453-8dcc-652a0c747198@188.225.57.185:443?encryption=none&fp=random&mode=gun&pbk=4JggwEKhrkrIjQjO8kRX6iGvHQJixIFkiDOnE7zd3xE&security=reality&sni=flintstack.dev&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2330"
+    },
+    {
+      "uri": "vless://a71d6c6d-c95e-4ec1-a892-22e21733bf09@178.248.236.229:443?encryption=none&flow=xtls-rprx-vision&fp=firefox&pbk=_3mkK8SY6YVqws73SUVPKL77tzxDVNUt4ag9J9ec-D0&security=reality&sid=d05a120d3506d2cc&sni=144.hexdey.com&type=raw#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2331"
+    },
+    {
+      "uri": "vless://a4740bee-81ad-4a58-99c9-eca576ecb6e6@188.225.78.178:443?alpn=h2&encryption=none&fp=edge&mode=gun&security=tls&serviceName=cache.sync.v1&sni=cadrin.wtf&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2332"
+    },
+    {
+      "uri": "vless://88e79aa6-f431-4453-8dcc-652a0c747198@188.225.57.185:443?encryption=none&fp=chrome&mode=gun&pbk=4JggwEKhrkrIjQjO8kRX6iGvHQJixIFkiDOnE7zd3xE&security=reality&sni=flintstack.dev&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2333"
+    },
+    {
+      "uri": "vless://a4740bee-81ad-4a58-99c9-eca576ecb6e6@188.225.78.178:443?alpn=h2&encryption=none&fp=firefox&mode=gun&security=tls&serviceName=cache.sync.v1&sni=cadrin.wtf&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2334"
+    },
+    {
+      "uri": "vless://a4740bee-81ad-4a58-99c9-eca576ecb6e6@188.225.78.178:443?encryption=none&fp=random&mode=gun&security=tls&serviceName=cache.sync.v1&sni=cadrin.wtf&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2335"
+    },
+    {
+      "uri": "vless://a4740bee-81ad-4a58-99c9-eca576ecb6e6@188.225.78.178:443?encryption=none&fp=safari&mode=gun&security=tls&serviceName=cache.sync.v1&sni=cadrin.wtf&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2336"
+    },
+    {
+      "uri": "vless://0b6a7fe0-206b-4071-9f96-cd397d1ec01a@188.225.36.219:443?encryption=none&fp=firefox&mode=gun&security=tls&serviceName=olvento.sync.v1&sni=olvento.space&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2337"
+    },
+    {
+      "uri": "vless://a71d6c6d-c95e-4ec1-a892-22e21733bf09@178.248.236.229:443?encryption=none&flow=xtls-rprx-vision&fp=safari&pbk=_3mkK8SY6YVqws73SUVPKL77tzxDVNUt4ag9J9ec-D0&security=reality&sid=d05a120d3506d2cc&sni=144.hexdey.com&type=raw#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2338"
+    },
+    {
+      "uri": "vless://0b6a7fe0-206b-4071-9f96-cd397d1ec01a@188.225.36.219:443?alpn=h2&encryption=none&fp=firefox&mode=gun&security=tls&serviceName=olvento.sync.v1&sni=olvento.space&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2339"
+    },
+    {
+      "uri": "vless://6bd1d88f-0a26-4d21-b325-15d85120b883@185.178.208.167:443?encryption=none&fp=firefox&host=sw-api.telemetryapi.org&path=%2Fapi%2Fv2%2Fclient%2Fsession%2Fconnect&security=tls&sni=sw-api.telemetryapi.org&type=ws#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2340"
+    },
+    {
+      "uri": "vless://6bd1d88f-0a26-4d21-b325-15d85120b883@185.178.208.167:443?encryption=none&fp=edge&host=sw-api.telemetryapi.org&path=%2Fapi%2Fv2%2Fclient%2Fsession%2Fconnect&security=tls&sni=sw-api.telemetryapi.org&type=ws#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2341"
+    },
+    {
+      "uri": "vless://a4740bee-81ad-4a58-99c9-eca576ecb6e6@188.225.78.178:443?encryption=none&fp=ios&mode=gun&security=tls&serviceName=cache.sync.v1&sni=cadrin.wtf&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2342"
+    },
+    {
+      "uri": "vless://a4740bee-81ad-4a58-99c9-eca576ecb6e6@188.225.78.178:443?alpn=h2&encryption=none&fp=safari&mode=gun&security=tls&serviceName=cache.sync.v1&sni=cadrin.wtf&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2343"
+    },
+    {
+      "uri": "vless://a4740bee-81ad-4a58-99c9-eca576ecb6e6@188.225.78.178:443?encryption=none&fp=firefox&mode=gun&security=tls&serviceName=cache.sync.v1&sni=cadrin.wtf&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2344"
+    },
+    {
+      "uri": "vless://a4740bee-81ad-4a58-99c9-eca576ecb6e6@188.225.78.178:443?encryption=none&fp=edge&mode=gun&security=tls&serviceName=cache.sync.v1&sni=cadrin.wtf&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2345"
+    },
+    {
+      "uri": "vless://0b6a7fe0-206b-4071-9f96-cd397d1ec01a@188.225.36.219:443?encryption=none&fp=ios&mode=gun&security=tls&serviceName=olvento.sync.v1&sni=olvento.space&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2346"
+    },
+    {
+      "uri": "vless://0b6a7fe0-206b-4071-9f96-cd397d1ec01a@188.225.36.219:443?encryption=none&fp=safari&mode=gun&security=tls&serviceName=olvento.sync.v1&sni=olvento.space&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2347"
+    },
+    {
+      "uri": "vless://0b6a7fe0-206b-4071-9f96-cd397d1ec01a@188.225.36.219:443?encryption=none&fp=random&mode=gun&security=tls&serviceName=olvento.sync.v1&sni=olvento.space&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2348"
+    },
+    {
+      "uri": "vless://0b6a7fe0-206b-4071-9f96-cd397d1ec01a@188.225.36.219:443?encryption=none&fp=edge&mode=gun&security=tls&serviceName=olvento.sync.v1&sni=olvento.space&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2349"
+    },
+    {
+      "uri": "vless://a4740bee-81ad-4a58-99c9-eca576ecb6e6@188.225.78.178:443?alpn=h2&encryption=none&fp=ios&mode=gun&security=tls&serviceName=cache.sync.v1&sni=cadrin.wtf&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2350"
+    },
+    {
+      "uri": "vless://0b6a7fe0-206b-4071-9f96-cd397d1ec01a@188.225.36.219:443?alpn=h2&encryption=none&fp=safari&mode=gun&security=tls&serviceName=olvento.sync.v1&sni=olvento.space&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2351"
+    },
+    {
+      "uri": "vless://6bd1d88f-0a26-4d21-b325-15d85120b883@185.178.208.167:443?encryption=none&fp=ios&path=%2Fapi%2Fv2%2Fclient%2Fsession%2Fconnect&security=tls&sni=sw-api.telemetryapi.org&type=ws#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2352"
+    },
+    {
+      "uri": "vless://a71d6c6d-c95e-4ec1-a892-22e21733bf09@178.248.236.229:443?encryption=none&flow=xtls-rprx-vision&fp=chrome&pbk=_3mkK8SY6YVqws73SUVPKL77tzxDVNUt4ag9J9ec-D0&security=reality&sid=d05a120d3506d2cc&sni=144.hexdey.com&type=raw#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2353"
+    },
+    {
+      "uri": "vless://b7049a06-1e51-4e2d-854a-7f81b0d0b35f@185.22.235.212:443?encryption=none&flow=xtls-rprx-vision&fp=firefox&pbk=vZ22ThhkpXUd5-tY-v5TTrouLHjgYYmeQgqeLt7HRz0&security=reality&sni=ihc14.maxleshax.icu&type=raw#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2354"
+    },
+    {
+      "uri": "vless://0b6a7fe0-206b-4071-9f96-cd397d1ec01a@188.225.36.219:443?alpn=h2&encryption=none&fp=ios&mode=gun&security=tls&serviceName=olvento.sync.v1&sni=olvento.space&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2355"
+    },
+    {
+      "uri": "vless://0b6a7fe0-206b-4071-9f96-cd397d1ec01a@188.225.36.219:443?alpn=h2&encryption=none&fp=edge&mode=gun&security=tls&serviceName=olvento.sync.v1&sni=olvento.space&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2356"
+    },
+    {
+      "uri": "vless://6bd1d88f-0a26-4d21-b325-15d85120b883@185.178.208.167:443?encryption=none&fp=android&host=sw-api.telemetryapi.org&path=%2Fapi%2Fv2%2Fclient%2Fsession%2Fconnect&security=tls&sni=sw-api.telemetryapi.org&type=ws#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2357"
+    },
+    {
+      "uri": "vless://a4740bee-81ad-4a58-99c9-eca576ecb6e6@188.225.78.178:443?encryption=none&fp=chrome&mode=gun&security=tls&serviceName=cache.sync.v1&sni=cadrin.wtf&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2358"
+    },
+    {
+      "uri": "vless://0b6a7fe0-206b-4071-9f96-cd397d1ec01a@188.225.36.219:443?alpn=h2&encryption=none&fp=random&mode=gun&security=tls&serviceName=olvento.sync.v1&sni=olvento.space&type=grpc#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2359"
+    },
+    {
+      "uri": "vless://6bd1d88f-0a26-4d21-b325-15d85120b883@185.178.208.167:443?alpn=http%2F1.1&encryption=none&fp=firefox&path=%2Fapi%2Fv2%2Fclient%2Fsession%2Fconnect&security=tls&sni=sw-api.telemetryapi.org&type=ws#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2360"
+    },
+    {
+      "uri": "vless://ef5a57c7-84d5-4f86-b99c-875a16da485f@185.178.208.140:443?encryption=none&fp=safari&host=drive.dev.fosonmine.site&path=%2Fcollector%2Fruntime%2Fchannel%2Fopen&security=tls&sni=drive.dev.fosonmine.site&type=ws#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2361"
+    },
+    {
+      "uri": "vless://b432a23a-acff-425c-bf69-70480cd6ed09@31.177.111.183:443?alpn=http%2F1.1&encryption=none&fp=chrome&host=e3.cdnwh.icu&path=%2Fedge%2Fchunk%2Fb2265efffa29%2F&security=tls&sni=e3.cdnwh.icu&type=ws#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2362"
+    },
+    {
+      "uri": "vless://b432a23a-acff-425c-bf69-70480cd6ed09@31.177.111.183:443?alpn=http%2F1.1&encryption=none&fp=firefox&host=e3.cdnwh.icu&path=%2Fedge%2Fchunk%2Fb2265efffa29%2F&security=tls&sni=e3.cdnwh.icu&type=ws#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20%E2%80%94%20%2363"
+    },
+    {
+      "uri": "vless://77998cc6-8a4d-4251-b974-ebff48a84c4d@95.129.236.117:443?alpn=http%2F1.1&encryption=none&fp=chrome&host=cdn.dash.gearmonster.org&path=%2Fedge%2Fnode8%2Fpush&security=tls&sni=cdn.dash.gearmonster.org&type=ws#%F0%9F%87%AC%F0%9F%87%A7%20United%20Kingdom%20%E2%80%94%20%2372"
+    },
+    {
+      "uri": "vless://a71d6c6d-c95e-4ec1-a892-22e21733bf09@87.228.101.3:443?encryption=none&flow=xtls-rprx-vision&fp=random&pbk=Rw_ypcQ3am5gspVW2PegJBm3fszjCIj8JYHvSAUPBkY&security=reality&sid=50c987749602bcb5&sni=www.vk.com&type=raw#%F0%9F%87%B1%F0%9F%87%B9%20Lithuania%20%E2%80%94%20%2379"
+    },
+    {
+      "uri": "vless://6050b89e-8da4-47b7-973b-9baf0027754f@217.150.197.10:443?encryption=none&flow=xtls-rprx-vision&fp=firefox&pbk=NjbnmsosFJHk-7LJei0QOWDI4f7Db2lO6rsdJ0wfHlE&security=reality&sid=9654e54cf3aaa5bb&sni=community-bd.paruscamp.com&type=raw#%F0%9F%87%B3%F0%9F%87%B1%20The%20Netherlands%20%E2%80%94%20%23103"
+    },
+    {
+      "uri": "vless://0b85ab23-c394-40a3-8a46-71ae8f74cf7c@185.86.145.183:443?alpn=http%2F1.1&encryption=none&fp=android&host=for.quick-frost.ru&path=%2Fnl7ws&security=tls&sni=for.quick-frost.ru&type=ws#%F0%9F%87%B3%F0%9F%87%B1%20The%20Netherlands%20%E2%80%94%20%23104"
+    },
+    {
+      "uri": "vless://0b85ab23-c394-40a3-8a46-71ae8f74cf7c@185.86.145.183:443?alpn=http%2F1.1&encryption=none&fp=edge&host=for.quick-frost.ru&path=%2Fnl7ws&security=tls&sni=for.quick-frost.ru&type=ws#%F0%9F%87%B3%F0%9F%87%B1%20The%20Netherlands%20%E2%80%94%20%23105"
+    },
+    {
+      "uri": "vless://88e79aa6-f431-4453-8dcc-652a0c747198@185.86.145.78:443?encryption=none&fp=random&mode=gun&pbk=2l0y-Mp5wtklY4jS6KOee3eq2XdWiXYqOxzrOi_CeB4&security=reality&sid=ea322b8b5b015812&sni=emberworks.cloud&type=grpc#%F0%9F%87%B8%F0%9F%87%AA%20Sweden%20%E2%80%94%20%23115"
+    },
+    {
+      "uri": "vless://88e79aa6-f431-4453-8dcc-652a0c747198@185.86.145.78:443?encryption=none&fp=chrome&mode=gun&pbk=2l0y-Mp5wtklY4jS6KOee3eq2XdWiXYqOxzrOi_CeB4&security=reality&sid=ea322b8b5b015812&sni=emberworks.cloud&type=grpc#%F0%9F%87%B8%F0%9F%87%AA%20Sweden%20%E2%80%94%20%23116"
+    },
+    {
+      "uri": "vless://88e79aa6-f431-4453-8dcc-652a0c747198@185.86.145.78:443?encryption=none&fp=safari&mode=gun&pbk=2l0y-Mp5wtklY4jS6KOee3eq2XdWiXYqOxzrOi_CeB4&security=reality&sid=ea322b8b5b015812&sni=emberworks.cloud&type=grpc#%F0%9F%87%B8%F0%9F%87%AA%20Sweden%20%E2%80%94%20%23117"
+    }
+  ],
+  "count": 65
+}

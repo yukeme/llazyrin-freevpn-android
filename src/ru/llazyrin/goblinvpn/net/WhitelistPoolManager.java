@@ -66,6 +66,13 @@ public class WhitelistPoolManager {
     public static final String ZIENG2_VLESS_URL = "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt";
     public static final String ZIENG2_LITE_URL = "https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt";
     public static final String IGARECK_MOBILE_URL = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt";
+    public static final String SPLATEDK_WHITELIST_URL = "https://raw.githubusercontent.com/splatedk-web/vless-splate-configs-country/main/subscriptions/whitelist.txt";
+    public static final String VOID_BYPASS_URL = "https://raw.githubusercontent.com/VOID-Anonymity/V.O.I.D-VPN_Bypass/main/url_work.txt";
+    public static final String KORT0881_RU_SNI_URL = "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/githubmirror/ru-sni-local/vless.txt";
+    public static final String IGARECK_WHITE_CIDR_URL = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-all.txt";
+    public static final String SOLISPIRIT_RUSSIA_URL = "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Russia.txt";
+    public static final String GRISHA_RUSSIA_URL = "https://raw.githubusercontent.com/grisha-seleznev/free-vless-keys-russia/main/sub.txt";
+    public static final String KORT0881_CIDR_WHITELIST_URL = "https://raw.githubusercontent.com/kort0881/russia-whitelist/main/data/upstream/cidrwhitelist.txt";
     public static final String CACHE_FILE_NAME = "cellular_whitelist.txt";
     public static final String ASSET_WHITELIST_FILE = "cellular_whitelist.txt";
 
@@ -252,6 +259,7 @@ public class WhitelistPoolManager {
                         if (cascade != null) {
                             List<CascadeSource> sources = new ArrayList<>();
                             sources.add(new CascadeSource(WHITELIST_URL, CascadeSource.Tier.GITHUB, 8000, false, 10));
+                            sources.add(new CascadeSource(KORT0881_CIDR_WHITELIST_URL, CascadeSource.Tier.GITHUB, 8000, false, 20));
                             sources.add(new CascadeSource("https://cdn.llazyrin.online/cellular_whitelist.txt", CascadeSource.Tier.PROXY_CDN, 7000, false, 10));
                             sources.add(new CascadeSource(WHITELIST_MIRROR_URL, CascadeSource.Tier.PROXY_CDN, 7000, true, 20));
                             sources.add(new CascadeSource("https://vpn.llazyrin.ru/cellular_whitelist.txt", CascadeSource.Tier.BACKUP, 7000, false, 10));
@@ -276,7 +284,11 @@ public class WhitelistPoolManager {
                     // Legacy fallback when CASCADE_CONFIG_FAILOVER is disabled in NodeRegistry
                     String legacyBody = downloadWhitelistLegacy(WHITELIST_URL);
                     if (!hasValidWhitelistContent(legacyBody)) {
-                        AppLogger.w(TAG, "Primary whitelist URL failed, falling back to mirror: " + WHITELIST_MIRROR_URL);
+                        AppLogger.w(TAG, "Primary whitelist URL failed, trying backup CIDR source: " + KORT0881_CIDR_WHITELIST_URL);
+                        legacyBody = downloadWhitelistLegacy(KORT0881_CIDR_WHITELIST_URL);
+                    }
+                    if (!hasValidWhitelistContent(legacyBody)) {
+                        AppLogger.w(TAG, "Backup CIDR source failed, falling back to mirror: " + WHITELIST_MIRROR_URL);
                         legacyBody = downloadWhitelistLegacy(WHITELIST_MIRROR_URL);
                     }
                     if (hasValidWhitelistContent(legacyBody)) {
@@ -343,37 +355,113 @@ public class WhitelistPoolManager {
         return false;
     }
 
-    private static String downloadWhitelistLegacy(String targetUrl) {
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL(targetUrl);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(8000);
-            conn.setRequestProperty("User-Agent", "llazyrinVPN/2.6.1 (Android Mobile)");
-            int responseCode = conn.getResponseCode();
-            if (responseCode != HttpURLConnection.HTTP_OK) {
-                AppLogger.w(TAG, "Legacy whitelist HTTP " + responseCode + " for " + targetUrl);
-                return null;
-            }
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line).append("\n");
-                }
-                return sb.toString();
-            }
-        } catch (Exception e) {
-            AppLogger.w(TAG, "Legacy whitelist fetch error (" + targetUrl + "): " + e.getMessage());
-            return null;
-        } finally {
-            if (conn != null) {
-                try {
-                    conn.disconnect();
-                } catch (Exception ignored) {}
+    private String downloadWhitelistLegacy(String targetUrl) {
+        return fetchUrlPayloadHardened(targetUrl, 8000, false);
+    }
+
+    private String fetchUrlPayloadHardened(String targetUrl, int timeoutMs, boolean acceptJson) {
+        if (GoblinVpnService.isTunnelActuallyAlive(appContext)) {
+            java.net.Proxy localProxy = new java.net.Proxy(
+                    java.net.Proxy.Type.HTTP,
+                    new java.net.InetSocketAddress("127.0.0.1", 10809)
+            );
+            String proxied = fetchUrlPayloadInternal(targetUrl, timeoutMs, acceptJson, localProxy);
+            if (proxied != null) {
+                return proxied;
             }
         }
+        return fetchUrlPayloadInternal(targetUrl, timeoutMs, acceptJson, null);
+    }
+
+    private String fetchUrlPayloadInternal(String targetUrl, int timeoutMs, boolean acceptJson, java.net.Proxy proxy) {
+        String currentUrl = targetUrl;
+        for (int redirect = 0; redirect < 4; redirect++) {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(currentUrl);
+                if (!"https".equalsIgnoreCase(url.getProtocol())) {
+                    AppLogger.w(TAG, "Rejected non-HTTPS URL: " + currentUrl);
+                    return null;
+                }
+                if (proxy != null) {
+                    conn = (HttpURLConnection) url.openConnection(proxy);
+                    String proxyAuth = GoblinVpnService.getLocalProxyAuthHeader();
+                    if (proxyAuth != null && !proxyAuth.isEmpty()) {
+                        conn.setRequestProperty("Proxy-Authorization", proxyAuth);
+                    }
+                } else {
+                    conn = (HttpURLConnection) url.openConnection();
+                }
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(timeoutMs);
+                conn.setReadTimeout(timeoutMs);
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestProperty("User-Agent", "llazyrinVPN/3.1.7 (Android Mobile)");
+                if (acceptJson) {
+                    conn.setRequestProperty("Accept", "application/json");
+                }
+                if (conn instanceof javax.net.ssl.HttpsURLConnection) {
+                    javax.net.ssl.HttpsURLConnection httpsConn = (javax.net.ssl.HttpsURLConnection) conn;
+                    httpsConn.setHostnameVerifier(javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier());
+                    String host = url.getHost();
+                    if ("llazyrin.online".equalsIgnoreCase(host)) {
+                        httpsConn.setSSLSocketFactory(AppUpdateManager.getPinnedSSLSocketFactory());
+                    } else {
+                        httpsConn.setSSLSocketFactory(AppUpdateManager.getProtectedSystemSSLSocketFactory());
+                    }
+                }
+
+                int responseCode = conn.getResponseCode();
+                if (responseCode == HttpURLConnection.HTTP_MOVED_PERM
+                        || responseCode == HttpURLConnection.HTTP_MOVED_TEMP
+                        || responseCode == HttpURLConnection.HTTP_SEE_OTHER
+                        || responseCode == 307
+                        || responseCode == 308) {
+                    String location = conn.getHeaderField("Location");
+                    if (location == null || location.trim().isEmpty()) {
+                        return null;
+                    }
+                    URL nextUrl = new URL(url, location.trim());
+                    if (!"https".equalsIgnoreCase(nextUrl.getProtocol())) {
+                        AppLogger.w(TAG, "Rejected insecure redirect protocol: " + nextUrl);
+                        return null;
+                    }
+                    String nextHost = nextUrl.getHost() != null ? nextUrl.getHost().toLowerCase(Locale.ROOT) : "";
+                    if (!"llazyrin.online".equals(nextHost)
+                            && !"cdn.llazyrin.online".equals(nextHost)
+                            && !"vpn.llazyrin.ru".equals(nextHost)
+                            && !"raw.githubusercontent.com".equals(nextHost)
+                            && !"objects.githubusercontent.com".equals(nextHost)) {
+                        AppLogger.w(TAG, "Rejected untrusted redirect host: " + nextHost);
+                        return null;
+                    }
+                    currentUrl = nextUrl.toString();
+                    continue;
+                }
+                if (responseCode != HttpURLConnection.HTTP_OK) {
+                    AppLogger.w(TAG, "HTTP " + responseCode + " for " + currentUrl);
+                    return null;
+                }
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        sb.append(line).append("\n");
+                    }
+                    return sb.toString();
+                }
+            } catch (Exception e) {
+                AppLogger.w(TAG, "Fetch error (" + currentUrl + "): " + e.getMessage());
+                return null;
+            } finally {
+                if (conn != null) {
+                    try {
+                        conn.disconnect();
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+        return null;
     }
 
     private void parseLines(BufferedReader reader) throws Exception {
@@ -983,6 +1071,18 @@ public class WhitelistPoolManager {
                     List<String> secondaryConfigs = new ArrayList<>();
                     Set<String> seenRawLines = new HashSet<>();
 
+                    final String[] tierAGithubFeeds = new String[] {
+                            ZIENG2_VLESS_URL,
+                            IGARECK_MOBILE_URL,
+                            ZIENG2_LITE_URL,
+                            SPLATEDK_WHITELIST_URL,
+                            VOID_BYPASS_URL,
+                            KORT0881_RU_SNI_URL,
+                            IGARECK_WHITE_CIDR_URL,
+                            SOLISPIRIT_RUSSIA_URL,
+                            GRISHA_RUSSIA_URL
+                    };
+
                     boolean cascadeHandled = false;
                     NodeRegistry registry = NodeRegistry.getInstance(appContext);
                     if (registry != null && registry.isEnabled(NodeId.CASCADE_CONFIG_FAILOVER)) {
@@ -991,13 +1091,13 @@ public class WhitelistPoolManager {
                         if (cascade != null) {
                             cascadeHandled = true;
                             List<CascadeSource> sources = new ArrayList<>();
-                            sources.add(new CascadeSource(ZIENG2_VLESS_URL, CascadeSource.Tier.GITHUB, 6500, false, 10));
-                            sources.add(new CascadeSource(IGARECK_MOBILE_URL, CascadeSource.Tier.GITHUB, 6500, false, 20));
-                            sources.add(new CascadeSource(ZIENG2_LITE_URL, CascadeSource.Tier.GITHUB, 6500, false, 30));
                             sources.add(new CascadeSource("https://cdn.llazyrin.online/mobile_whitelist_configs.txt", CascadeSource.Tier.PROXY_CDN, 7000, false, 10));
                             sources.add(new CascadeSource(MOBILE_CONFIGS_API_URL, CascadeSource.Tier.PROXY_CDN, 7000, true, 20));
                             sources.add(new CascadeSource(MOBILE_CONFIGS_FALLBACK_URL, CascadeSource.Tier.PROXY_CDN, 7000, true, 30));
                             sources.add(new CascadeSource("https://vpn.llazyrin.ru/mobile_whitelist_configs.txt", CascadeSource.Tier.BACKUP, 7000, false, 10));
+                            for (int i = 0; i < tierAGithubFeeds.length; i++) {
+                                sources.add(new CascadeSource(tierAGithubFeeds[i], CascadeSource.Tier.GITHUB, 6500, false, (i + 1) * 10));
+                            }
 
                             CascadeConfigFailoverNode.CascadeResult result = cascade.fetchCascade(
                                     sources,
@@ -1017,129 +1117,71 @@ public class WhitelistPoolManager {
                                         secondaryConfigs
                                 );
                             }
+                            if (whitelistedConfigs.size() + secondaryConfigs.size() < 15) {
+                                AppLogger.i(TAG, "Primary cascade returned "
+                                        + (whitelistedConfigs.size() + secondaryConfigs.size())
+                                        + " (< 15) valid mobile configs; merging Tier A GitHub feeds...");
+                                for (String feedUrl : tierAGithubFeeds) {
+                                    if (whitelistedConfigs.size() >= maxCachedConfigs) break;
+                                    String feedBody = fetchUrlPayloadHardened(feedUrl, 6500, false);
+                                    if (feedBody != null) {
+                                        collectMobileBypassConfigsFromPayload(
+                                                feedBody,
+                                                maxCachedConfigs,
+                                                seenRawLines,
+                                                whitelistedConfigs,
+                                                secondaryConfigs
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
 
                     // Legacy fallback when CASCADE_CONFIG_FAILOVER is disabled in NodeRegistry
                     // 1. Попытка загрузки через REST API backend
                     if (!cascadeHandled) {
-                    try {
-                        URL url = new URL(MOBILE_CONFIGS_API_URL);
-                        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                        conn.setRequestMethod("GET");
-                        conn.setConnectTimeout(7000);
-                        conn.setReadTimeout(7000);
-                        conn.setRequestProperty("User-Agent", "llazyrinVPN/2.8.0 (Android Anti-Jamming)");
-                        conn.setRequestProperty("Accept", "application/json");
+                        String apiBody = fetchUrlPayloadHardened(MOBILE_CONFIGS_API_URL, 7000, true);
+                        if (apiBody != null) {
+                            collectMobileBypassConfigsFromPayload(
+                                    apiBody,
+                                    maxCachedConfigs,
+                                    seenRawLines,
+                                    whitelistedConfigs,
+                                    secondaryConfigs
+                            );
+                        }
 
-                        int code = conn.getResponseCode();
-                        if (code == 200) {
-                            try (BufferedReader r = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                                StringBuilder sb = new StringBuilder();
-                                String line;
-                                while ((line = r.readLine()) != null) {
-                                    sb.append(line);
-                                }
-                                JSONObject obj = new JSONObject(sb.toString());
-                                JSONArray arr = obj.optJSONArray("configs");
-                                if (arr != null) {
-                                    for (int i = 0; i < arr.length(); i++) {
-                                        String c = arr.optString(i, "").trim();
-                                        if (!c.startsWith("vless://") || !seenRawLines.add(c)) continue;
-                                        VpnServer cand = VpnSubscriptionClient.parseVlessLine(c);
-                                        if (cand != null && cand.getHost() != null && !isBlockedMobileSni(cand.getSni())) {
-                                            if (isWhitelistedForMobile(cand.getHost())) {
-                                                if (whitelistedConfigs.size() < maxCachedConfigs) whitelistedConfigs.add(c);
-                                            } else if (secondaryConfigs.size() < maxCachedConfigs) {
-                                                secondaryConfigs.add(c);
-                                            }
-                                        }
-                                    }
+                        // 2. Резервный источник: прямой текстовый файл на CDN
+                        if (whitelistedConfigs.size() + secondaryConfigs.size() < 15) {
+                            String cdnBody = fetchUrlPayloadHardened(MOBILE_CONFIGS_FALLBACK_URL, 7000, false);
+                            if (cdnBody != null) {
+                                collectMobileBypassConfigsFromPayload(
+                                        cdnBody,
+                                        maxCachedConfigs,
+                                        seenRawLines,
+                                        whitelistedConfigs,
+                                        secondaryConfigs
+                                );
+                            }
+                        }
+
+                        // 3. Прямые источники с GitHub (zieng2, igareck, splatedk-web, VOID, kort0881, SoliSpirit, grisha-seleznev)
+                        if (whitelistedConfigs.size() + secondaryConfigs.size() < 15) {
+                            for (String feedUrl : tierAGithubFeeds) {
+                                if (whitelistedConfigs.size() >= maxCachedConfigs) break;
+                                String feedBody = fetchUrlPayloadHardened(feedUrl, 6500, false);
+                                if (feedBody != null) {
+                                    collectMobileBypassConfigsFromPayload(
+                                            feedBody,
+                                            maxCachedConfigs,
+                                            seenRawLines,
+                                            whitelistedConfigs,
+                                            secondaryConfigs
+                                    );
                                 }
                             }
                         }
-                        conn.disconnect();
-                    } catch (Throwable t) {
-                        Log.w(TAG, "Mobile configs API fetch failed: " + t.getMessage());
-                    }
-
-                    // 2. Резервный источник: прямой текстовый файл на CDN
-                    if (whitelistedConfigs.isEmpty() && secondaryConfigs.isEmpty()) {
-                        try {
-                            URL url = new URL(MOBILE_CONFIGS_FALLBACK_URL);
-                            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                            conn.setRequestMethod("GET");
-                            conn.setConnectTimeout(7000);
-                            conn.setReadTimeout(7000);
-                            conn.setRequestProperty("User-Agent", "llazyrinVPN/2.8.2 (Android Anti-Jamming)");
-
-                            int code = conn.getResponseCode();
-                            if (code == 200) {
-                                try (BufferedReader r = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                                    String line;
-                                    while ((line = r.readLine()) != null) {
-                                        line = line.trim();
-                                        if (!line.startsWith("vless://") || !seenRawLines.add(line)) continue;
-                                        VpnServer cand = VpnSubscriptionClient.parseVlessLine(line);
-                                        if (cand != null && cand.getHost() != null && !isBlockedMobileSni(cand.getSni())) {
-                                            if (isWhitelistedForMobile(cand.getHost())) {
-                                                if (whitelistedConfigs.size() < maxCachedConfigs) whitelistedConfigs.add(line);
-                                            } else if (secondaryConfigs.size() < maxCachedConfigs) {
-                                                secondaryConfigs.add(line);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            conn.disconnect();
-                        } catch (Throwable t) {
-                            Log.w(TAG, "Mobile configs fallback fetch failed: " + t.getMessage());
-                        }
-                    }
-
-                    // 3. Прямые источники с GitHub (zieng2 vless_universal, igareck Mobile Whitelist, zieng2 lite)
-                    String[] githubMobileFeeds = new String[] {
-                            ZIENG2_VLESS_URL,
-                            IGARECK_MOBILE_URL,
-                            ZIENG2_LITE_URL
-                    };
-                    for (String feedUrl : githubMobileFeeds) {
-                        if (whitelistedConfigs.size() >= maxCachedConfigs) break;
-                        try {
-                            URL url = new URL(feedUrl);
-                            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                            conn.setRequestMethod("GET");
-                            conn.setConnectTimeout(6500);
-                            conn.setReadTimeout(6500);
-                            conn.setRequestProperty("User-Agent", "llazyrinVPN/2.8.2 (Android Anti-Jamming)");
-                            int code = conn.getResponseCode();
-                            if (code == 200) {
-                                try (BufferedReader r = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                                    String line;
-                                    while ((line = r.readLine()) != null) {
-                                        line = line.trim();
-                                        if (!line.startsWith("vless://") || seenRawLines.contains(line)) continue;
-                                        VpnServer cand = VpnSubscriptionClient.parseVlessLine(line);
-                                        if (cand != null && cand.getHost() != null && !isBlockedMobileSni(cand.getSni())) {
-                                            if (isWhitelistedForMobile(cand.getHost())) {
-                                                seenRawLines.add(line);
-                                                whitelistedConfigs.add(line);
-                                                if (whitelistedConfigs.size() >= maxCachedConfigs) break;
-                                            } else if (secondaryConfigs.size() < maxCachedConfigs
-                                                    && !isDisfavoredCellularPattern(cand) && cand.isReality()
-                                                    && getSniMobileScore(cand.getSni(), cand.getPort()) >= 75) {
-                                                seenRawLines.add(line);
-                                                secondaryConfigs.add(line);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            conn.disconnect();
-                        } catch (Throwable t) {
-                            Log.w(TAG, "GitHub mobile feed fetch failed (" + feedUrl + "): " + t.getMessage());
-                        }
-                    }
                     }
 
                     // Priority-ordered merge: whitelisted CIDR nodes first, then non-whitelisted .ru-SNI Reality nodes up to cap 220
@@ -1206,7 +1248,9 @@ public class WhitelistPoolManager {
             } catch (Throwable ignored) {}
             return false;
         }
-        String[] lines = trimmed.split("\\r?\\n");
+        String decoded = tryDecodeBase64Subscription(trimmed);
+        String sourceText = (decoded != null) ? decoded : trimmed;
+        String[] lines = sourceText.split("\\r?\\n");
         for (String raw : lines) {
             String line = raw.trim();
             if (line.startsWith("vless://") && VpnSubscriptionClient.parseVlessLine(line) != null) {
@@ -1214,6 +1258,20 @@ public class WhitelistPoolManager {
             }
         }
         return false;
+    }
+
+    private static String tryDecodeBase64Subscription(String trimmed) {
+        if (trimmed == null || trimmed.isEmpty() || trimmed.contains("vless://")) {
+            return null;
+        }
+        try {
+            byte[] bytes = android.util.Base64.decode(trimmed, android.util.Base64.DEFAULT);
+            String dec = new String(bytes, StandardCharsets.UTF_8).trim();
+            if (dec.contains("vless://")) {
+                return dec;
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     private void collectMobileBypassConfigsFromPayload(
@@ -1249,7 +1307,9 @@ public class WhitelistPoolManager {
             }
             return;
         }
-        String[] lines = trimmed.split("\\r?\\n");
+        String decoded = tryDecodeBase64Subscription(trimmed);
+        String sourceText = (decoded != null) ? decoded : trimmed;
+        String[] lines = sourceText.split("\\r?\\n");
         for (String raw : lines) {
             String line = raw.trim();
             if (!line.startsWith("vless://") || seenRawLines.contains(line)) continue;

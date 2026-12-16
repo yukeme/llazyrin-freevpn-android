@@ -330,9 +330,29 @@ public class CascadeConfigFailoverNode implements AppNode {
     }
 
     private String downloadAndValidate(CascadeSource source, ContentValidator validator) {
+        boolean vpnAlive = false;
+        try {
+            vpnAlive = (appContext != null && GoblinVpnService.isTunnelActuallyAlive(appContext));
+        } catch (Throwable ignored) {}
+
+        if (vpnAlive) {
+            java.net.Proxy localHttpProxy = new java.net.Proxy(
+                    java.net.Proxy.Type.HTTP,
+                    new java.net.InetSocketAddress("127.0.0.1", 10809)
+            );
+            String proxied = downloadAndValidateInternal(source, validator, localHttpProxy);
+            if (proxied != null) {
+                return proxied;
+            }
+        }
+        return downloadAndValidateInternal(source, validator, null);
+    }
+
+    private String downloadAndValidateInternal(CascadeSource source, ContentValidator validator, java.net.Proxy proxy) {
         String currentUrl = source.getUrl();
         int timeoutMs = source.getTimeoutMs();
         int redirects = 0;
+        boolean mustPinTls = source.isPinnedTls();
 
         while (redirects <= MAX_REDIRECTS) {
             HttpURLConnection conn = null;
@@ -342,13 +362,21 @@ public class CascadeConfigFailoverNode implements AppNode {
                     logWarn("Cascade [" + source.getTier() + "] rejected non-HTTPS URL: " + currentUrl);
                     return null;
                 }
-                conn = (HttpURLConnection) url.openConnection();
+                conn = (proxy != null)
+                        ? (HttpURLConnection) url.openConnection(proxy)
+                        : (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(timeoutMs);
                 conn.setReadTimeout(timeoutMs);
                 conn.setInstanceFollowRedirects(false);
-                conn.setRequestProperty("User-Agent", "llazyrinVPN/3.0.0 (Android Cascade)");
+                conn.setRequestProperty("User-Agent", "llazyrinVPN/3.1.7 (Android Cascade)");
                 conn.setRequestProperty("Accept", "*/*");
+                if (proxy != null) {
+                    String proxyAuth = GoblinVpnService.getLocalProxyAuthHeader();
+                    if (proxyAuth != null && !proxyAuth.isEmpty()) {
+                        conn.setRequestProperty("Proxy-Authorization", proxyAuth);
+                    }
+                }
 
                 if (conn instanceof HttpsURLConnection) {
                     HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
@@ -361,7 +389,8 @@ public class CascadeConfigFailoverNode implements AppNode {
 
                 conn.connect();
 
-                if (source.isPinnedTls() && conn instanceof HttpsURLConnection) {
+                String currentHost = url.getHost() != null ? url.getHost() : "";
+                if ((mustPinTls || "llazyrin.online".equalsIgnoreCase(currentHost)) && conn instanceof HttpsURLConnection) {
                     verifyPinnedCertificate((HttpsURLConnection) conn);
                 }
 
@@ -381,11 +410,14 @@ public class CascadeConfigFailoverNode implements AppNode {
                         logWarn("Cascade [" + source.getTier() + "] rejected insecure redirect protocol: " + nextUrl);
                         return null;
                     }
-                    String curHost = url.getHost() != null ? url.getHost().toLowerCase(Locale.ROOT) : "";
+                    String curHost = currentHost.toLowerCase(Locale.ROOT);
                     String nextHost = nextUrl.getHost() != null ? nextUrl.getHost().toLowerCase(Locale.ROOT) : "";
                     if (!curHost.equals(nextHost) && !isTrustedRedirectHost(nextHost)) {
                         logWarn("Cascade [" + source.getTier() + "] rejected untrusted redirect host: " + nextHost);
                         return null;
+                    }
+                    if ("llazyrin.online".equals(nextHost)) {
+                        mustPinTls = true;
                     }
                     currentUrl = nextUrl.toString();
                     redirects++;
@@ -452,7 +484,8 @@ public class CascadeConfigFailoverNode implements AppNode {
         return "llazyrin.online".equals(lower)
                 || "cdn.llazyrin.online".equals(lower)
                 || "vpn.llazyrin.ru".equals(lower)
-                || "raw.githubusercontent.com".equals(lower);
+                || "raw.githubusercontent.com".equals(lower)
+                || "objects.githubusercontent.com".equals(lower);
     }
 
     private static void verifyPinnedCertificate(HttpsURLConnection conn) throws SSLPeerUnverifiedException {

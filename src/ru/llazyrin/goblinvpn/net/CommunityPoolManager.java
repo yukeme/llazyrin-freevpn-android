@@ -22,17 +22,20 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import javax.net.ssl.HttpsURLConnection;
 
 import ru.llazyrin.goblinvpn.MainActivity;
+import ru.llazyrin.goblinvpn.model.NetworkPreferences;
 import ru.llazyrin.goblinvpn.model.VpnServer;
 import ru.llazyrin.goblinvpn.nodes.NodeId;
 import ru.llazyrin.goblinvpn.nodes.NodeRegistry;
 import ru.llazyrin.goblinvpn.nodes.config.CascadeConfigFailoverNode;
 import ru.llazyrin.goblinvpn.nodes.config.CascadeSource;
+import ru.llazyrin.goblinvpn.security.AppAuthManager;
 import ru.llazyrin.goblinvpn.security.GoblinSecurityVault;
 import ru.llazyrin.goblinvpn.service.AppLogger;
 import ru.llazyrin.goblinvpn.service.GoblinVpnService;
@@ -63,6 +66,8 @@ public class CommunityPoolManager {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
+    private final Object cacheLock = new Object();
+    private final Object fetchLock = new Object();
     private final List<VpnServer> cachedTopServers = new ArrayList<>();
     private long lastFetchTimestamp = 0;
 
@@ -91,13 +96,15 @@ public class CommunityPoolManager {
      * Returns top community servers from in-memory cache, disk cache, or builtin seeds.
      * Never returns an empty list.
      */
-    public synchronized List<VpnServer> getTopCommunityServers() {
-        if (!cachedTopServers.isEmpty()) {
-            return new ArrayList<>(cachedTopServers);
-        }
-        loadDiskCache();
-        if (!cachedTopServers.isEmpty()) {
-            return new ArrayList<>(cachedTopServers);
+    public List<VpnServer> getTopCommunityServers() {
+        synchronized (cacheLock) {
+            if (!cachedTopServers.isEmpty()) {
+                return new ArrayList<>(cachedTopServers);
+            }
+            loadDiskCache();
+            if (!cachedTopServers.isEmpty()) {
+                return new ArrayList<>(cachedTopServers);
+            }
         }
         return getBuiltinSeeds();
     }
@@ -122,85 +129,92 @@ public class CommunityPoolManager {
         });
     }
 
-    public synchronized List<VpnServer> fetchTopServersSync() {
-        NodeRegistry registry = NodeRegistry.getInstance(appContext);
-        if (registry != null && registry.isEnabled(NodeId.CASCADE_CONFIG_FAILOVER)) {
-            CascadeConfigFailoverNode cascade = registry.getNode(
-                    NodeId.CASCADE_CONFIG_FAILOVER, CascadeConfigFailoverNode.class);
-            if (cascade != null) {
-                List<CascadeSource> sources = new ArrayList<>();
-                sources.add(new CascadeSource("https://cdn.llazyrin.online/api/app/community/servers/top", CascadeSource.Tier.PROXY_CDN, 5000, false, 10));
-                sources.add(new CascadeSource(TOP_SERVERS_URL, CascadeSource.Tier.PROXY_CDN, 5000, true, 20));
-                sources.add(new CascadeSource("https://vpn.llazyrin.ru/api/app/community/servers/top", CascadeSource.Tier.BACKUP, 5000, false, 10));
+    private void updateCachedTopServers(List<VpnServer> parsed, String rawJson) {
+        synchronized (cacheLock) {
+            cachedTopServers.clear();
+            cachedTopServers.addAll(parsed);
+            lastFetchTimestamp = System.currentTimeMillis();
+            saveDiskCache(rawJson);
+        }
+    }
 
-                CascadeConfigFailoverNode.CascadeResult result = cascade.fetchCascade(
-                        sources,
-                        new CascadeConfigFailoverNode.ContentValidator() {
-                            @Override
-                            public boolean isValid(String body) {
-                                return !parseCommunityJson(body).isEmpty();
+    /** Serializes network fetches without holding cacheLock so getTopCommunityServers never blocks the main thread. */
+    public List<VpnServer> fetchTopServersSync() {
+        synchronized (fetchLock) {
+            NodeRegistry registry = NodeRegistry.getInstance(appContext);
+            if (registry != null && registry.isEnabled(NodeId.CASCADE_CONFIG_FAILOVER)) {
+                CascadeConfigFailoverNode cascade = registry.getNode(
+                        NodeId.CASCADE_CONFIG_FAILOVER, CascadeConfigFailoverNode.class);
+                if (cascade != null) {
+                    List<CascadeSource> sources = new ArrayList<>();
+                    sources.add(new CascadeSource("https://cdn.llazyrin.online/api/app/community/servers/top", CascadeSource.Tier.PROXY_CDN, 5000, false, 10));
+                    sources.add(new CascadeSource(TOP_SERVERS_URL, CascadeSource.Tier.PROXY_CDN, 5000, true, 20));
+                    sources.add(new CascadeSource("https://vpn.llazyrin.ru/api/app/community/servers/top", CascadeSource.Tier.BACKUP, 5000, false, 10));
+
+                    CascadeConfigFailoverNode.CascadeResult result = cascade.fetchCascade(
+                            sources,
+                            new CascadeConfigFailoverNode.ContentValidator() {
+                                @Override
+                                public boolean isValid(String body) {
+                                    return !parseCommunityJson(body).isEmpty();
+                                }
                             }
+                    );
+                    if (result != null && result.body != null) {
+                        List<VpnServer> parsed = parseCommunityJson(result.body);
+                        if (!parsed.isEmpty()) {
+                            updateCachedTopServers(parsed, result.body);
+                            AppLogger.i(TAG, "Cascade [" + result.source.getTier() + "] fetched and cached "
+                                    + parsed.size() + " top community servers");
+                            return new ArrayList<>(parsed);
                         }
-                );
-                if (result != null && result.body != null) {
-                    List<VpnServer> parsed = parseCommunityJson(result.body);
+                    }
+                    return getTopCommunityServers();
+                }
+            }
+
+            // Legacy fallback when CASCADE_CONFIG_FAILOVER is disabled in NodeRegistry
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(TOP_SERVERS_URL);
+                if (!"https".equalsIgnoreCase(url.getProtocol())) {
+                    return getTopCommunityServers();
+                }
+                conn = openPinnedHttpsConnection(url, 6000);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("User-Agent", "llazyrinVPN-Android/" + Build.VERSION.RELEASE);
+                conn.setRequestProperty("Accept", "application/json");
+
+                int code = conn.getResponseCode();
+                if (code == 200) {
+                    InputStream is = conn.getInputStream();
+                    BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        sb.append(line);
+                    }
+                    reader.close();
+
+                    List<VpnServer> parsed = parseCommunityJson(sb.toString());
                     if (!parsed.isEmpty()) {
-                        cachedTopServers.clear();
-                        cachedTopServers.addAll(parsed);
-                        lastFetchTimestamp = System.currentTimeMillis();
-                        saveDiskCache(result.body);
-                        AppLogger.i(TAG, "Cascade [" + result.source.getTier() + "] fetched and cached "
-                                + parsed.size() + " top community servers");
+                        updateCachedTopServers(parsed, sb.toString());
+                        AppLogger.i(TAG, "Successfully fetched and cached " + parsed.size() + " top community servers");
                         return new ArrayList<>(parsed);
                     }
+                } else {
+                    AppLogger.w(TAG, "Backend returned HTTP " + code + " for community top servers");
                 }
-                return getTopCommunityServers();
+            } catch (Throwable t) {
+                AppLogger.w(TAG, "Failed to fetch community top servers: " + t.getMessage());
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
             }
+
+            return getTopCommunityServers();
         }
-
-        // Legacy fallback when CASCADE_CONFIG_FAILOVER is disabled in NodeRegistry
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL(TOP_SERVERS_URL);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(6000);
-            conn.setReadTimeout(6000);
-            conn.setRequestProperty("User-Agent", "llazyrinVPN-Android/" + Build.VERSION.RELEASE);
-            conn.setRequestProperty("Accept", "application/json");
-
-            int code = conn.getResponseCode();
-            if (code == 200) {
-                InputStream is = conn.getInputStream();
-                BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line);
-                }
-                reader.close();
-
-                List<VpnServer> parsed = parseCommunityJson(sb.toString());
-                if (!parsed.isEmpty()) {
-                    cachedTopServers.clear();
-                    cachedTopServers.addAll(parsed);
-                    lastFetchTimestamp = System.currentTimeMillis();
-                    saveDiskCache(sb.toString());
-                    AppLogger.i(TAG, "Successfully fetched and cached " + parsed.size() + " top community servers");
-                    return new ArrayList<>(parsed);
-                }
-            } else {
-                AppLogger.w(TAG, "Backend returned HTTP " + code + " for community top servers");
-            }
-        } catch (Throwable t) {
-            AppLogger.w(TAG, "Failed to fetch community top servers: " + t.getMessage());
-        } finally {
-            if (conn != null) {
-                try { conn.disconnect(); } catch (Throwable ignored) {}
-            }
-        }
-
-        return getTopCommunityServers();
     }
 
     private List<VpnServer> parseCommunityJson(String jsonStr) {
@@ -254,38 +268,42 @@ public class CommunityPoolManager {
         return list;
     }
 
-    private synchronized void saveDiskCache(String jsonStr) {
-        try {
-            File f = new File(appContext.getFilesDir(), CACHE_FILE_NAME);
-            FileOutputStream fos = new FileOutputStream(f);
-            fos.write(jsonStr.getBytes(StandardCharsets.UTF_8));
-            fos.flush();
-            fos.close();
-        } catch (Throwable t) {
-            AppLogger.w(TAG, "Failed to save community cache: " + t.getMessage());
+    private void saveDiskCache(String jsonStr) {
+        synchronized (cacheLock) {
+            try {
+                File f = new File(appContext.getFilesDir(), CACHE_FILE_NAME);
+                FileOutputStream fos = new FileOutputStream(f);
+                fos.write(jsonStr.getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+                fos.close();
+            } catch (Throwable t) {
+                AppLogger.w(TAG, "Failed to save community cache: " + t.getMessage());
+            }
         }
     }
 
-    private synchronized void loadDiskCache() {
-        try {
-            File f = new File(appContext.getFilesDir(), CACHE_FILE_NAME);
-            if (f.exists() && f.length() > 0) {
-                FileInputStream fis = new FileInputStream(f);
-                byte[] data = new byte[(int) f.length()];
-                int read = fis.read(data);
-                fis.close();
-                if (read > 0) {
-                    String json = new String(data, StandardCharsets.UTF_8);
-                    List<VpnServer> parsed = parseCommunityJson(json);
-                    if (!parsed.isEmpty()) {
-                        cachedTopServers.clear();
-                        cachedTopServers.addAll(parsed);
-                        AppLogger.i(TAG, "Loaded " + parsed.size() + " community servers from disk cache");
+    private void loadDiskCache() {
+        synchronized (cacheLock) {
+            try {
+                File f = new File(appContext.getFilesDir(), CACHE_FILE_NAME);
+                if (f.exists() && f.length() > 0) {
+                    FileInputStream fis = new FileInputStream(f);
+                    byte[] data = new byte[(int) f.length()];
+                    int read = fis.read(data);
+                    fis.close();
+                    if (read > 0) {
+                        String json = new String(data, StandardCharsets.UTF_8);
+                        List<VpnServer> parsed = parseCommunityJson(json);
+                        if (!parsed.isEmpty()) {
+                            cachedTopServers.clear();
+                            cachedTopServers.addAll(parsed);
+                            AppLogger.i(TAG, "Loaded " + parsed.size() + " community servers from disk cache");
+                        }
                     }
                 }
+            } catch (Throwable t) {
+                AppLogger.w(TAG, "Failed to load community disk cache: " + t.getMessage());
             }
-        } catch (Throwable t) {
-            AppLogger.w(TAG, "Failed to load community disk cache: " + t.getMessage());
         }
     }
 
@@ -294,11 +312,20 @@ public class CommunityPoolManager {
      * Deduplicates submissions: max once per server per 12 hours.
      */
     public void shareStableServerAsync(final VpnServer server, final int pingMs, final long uptimeSec, final long rxBytes) {
+        shareStableServerAsync(server, pingMs, uptimeSec, rxBytes, null, true);
+    }
+
+    public void shareStableServerAsync(final VpnServer server, final int pingMs, final long uptimeSec,
+                                       final long rxBytes, final String networkTypeHint, final boolean success) {
         if (server == null || server.getRawUri() == null || server.getHost() == null) return;
-        if (!ru.llazyrin.goblinvpn.model.NetworkPreferences.getInstance(appContext).isShareWithCommunityEnabled()) {
+        final NetworkPreferences netPrefs = NetworkPreferences.getInstance(appContext);
+        if (!netPrefs.isShareWithCommunityEnabled()) {
             return;
         }
-        if (MainActivity.isKnownDeadHost(server.getHost()) || pingMs <= 0 || !server.getRawUri().startsWith("vless://")) {
+        if (MainActivity.isKnownDeadHost(server.getHost())
+                || isPrivateOrReservedHost(server.getHost())
+                || (success && pingMs <= 0)
+                || !server.getRawUri().startsWith("vless://")) {
             return;
         }
 
@@ -310,6 +337,9 @@ public class CommunityPoolManager {
             return; // Already shared within last 12 hours
         }
 
+        final boolean allowRawUri = !isPrivateOrFirstPartyOrVip(server) && netPrefs.isShareWithCommunityEnabled();
+        final String resolvedNetworkType = resolveNetworkType(networkTypeHint);
+
         executor.execute(new Runnable() {
             @Override
             public void run() {
@@ -320,28 +350,36 @@ public class CommunityPoolManager {
                     payload.put("server_id", shareKey);
                     payload.put("server_host", host);
                     payload.put("client_id", AppTelemetryClient.getOrCreateClientId(appContext));
-                    payload.put("raw_uri", server.getRawUri());
-                    payload.put("rawUri", server.getRawUri());
+                    if (allowRawUri) {
+                        payload.put("raw_uri", server.getRawUri());
+                        payload.put("rawUri", server.getRawUri());
+                    }
                     payload.put("host", host);
                     payload.put("port", server.getPort());
                     payload.put("country", server.getCountry());
                     payload.put("name", server.getDisplayName());
+                    payload.put("network_type", resolvedNetworkType);
+                    payload.put("success", success);
                     payload.put("latency_ms", pingMs);
                     payload.put("pingMs", pingMs);
                     payload.put("speed_kbps", speedKbps);
-                    payload.put("rating", pingMs < 150 ? 5.0 : 4.8);
+                    payload.put("rating", pingMs > 0 && pingMs < 150 ? 5.0 : 4.8);
                     payload.put("uptimeSec", uptimeSec);
                     payload.put("rxBytes", rxBytes);
                     payload.put("appVersion", AppUpdateManager.getAppVersionName(appContext));
 
                     URL url = new URL(SHARE_SERVER_URL);
-                    conn = (HttpURLConnection) url.openConnection();
+                    conn = openPinnedHttpsConnection(url, 5000);
                     conn.setRequestMethod("POST");
-                    conn.setConnectTimeout(5000);
-                    conn.setReadTimeout(5000);
                     conn.setDoOutput(true);
                     conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                     conn.setRequestProperty("User-Agent", "llazyrinVPN-Android/" + Build.VERSION.RELEASE);
+                    if (AppAuthManager.isLoggedInAndVerified(appContext)) {
+                        String jwt = AppAuthManager.getAuthToken(appContext);
+                        if (jwt != null && !jwt.isEmpty()) {
+                            conn.setRequestProperty("Authorization", "Bearer " + jwt);
+                        }
+                    }
 
                     byte[] postData = payload.toString().getBytes(StandardCharsets.UTF_8);
                     OutputStream os = conn.getOutputStream();
@@ -352,8 +390,8 @@ public class CommunityPoolManager {
                     int resCode = conn.getResponseCode();
                     if (resCode == 200 || resCode == 201) {
                         prefs.edit().putLong(KEY_LAST_SHARE_PREFIX + shareKey, System.currentTimeMillis()).apply();
-                        AppLogger.i(TAG, "🌟 Successfully shared stable node [" + server.getDisplayName()
-                                + "] with community! (res=" + resCode + ")");
+                        AppLogger.i(TAG, "🌟 Successfully shared node metrics [" + server.getDisplayName()
+                                + ", net=" + resolvedNetworkType + ", rawIncluded=" + allowRawUri + "] (res=" + resCode + ")");
                     }
                 } catch (Throwable t) {
                     AppLogger.w(TAG, "Failed to share stable server with community: " + t.getMessage());
@@ -364,6 +402,91 @@ public class CommunityPoolManager {
                 }
             }
         });
+    }
+
+    private HttpURLConnection openPinnedHttpsConnection(URL url, int timeoutMs) throws Exception {
+        if (!"https".equalsIgnoreCase(url.getProtocol())) {
+            throw new SecurityException("Only HTTPS allowed: " + url);
+        }
+        HttpURLConnection conn;
+        if (GoblinVpnService.isTunnelActuallyAlive(appContext)) {
+            java.net.Proxy proxy = new java.net.Proxy(
+                    java.net.Proxy.Type.HTTP,
+                    new java.net.InetSocketAddress("127.0.0.1", 10809)
+            );
+            conn = (HttpURLConnection) url.openConnection(proxy);
+            String proxyAuth = GoblinVpnService.getLocalProxyAuthHeader();
+            if (proxyAuth != null && !proxyAuth.isEmpty()) {
+                conn.setRequestProperty("Proxy-Authorization", proxyAuth);
+            }
+        } else {
+            conn = (HttpURLConnection) url.openConnection();
+        }
+        conn.setConnectTimeout(timeoutMs);
+        conn.setReadTimeout(timeoutMs);
+        conn.setInstanceFollowRedirects(false);
+        if (conn instanceof HttpsURLConnection) {
+            HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+            httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
+            if ("llazyrin.online".equalsIgnoreCase(url.getHost())) {
+                httpsConn.setSSLSocketFactory(AppUpdateManager.getPinnedSSLSocketFactory());
+            } else {
+                httpsConn.setSSLSocketFactory(AppUpdateManager.getProtectedSystemSSLSocketFactory());
+            }
+        }
+        return conn;
+    }
+
+    private String resolveNetworkType(String hint) {
+        if (hint != null && !hint.trim().isEmpty()) {
+            String h = hint.trim().toLowerCase(Locale.ROOT);
+            if (h.contains("cell") || h.contains("lte") || h.contains("mobile")) return "cellular";
+            if (h.contains("wifi") || h.contains("wi-fi")) return "wifi";
+        }
+        return WhitelistPoolManager.isRunningOnCellular(appContext) ? "cellular" : "wifi";
+    }
+
+    private static boolean isPrivateOrFirstPartyOrVip(VpnServer server) {
+        if (server == null) return true;
+        if (server.isVip()) return true;
+        if (VpnSubscriptionClient.isFromRuPrimarySub(server.getServerKey())) return true;
+        String host = server.getHost() != null ? server.getHost().toLowerCase(Locale.ROOT) : "";
+        String sni = server.getSni() != null ? server.getSni().toLowerCase(Locale.ROOT) : "";
+        String remark = server.getRemark() != null ? server.getRemark().toLowerCase(Locale.ROOT) : "";
+        String rawUri = server.getRawUri() != null ? server.getRawUri().toLowerCase(Locale.ROOT) : "";
+        if (isPrivateOrReservedHost(host)) return true;
+        if (host.contains("llazyrin") || sni.contains("llazyrin")
+                || remark.contains("vip") || remark.contains("premium") || remark.contains("private")
+                || rawUri.contains("vip=1") || rawUri.contains("vip=true")
+                || rawUri.contains("premium=1") || rawUri.contains("premium=true")) {
+            return true;
+        }
+        return false;
+    }
+
+    public static boolean isPrivateOrReservedHost(String host) {
+        if (host == null || host.trim().isEmpty()) return true;
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        if (h.startsWith("[") && h.endsWith("]")) {
+            h = h.substring(1, h.length() - 1);
+        }
+        if ("0.0.0.0".equals(h) || "127.0.0.1".equals(h) || "localhost".equals(h) || "::1".equals(h)) {
+            return true;
+        }
+        if (h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.")
+                || h.startsWith("127.") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80:")) {
+            return true;
+        }
+        if (h.startsWith("172.")) {
+            String[] parts = h.split("\\.");
+            if (parts.length == 4) {
+                try {
+                    int second = Integer.parseInt(parts[1]);
+                    if (second >= 16 && second <= 31) return true;
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        return false;
     }
 
     /**

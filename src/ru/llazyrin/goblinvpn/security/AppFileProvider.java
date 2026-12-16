@@ -12,6 +12,8 @@ import android.util.Log;
 
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.util.Locale;
 
 /**
  * AppFileProvider — Легковесный защищенный ContentProvider для безопасной передачи APK
@@ -42,12 +44,23 @@ public class AppFileProvider extends ContentProvider {
         if (file == null) {
             throw new IllegalArgumentException("Файл не может быть null");
         }
-        return Uri.parse(CONTENT_URI_PREFIX + "cache/" + file.getName());
+        String name = file.getName();
+        if (name == null || !name.toLowerCase(Locale.ROOT).endsWith(".apk")
+                || name.contains("..") || name.contains("/") || name.contains("\\")) {
+            throw new SecurityException("Недопустимое имя файла для AppFileProvider: " + name);
+        }
+        if (context != null) {
+            File intCache = context.getCacheDir();
+            if (intCache == null || !isInsideDir(intCache, file)) {
+                throw new SecurityException("Файл должен находиться во внутреннем кэше приложения");
+            }
+        }
+        return Uri.parse(CONTENT_URI_PREFIX + "cache/" + name);
     }
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-        if (!"r".equals(mode) && !"rwt".equals(mode) && !mode.contains("r")) {
+        if (!"r".equals(mode)) {
             throw new SecurityException("Режим записи запрещен для AppFileProvider: " + mode);
         }
 
@@ -107,11 +120,7 @@ public class AppFileProvider extends ContentProvider {
 
     @Override
     public int delete(Uri uri, String selection, String[] selectionArgs) {
-        File file = getFileForUri(uri);
-        if (file != null && file.exists()) {
-            return file.delete() ? 1 : 0;
-        }
-        return 0;
+        throw new UnsupportedOperationException("Операция delete не поддерживается в AppFileProvider");
     }
 
     @Override
@@ -122,6 +131,9 @@ public class AppFileProvider extends ContentProvider {
     private File getFileForUri(Uri uri) {
         Context context = getContext();
         if (context == null || uri == null) return null;
+        if (uri.getAuthority() != null && !AUTHORITY.equals(uri.getAuthority())) {
+            return null;
+        }
 
         String path = uri.getPath();
         if (path == null) return null;
@@ -136,31 +148,39 @@ public class AppFileProvider extends ContentProvider {
             fileName = path;
         }
 
-        // Защита от Path Traversal
-        if (fileName.contains("..") || fileName.contains("/") || fileName.contains("\\")) {
+        // Защита от Path Traversal и ограничение только .apk файлами
+        if (fileName.isEmpty() || fileName.contains("..") || fileName.contains("/") || fileName.contains("\\")) {
             Log.e(TAG, "КРИТИЧЕСКАЯ УГРОЗА: Попытка Path Traversal в URI: " + uri);
             return null;
         }
-
-        // 1. Поиск во внешнем кэше приложения (getExternalCacheDir)
-        File extCache = context.getExternalCacheDir();
-        if (extCache != null) {
-            File f = new File(extCache, fileName);
-            if (f.exists()) return f;
+        if (!fileName.toLowerCase(Locale.ROOT).endsWith(".apk")) {
+            Log.e(TAG, "Запрещенный тип файла в URI: " + uri);
+            return null;
         }
 
-        // 2. Поиск во внутреннем кэше приложения (getCacheDir)
+        // Разрешаем доступ исключительно к внутреннему кэшу приложения (getCacheDir)
         File intCache = context.getCacheDir();
-        if (intCache != null) {
-            File f = new File(intCache, fileName);
-            if (f.exists()) return f;
+        if (intCache == null) {
+            return null;
         }
+        File candidate = new File(intCache, fileName);
+        if (!isInsideDir(intCache, candidate)) {
+            Log.e(TAG, "Canonical path check failed for URI: " + uri);
+            return null;
+        }
+        return candidate;
+    }
 
-        // Если файл еще не создан или проверяется путь
-        if (extCache != null) {
-            return new File(extCache, fileName);
+    private static boolean isInsideDir(File baseDir, File target) {
+        if (baseDir == null || target == null) return false;
+        try {
+            String baseCanonical = baseDir.getCanonicalPath();
+            String targetCanonical = target.getCanonicalPath();
+            String prefix = baseCanonical.endsWith(File.separator) ? baseCanonical : (baseCanonical + File.separator);
+            return targetCanonical.startsWith(prefix);
+        } catch (IOException e) {
+            return false;
         }
-        return new File(intCache, fileName);
     }
 
     private static String[] copyOf(String[] original, int newLength) {

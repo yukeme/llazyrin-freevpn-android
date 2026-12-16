@@ -24,14 +24,21 @@ import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
+import android.util.Base64;
 import android.util.Log;
 import android.widget.RemoteViews;
+
+import ru.llazyrin.goblinvpn.net.LocalHttpProxyBridge;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Authenticator;
+import java.net.PasswordAuthentication;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -141,6 +148,132 @@ public class GoblinVpnService extends VpnService {
     private static volatile String connectionStageHint = null;
     private static volatile boolean waveSelecting = false;
     private volatile AtomicBoolean waveCancelToken = new AtomicBoolean(false);
+
+    private static final String PROXY_CRED_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    private static final Object PROXY_CRED_LOCK = new Object();
+    private static volatile String sProxyUser = null;
+    private static volatile String sProxyPass = null;
+    private static volatile String sProxyAuthHeader = null;
+
+    private static final Authenticator LOCAL_PROXY_AUTHENTICATOR = new Authenticator() {
+        @Override
+        protected PasswordAuthentication getPasswordAuthentication() {
+            if (getRequestorType() == Authenticator.RequestorType.PROXY) {
+                java.net.InetAddress site = getRequestingSite();
+                String host = getRequestingHost();
+                int port = getRequestingPort();
+                boolean isLoopbackSite = (site != null && site.isLoopbackAddress());
+                boolean isLocalHost = "127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host);
+                if (isLoopbackSite
+                        || (isLocalHost && (port == LocalHttpProxyBridge.BRIDGE_PORT || port == 10809 || port == 10808 || port <= 0))
+                        || (host == null && (port == LocalHttpProxyBridge.BRIDGE_PORT || port == 10809 || port == 10808))) {
+                    String u = sProxyUser;
+                    String p = sProxyPass;
+                    if (u != null && p != null && !u.isEmpty() && !p.isEmpty()) {
+                        return new PasswordAuthentication(u, p.toCharArray());
+                    }
+                }
+            }
+            return null;
+        }
+    };
+
+    private static String generateRandomAlphaNum(SecureRandom rng, int length) {
+        StringBuilder sb = new StringBuilder(length);
+        for (int i = 0; i < length; i++) {
+            sb.append(PROXY_CRED_ALPHABET.charAt(rng.nextInt(PROXY_CRED_ALPHABET.length())));
+        }
+        return sb.toString();
+    }
+
+    private static void rotateProxyCredentials() {
+        synchronized (PROXY_CRED_LOCK) {
+            SecureRandom rng = new SecureRandom();
+            String u = generateRandomAlphaNum(rng, 16);
+            String p = generateRandomAlphaNum(rng, 24);
+            sProxyUser = u;
+            sProxyPass = p;
+            sProxyAuthHeader = "Basic " + Base64.encodeToString(
+                    (u + ":" + p).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+        }
+        installLocalProxyAuthenticator();
+    }
+
+    private static void ensureProxyCredentials() {
+        if (sProxyUser == null || sProxyPass == null || sProxyAuthHeader == null) {
+            synchronized (PROXY_CRED_LOCK) {
+                if (sProxyUser == null || sProxyPass == null || sProxyAuthHeader == null) {
+                    rotateProxyCredentials();
+        ensureHttpProxyBridge();
+                }
+            }
+        }
+    }
+
+    private static void clearProxyCredentials() {
+        synchronized (PROXY_CRED_LOCK) {
+            sProxyUser = null;
+            sProxyPass = null;
+            sProxyAuthHeader = null;
+        }
+    }
+
+    public static void installLocalProxyAuthenticator() {
+        try {
+            Authenticator.setDefault(LOCAL_PROXY_AUTHENTICATOR);
+        } catch (Throwable ignored) {}
+    }
+
+    public static String getLocalProxyUser() {
+        ensureProxyCredentials();
+        return sProxyUser;
+    }
+
+    public static String getLocalProxyPass() {
+        ensureProxyCredentials();
+        return sProxyPass;
+    }
+
+    private static volatile LocalHttpProxyBridge sHttpProxyBridge = null;
+
+    private static void ensureHttpProxyBridge() {
+        synchronized (PROXY_CRED_LOCK) {
+            if (sHttpProxyBridge == null) {
+                sHttpProxyBridge = new LocalHttpProxyBridge(new LocalHttpProxyBridge.CredentialSupplier() {
+                    @Override public String getUser() { return getLocalProxyUser(); }
+                    @Override public String getPass() { return getLocalProxyPass(); }
+                    @Override public String getAuthHeader() { return getLocalProxyAuthHeader(); }
+                });
+            }
+            sHttpProxyBridge.start();
+        }
+    }
+
+    private static void stopHttpProxyBridge() {
+        synchronized (PROXY_CRED_LOCK) {
+            if (sHttpProxyBridge != null) {
+                sHttpProxyBridge.stop();
+            }
+        }
+    }
+
+    public static int getLocalHttpProxyPort() {
+        LocalHttpProxyBridge b = sHttpProxyBridge;
+        if (b != null && b.isAlive()) {
+            return LocalHttpProxyBridge.BRIDGE_PORT;
+        }
+        return 10809;
+    }
+
+    public static String getLocalProxyAuthHeader() {
+        if (sProxyAuthHeader == null) {
+            GoblinVpnService svc = activeInstance;
+            if (svc != null && svc.isRunning) {
+                ensureProxyCredentials();
+            }
+        }
+        return sProxyAuthHeader;
+    }
 
     public static boolean isWaveSelecting() {
         return waveSelecting;
@@ -492,6 +625,7 @@ public class GoblinVpnService extends VpnService {
 
         if (svc != null) {
             svc.stopTunnel();
+            clearProxyCredentials();
             svc.stopForegroundNotification();
             currentServer = null;
             svc.updateState(VpnState.DISCONNECTED);
@@ -501,6 +635,7 @@ public class GoblinVpnService extends VpnService {
             return;
         }
 
+        clearProxyCredentials();
         currentState = VpnState.DISCONNECTED;
         currentServer = null;
 
@@ -928,19 +1063,19 @@ public class GoblinVpnService extends VpnService {
         super.onTaskRemoved(rootIntent);
     }
 
-    public synchronized void connect(final VpnServer server) {
+    public void connect(final VpnServer server) {
         connect(server, false, false);
     }
 
-    public synchronized void connect(final VpnServer server, final boolean restrictedTelegramOnly) {
+    public void connect(final VpnServer server, final boolean restrictedTelegramOnly) {
         connect(server, restrictedTelegramOnly, false);
     }
 
-    public synchronized void connect(final VpnServer server, final boolean restrictedTelegramOnly, final boolean autoWaveSelect) {
+    public void connect(final VpnServer server, final boolean restrictedTelegramOnly, final boolean autoWaveSelect) {
         connect(server, restrictedTelegramOnly, autoWaveSelect, false);
     }
 
-    public synchronized void connect(final VpnServer server, final boolean restrictedTelegramOnly, final boolean autoWaveSelect, final boolean speculativeWarmStart) {
+    public void connect(final VpnServer server, final boolean restrictedTelegramOnly, final boolean autoWaveSelect, final boolean speculativeWarmStart) {
         if (!AppAuthManager.isApkSignatureValid(this)
                 || AppAuthManager.isAccountBanned(this)
                 || !AppAuthManager.isLoggedInAndVerified(this)) {
@@ -959,9 +1094,23 @@ public class GoblinVpnService extends VpnService {
             stopSelf();
             return;
         }
+        // Cancel any previous session non-blockingly on Main Thread; workerThread closes the previous tunnel off-main.
         final long session = activeSessionId.incrementAndGet();
-        stopTunnel();
-        activeSessionId.set(session);
+        isRunning = false;
+        waveSelecting = false;
+        try {
+            if (waveCancelToken != null) waveCancelToken.set(true);
+        } catch (Throwable ignored) {}
+        synchronized (tunnelLock) {
+            tunnelLock.notifyAll();
+        }
+        final Thread prevWorker = workerThread;
+        if (prevWorker != null) {
+            try { prevWorker.interrupt(); } catch (Exception ignored) {}
+            workerThread = null;
+        }
+        rotateProxyCredentials();
+        ensureHttpProxyBridge();
         isExplicitUserDisconnect = false;
         this.isRestrictedTelegramOnly = restrictedTelegramOnly;
         final AtomicBoolean currentWaveCancel = new AtomicBoolean(false);
@@ -999,6 +1148,11 @@ public class GoblinVpnService extends VpnService {
             public void run() {
                 boolean initialHandshakeFailed = false;
                 try {
+                    // Tear down any previous Xray core/TUN on background thread (never on Main Thread!)
+                    closeVpnInterface();
+                    if (activeSessionId.get() != session || !isRunning) {
+                        return;
+                    }
                     // Ensure Xray core is initialized before wave probing or TUN creation
                     initXrayEnvironment();
 
@@ -1082,13 +1236,9 @@ public class GoblinVpnService extends VpnService {
 
                     final VpnServer activeTarget = targetNode;
 
-                    final int actualMtu;
-                    synchronized (tunnelLock) {
-                        vpnInterface = establishTunInterface(activeTarget);
-                        actualMtu = lastEstablishedMtu;
-                    }
-
-                    if (vpnInterface == null) {
+                    // Create TUN and start Xray outside tunnelLock so pause/disconnect/connect never deadlock.
+                    ParcelFileDescriptor localPfd = establishTunInterface(activeTarget);
+                    if (localPfd == null) {
                         Log.e(TAG, "Failed to establish VPN interface (null returned from establish)");
                         if (activeSessionId.get() == session) {
                             isRunning = false;
@@ -1098,8 +1248,16 @@ public class GoblinVpnService extends VpnService {
                         }
                         return;
                     }
+                    if (activeSessionId.get() != session || !isRunning) {
+                        try { localPfd.close(); } catch (Throwable ignored) {}
+                        return;
+                    }
+                    synchronized (tunnelLock) {
+                        vpnInterface = localPfd;
+                    }
+                    final int actualMtu = lastEstablishedMtu;
 
-                    int tunFd = vpnInterface.getFd();
+                    int tunFd = localPfd.getFd();
                     Log.i(TAG, "Virtual TUN interface established. FD=" + tunFd + ", MTU=" + actualMtu);
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
@@ -1131,37 +1289,38 @@ public class GoblinVpnService extends VpnService {
                     String configJson = XrayConfigGenerator.generateXrayConfig(activeTarget, bypassRu, actualMtu);
                     Log.i(TAG, "Starting Xray-core loop with generated VLESS Reality configuration (MTU=" + actualMtu + ")...");
 
+                    CoreController localController = Libv2ray.newCoreController(new CoreCallbackHandler() {
+                        @Override
+                        public long startup() {
+                            Log.i(TAG, "Xray-core startup callback");
+                            return 0;
+                        }
+
+                        @Override
+                        public long shutdown() {
+                            Log.i(TAG, "Xray-core shutdown callback");
+                            synchronized (tunnelLock) {
+                                coreShutdownSignaled = true;
+                                tunnelLock.notifyAll();
+                            }
+                            return 0;
+                        }
+
+                        @Override
+                        public long onEmitStatus(long code, String msg) {
+                            Log.d(TAG, "Xray status [code=" + code + "]: " + msg);
+                            return 0;
+                        }
+                    });
+
                     synchronized (tunnelLock) {
-                        if (activeSessionId.get() != session) {
+                        if (activeSessionId.get() != session || !isRunning) {
                             return;
                         }
                         coreShutdownSignaled = false;
-                        coreController = Libv2ray.newCoreController(new CoreCallbackHandler() {
-                            @Override
-                            public long startup() {
-                                Log.i(TAG, "Xray-core startup callback");
-                                return 0;
-                            }
-
-                            @Override
-                            public long shutdown() {
-                                Log.i(TAG, "Xray-core shutdown callback");
-                                synchronized (tunnelLock) {
-                                    coreShutdownSignaled = true;
-                                    tunnelLock.notifyAll();
-                                }
-                                return 0;
-                            }
-
-                            @Override
-                            public long onEmitStatus(long code, String msg) {
-                                Log.d(TAG, "Xray status [code=" + code + "]: " + msg);
-                                return 0;
-                            }
-                        });
-
-                        coreController.startLoop(configJson, tunFd);
+                        coreController = localController;
                     }
+                    localController.startLoop(configJson, tunFd);
 
                     // =========================================================================
                     // FAST INITIAL HANDSHAKE WATCHDOG + PARALLEL WARM-START CHECK
@@ -1591,7 +1750,7 @@ public class GoblinVpnService extends VpnService {
     /**
      * Stop active worker thread and close tunnel without calling stopSelf().
      */
-    private synchronized void stopTunnel() {
+    private void stopTunnel() {
         activeSessionId.incrementAndGet();
         isRunning = false;
         waveSelecting = false;
@@ -1622,6 +1781,7 @@ public class GoblinVpnService extends VpnService {
         currentServer = failedServer;
 
         if (svc == null) {
+            clearProxyCredentials();
             currentState = VpnState.ERROR;
             connectedTimestamp = 0;
             final Context appCtx = sAppContext;
@@ -1684,6 +1844,9 @@ public class GoblinVpnService extends VpnService {
             @Override
             public void run() {
                 svc.stopTunnel();
+                if (!svc.isRunning) {
+                    clearProxyCredentials();
+                }
                 svc.stopSelf();
             }
         }, "GoblinVpn-PinnedFail").start();
@@ -1711,6 +1874,10 @@ public class GoblinVpnService extends VpnService {
             @Override
             public void run() {
                 stopTunnel();
+                if (!isRunning) {
+                    stopHttpProxyBridge();
+                    clearProxyCredentials();
+                }
                 stopSelf();
             }
         }, "GoblinVpn-Disconnect").start();
@@ -1793,6 +1960,8 @@ public class GoblinVpnService extends VpnService {
         }
         activeSessionId.incrementAndGet();
         stopTunnel();
+        stopHttpProxyBridge();
+        clearProxyCredentials();
         releaseWakeLocks();
         if (isExplicitUserDisconnect) {
             persistSessionActive(false, null);

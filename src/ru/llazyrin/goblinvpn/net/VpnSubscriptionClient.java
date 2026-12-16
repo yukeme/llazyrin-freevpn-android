@@ -6,6 +6,9 @@ import android.util.Log;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
@@ -434,14 +437,143 @@ public class VpnSubscriptionClient {
     }
 
     /**
-     * Strictly validates VLESS Reality config criteria:
-     * Must have security=reality, pbk=, or sni=.
+     * Strictly validates VLESS Reality / TLS config criteria:
+     * Requires (security=reality && pbk.length >= 32) OR (security=tls && sni.length >= 3).
+     * Strictly rejects security=none or missing security.
      */
     public static boolean isRealityConfig(String line) {
         if (line == null) return false;
-        String lower = line.toLowerCase();
-        if (!lower.startsWith("vless://")) return false;
-        return lower.contains("security=reality") || lower.contains("pbk=") || lower.contains("sni=");
+        String trimmed = line.trim();
+        if (!trimmed.toLowerCase(Locale.ROOT).startsWith("vless://")) return false;
+        int hashIdx = trimmed.indexOf('#');
+        if (hashIdx != -1) {
+            trimmed = trimmed.substring(0, hashIdx);
+        }
+        int qIdx = trimmed.indexOf('?');
+        if (qIdx == -1 || qIdx + 1 >= trimmed.length()) {
+            return false;
+        }
+        String query = trimmed.substring(qIdx + 1);
+        String sec = "";
+        String pbk = "";
+        String sni = "";
+        for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String key = pair.substring(0, eq).trim().toLowerCase(Locale.ROOT);
+            String val = pair.substring(eq + 1).trim();
+            try {
+                val = URLDecoder.decode(val, "UTF-8").trim();
+            } catch (Exception ignored) {}
+            if ("security".equals(key)) {
+                sec = val.toLowerCase(Locale.ROOT);
+            } else if ("pbk".equals(key)) {
+                pbk = val;
+            } else if ("sni".equals(key)) {
+                sni = val;
+            }
+        }
+        if ("reality".equals(sec)) {
+            return pbk.length() >= 32;
+        }
+        if ("tls".equals(sec)) {
+            return sni.length() >= 3;
+        }
+        return false;
+    }
+
+    /**
+     * Returns true if host is empty, localhost, RFC1918, loopback, link-local, CGNAT, or IPv6 ULA/loopback/link-local.
+     */
+    public static boolean isDisallowedProxyHost(String host) {
+        if (host == null) return true;
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        if (h.isEmpty()) return true;
+        if (h.startsWith("[") && h.endsWith("]")) {
+            h = h.substring(1, h.length() - 1).trim();
+        }
+        if (h.indexOf('%') != -1) {
+            return true;
+        }
+        if ("localhost".equals(h) || h.endsWith(".localhost") || "localhost.localdomain".equals(h)
+                || h.endsWith(".local") || h.endsWith(".internal")) {
+            return true;
+        }
+        if (isIpv4Literal(h)) {
+            String[] octs = h.split("\\.", -1);
+            int a = Integer.parseInt(octs[0]);
+            int b = Integer.parseInt(octs[1]);
+            return isDisallowedIpv4Octets(a, b);
+        }
+        if (h.indexOf(':') != -1) {
+            if (!h.matches("^[0-9a-f:.]+$")) {
+                return true;
+            }
+            try {
+                InetAddress addr = InetAddress.getByName(h);
+                if (addr.isLoopbackAddress() || addr.isLinkLocalAddress()
+                        || addr.isSiteLocalAddress() || addr.isAnyLocalAddress()
+                        || addr.isMulticastAddress()) {
+                    return true;
+                }
+                if (addr instanceof Inet4Address) {
+                    byte[] raw = addr.getAddress();
+                    return isDisallowedIpv4Octets(raw[0] & 0xFF, raw[1] & 0xFF);
+                }
+                if (addr instanceof Inet6Address) {
+                    byte[] b = addr.getAddress();
+                    int b0 = b[0] & 0xFF;
+                    int b1 = b[1] & 0xFF;
+                    if (b0 == 0xFE && (b1 & 0xC0) == 0x80) return true;
+                    if ((b0 & 0xFE) == 0xFC) return true;
+                    boolean prefixZero = true;
+                    for (int i = 0; i < 10; i++) {
+                        if (b[i] != 0) {
+                            prefixZero = false;
+                            break;
+                        }
+                    }
+                    if (prefixZero && ((b[10] == 0 && b[11] == 0)
+                            || ((b[10] & 0xFF) == 0xFF && (b[11] & 0xFF) == 0xFF))) {
+                        return isDisallowedIpv4Octets(b[12] & 0xFF, b[13] & 0xFF);
+                    }
+                }
+            } catch (Exception e) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isIpv4Literal(String h) {
+        String[] parts = h.split("\\.", -1);
+        if (parts.length != 4) return false;
+        for (String p : parts) {
+            if (p.isEmpty() || p.length() > 3) return false;
+            for (int i = 0; i < p.length(); i++) {
+                char c = p.charAt(i);
+                if (c < '0' || c > '9') return false;
+            }
+            try {
+                int oct = Integer.parseInt(p);
+                if (oct < 0 || oct > 255) return false;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isDisallowedIpv4Octets(int a, int b) {
+        if (a == 0) return true;
+        if (a == 10) return true;
+        if (a == 100 && b >= 64 && b <= 127) return true;
+        if (a == 127) return true;
+        if (a == 169 && b == 254) return true;
+        if (a == 172 && b >= 16 && b <= 31) return true;
+        if (a == 192 && b == 168) return true;
+        if (a >= 224) return true;
+        return false;
     }
 
     public static String downloadSubscription(String targetUrl) {
@@ -591,8 +723,8 @@ public class VpnSubscriptionClient {
 
             if (uuid.isEmpty() || host.isEmpty()) return null;
 
-            // Reject loopback / unroutable / blackhole addresses
-            if ("0.0.0.0".equals(host) || "127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host)) {
+            // Reject private / loopback / link-local / CGNAT / ULA / unroutable addresses
+            if (isDisallowedProxyHost(host)) {
                 return null;
             }
 

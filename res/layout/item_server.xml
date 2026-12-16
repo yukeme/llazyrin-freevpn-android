@@ -60,6 +60,24 @@
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/tvItemNetworkBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_protocol_badge"
+                android:includeFontPadding="false"
+                android:paddingStart="6dp"
+                android:paddingTop="2dp"
+                android:paddingEnd="6dp"
+                android:paddingBottom="2dp"
+                android:singleLine="true"
+                android:text="📶 Wi-Fi"
+                android:textColor="#34D399"
+                android:textSize="9.5sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <TextView
                 android:id="@+id/tvItemCommunityBadge"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
@@ -94,6 +112,7 @@
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
                 android:maxLines="1"
+                android:maxWidth="128dp"
                 android:text="84.32.154.73:443"
                 android:textColor="#94A3B8"
                 android:textSize="11sp" />
@@ -109,6 +128,7 @@
                 android:paddingTop="1dp"
                 android:paddingEnd="5dp"
                 android:paddingBottom="1dp"
+                android:singleLine="true"
                 android:text="VLESS Reality"
                 android:textColor="#10B981"
                 android:textSize="9.5sp"

@@ -91,6 +91,7 @@ public class AppUpdateManager {
     private static final String TAG = "AppUpdateManager";
 
     public static final String CDN_UPDATE_CHECK_URL = "https://cdn.llazyrin.online/version.json";
+    public static final String GITHUB_RAW_MANIFEST_URL = "https://raw.githubusercontent.com/yukeme/llazyrin-freevpn-android/main/version.json";
     public static final String UPDATE_CHECK_URL = "https://llazyrin.online/api/app/version/latest";
     public static final String GITHUB_RELEASES_API_URL = "https://api.github.com/repos/yukeme/llazyrin-freevpn-android/releases/latest";
     public static final String GITHUB_RELEASE_DOWNLOAD_BASE = "https://github.com/yukeme/llazyrin-freevpn-android/releases/download/";
@@ -117,9 +118,7 @@ public class AppUpdateManager {
             "08a1edd35587578975f3a8a31b5881c9b368722c1bddd21ea114672db9816892",
             "97658de8c68dfa98ace1e5028a63d54a1aae911b3e21471076c6850cd08cbab4",
             "0fc0901cca2bae9e9fdbb02d50d02f1094f7b36672086991b9e897626dc485f0",
-            "ee5f7abd6981bb0255632cd8f49283451b4b18844d12040b44ee00f07b8fe2c6",
-            // Let's Encrypt ISRG Root X1 (valid through 2035)
-            "96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6"
+            "ee5f7abd6981bb0255632cd8f49283451b4b18844d12040b44ee00f07b8fe2c6"
     };
 
     public static final String EXTRA_CHECK_UPDATE = "ru.llazyrin.goblinvpn.EXTRA_CHECK_UPDATE";
@@ -127,8 +126,8 @@ public class AppUpdateManager {
     public static final String UPDATE_CHANNEL_NAME = "Обновления llazyrinVPN";
     public static final int NOTIF_ID_UPDATE_TRAY = 5001;
 
-    private static final int TIMEOUT_CONNECT_MS = 8000;
-    private static final int TIMEOUT_READ_MS = 15000;
+    private static final int TIMEOUT_CONNECT_MS = 4500;
+    private static final int TIMEOUT_READ_MS = 12000;
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final ExecutorService CHECK_EXECUTOR = Executors.newSingleThreadExecutor();
@@ -404,6 +403,7 @@ public class AppUpdateManager {
      */
     public static void showUpdateNotification(Context context, UpdateInfo info) {
         if (context == null || info == null) return;
+        if (!NotificationCenter.isNotificationsEnabled(context)) return;
 
         try {
             SharedPreferences prefs = context.getSharedPreferences(PREFS_UPDATE_NAME, Context.MODE_PRIVATE);
@@ -511,8 +511,30 @@ public class AppUpdateManager {
     private static UpdateInfo fetchUpdateInfo(Context context) throws Exception {
         int currentCode = getAppVersionCode(context);
         String currentName = getAppVersionName(context);
+        boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(context);
 
-        // 1. Primary CDN manifest
+        if (!vpnAlive) {
+            // In Russia without VPN, GitHub is reachable in ~0.4s while Cloudflare edge may be throttled: try GitHub first!
+            try {
+                UpdateInfo ghManifest = fetchSiteManifest(context, GITHUB_RAW_MANIFEST_URL, "github_manifest", true, currentCode, currentName);
+                if (ghManifest != null && (!ghManifest.hasUpdate || ghManifest.versionCode <= currentCode || verifyUpdateSignature(ghManifest))) {
+                    AppLogger.i(TAG, "Манифест обновления получен с GitHub raw (" + ghManifest.versionName + ")");
+                    return ghManifest;
+                }
+            } catch (Exception e) {
+                AppLogger.w(TAG, "GitHub raw манифест недоступен (" + e.getMessage() + "), проверяем Releases API...");
+            }
+            try {
+                UpdateInfo ghRel = fetchGithubReleaseInfo(context, currentCode);
+                if (ghRel != null) {
+                    return ghRel;
+                }
+            } catch (Exception e) {
+                AppLogger.w(TAG, "GitHub Releases API недоступен (" + e.getMessage() + "), проверяем CDN...");
+            }
+        }
+
+        // Primary CDN manifest
         try {
             UpdateInfo cdnInfo = fetchSiteManifest(context, CDN_UPDATE_CHECK_URL, "cdn", true, currentCode, currentName);
             if (cdnInfo != null) {
@@ -520,13 +542,25 @@ public class AppUpdateManager {
                     AppLogger.i(TAG, "Манифест обновления получен с CDN (" + cdnInfo.versionName + ")");
                     return cdnInfo;
                 }
-                AppLogger.w(TAG, "CDN манифест не прошел проверку RSA-подписи, переход к API...");
+                AppLogger.w(TAG, "CDN манифест не прошел проверку RSA-подписи, переход к резерву...");
             }
         } catch (Exception e) {
-            AppLogger.w(TAG, "CDN манифест недоступен (" + e.getMessage() + "), переход к основному API...");
+            AppLogger.w(TAG, "CDN манифест недоступен (" + e.getMessage() + "), переход к следующему источнику...");
         }
 
-        // 2. Origin API manifest
+        if (vpnAlive) {
+            try {
+                UpdateInfo ghManifest = fetchSiteManifest(context, GITHUB_RAW_MANIFEST_URL, "github_manifest", true, currentCode, currentName);
+                if (ghManifest != null && (!ghManifest.hasUpdate || ghManifest.versionCode <= currentCode || verifyUpdateSignature(ghManifest))) {
+                    AppLogger.i(TAG, "Манифест обновления получен с GitHub raw (" + ghManifest.versionName + ")");
+                    return ghManifest;
+                }
+            } catch (Exception e) {
+                AppLogger.w(TAG, "GitHub raw манифест недоступен (" + e.getMessage() + "), проверяем основной API...");
+            }
+        }
+
+        // Origin API manifest
         try {
             UpdateInfo apiInfo = fetchSiteManifest(context, UPDATE_CHECK_URL, "api", false, currentCode, currentName);
             if (apiInfo != null) {
@@ -540,7 +574,7 @@ public class AppUpdateManager {
             AppLogger.w(TAG, "Основной API недоступен (" + e.getMessage() + "), переход к GitHub Releases...");
         }
 
-        // 3. Decentralized GitHub Releases API fallback
+        // Decentralized GitHub Releases API fallback
         return fetchGithubReleaseInfo(context, currentCode);
     }
 
@@ -553,7 +587,7 @@ public class AppUpdateManager {
             if (!"https".equalsIgnoreCase(url.getProtocol())) {
                 throw new SecurityException("Незащищенный протокол URL обновления: " + url.getProtocol());
             }
-            if (!isTrustedSiteHost(url.getHost())) {
+            if (!isTrustedSiteHost(url.getHost()) && !isGithubDownloadHost(url.getHost())) {
                 throw new SecurityException("Попытка перенаправления на недоверенный хост: " + url.getHost());
             }
 
@@ -604,7 +638,45 @@ public class AppUpdateManager {
     }
 
     private static HttpURLConnection openJsonConnection(Context context, URL url, boolean usePinnedTls) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        HttpURLConnection conn = null;
+        boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(context);
+        if (vpnAlive) {
+            try {
+                java.net.Proxy localHttpProxy = new java.net.Proxy(
+                        java.net.Proxy.Type.HTTP,
+                        new java.net.InetSocketAddress("127.0.0.1", GoblinVpnService.getLocalHttpProxyPort())
+                );
+                GoblinVpnService.installLocalProxyAuthenticator();
+                conn = (HttpURLConnection) url.openConnection(localHttpProxy);
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
+                conn.setReadTimeout(TIMEOUT_READ_MS);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
+                conn.setRequestProperty("Accept", "application/json");
+                String proxyAuth = GoblinVpnService.getLocalProxyAuthHeader();
+                if (proxyAuth != null && !proxyAuth.isEmpty()) {
+                    conn.setRequestProperty("Proxy-Authorization", proxyAuth);
+                }
+                if (conn instanceof HttpsURLConnection && usePinnedTls) {
+                    HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+                    httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
+                    httpsConn.setSSLSocketFactory(getPinnedSSLSocketFactory());
+                }
+                return conn;
+            } catch (SSLHandshakeException sslEx) {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
+                throw sslEx;
+            } catch (Throwable ignored) {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored2) {}
+                }
+                conn = null;
+            }
+        }
+        conn = (HttpURLConnection) url.openConnection();
         conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
         conn.setReadTimeout(TIMEOUT_READ_MS);
@@ -1220,7 +1292,7 @@ public class AppUpdateManager {
         DOWNLOAD_EXECUTOR.execute(new Runnable() {
             @Override
             public void run() {
-                File cacheDir = activity.getCacheDir() != null ? activity.getCacheDir() : activity.getExternalCacheDir();
+                File cacheDir = activity.getCacheDir();
                 final File targetApkFile = cacheDir != null ? new File(cacheDir, APK_FILE_NAME) : null;
                 FileOutputStream fos = null;
                 InputStream in = null;
@@ -1250,18 +1322,24 @@ public class AppUpdateManager {
                         throw new SecurityException("ОШИБКА БЕЗОПАСНОСТИ: Манифест обновления не содержит валидной подписи разработчика или SHA-256!");
                     }
 
-                    // Формируем каскад источников загрузки APK: CDN -> Origin -> GitHub Releases
+                    // Формируем каскад источников загрузки APK:
+                    // Без VPN в РФ первым ставим GitHub Releases (работает напрямую за ~1с), а при активном VPN — CDN -> GitHub -> Origin.
                     final List<String> downloadUrls = new ArrayList<String>();
-                    if (finalInfo.apkUrl != null && !finalInfo.apkUrl.isEmpty()) {
-                        downloadUrls.add(finalInfo.apkUrl);
+                    final boolean vpnActiveForDl = GoblinVpnService.isTunnelActuallyAlive(activity);
+                    if (!vpnActiveForDl && finalInfo.githubAssetUrl != null && !finalInfo.githubAssetUrl.isEmpty()) {
+                        downloadUrls.add(finalInfo.githubAssetUrl);
                     }
-                    if (finalInfo.originApkUrl != null && !finalInfo.originApkUrl.isEmpty()
-                            && !downloadUrls.contains(finalInfo.originApkUrl)) {
-                        downloadUrls.add(finalInfo.originApkUrl);
+                    if (finalInfo.apkUrl != null && !finalInfo.apkUrl.isEmpty()
+                            && !downloadUrls.contains(finalInfo.apkUrl)) {
+                        downloadUrls.add(finalInfo.apkUrl);
                     }
                     if (finalInfo.githubAssetUrl != null && !finalInfo.githubAssetUrl.isEmpty()
                             && !downloadUrls.contains(finalInfo.githubAssetUrl)) {
                         downloadUrls.add(finalInfo.githubAssetUrl);
+                    }
+                    if (finalInfo.originApkUrl != null && !finalInfo.originApkUrl.isEmpty()
+                            && !downloadUrls.contains(finalInfo.originApkUrl)) {
+                        downloadUrls.add(finalInfo.originApkUrl);
                     }
                     if (downloadUrls.isEmpty()) {
                         throw new IOException("Отсутствует URL загрузки APK");
@@ -1769,13 +1847,18 @@ public class AppUpdateManager {
                 try {
                     java.net.Proxy localHttpProxy = new java.net.Proxy(
                             java.net.Proxy.Type.HTTP,
-                            new java.net.InetSocketAddress("127.0.0.1", 10809)
+                            new java.net.InetSocketAddress("127.0.0.1", GoblinVpnService.getLocalHttpProxyPort())
                     );
+                    GoblinVpnService.installLocalProxyAuthenticator();
                     conn = (HttpURLConnection) url.openConnection(localHttpProxy);
                     conn.setInstanceFollowRedirects(false);
                     conn.setConnectTimeout(TIMEOUT_CONNECT_MS);
                     conn.setReadTimeout(TIMEOUT_READ_MS);
                     conn.setRequestProperty("User-Agent", "GoblinVPN-Updater/" + getAppVersionName(context) + " (Android)");
+                    String proxyAuth = GoblinVpnService.getLocalProxyAuthHeader();
+                    if (proxyAuth != null && !proxyAuth.isEmpty()) {
+                        conn.setRequestProperty("Proxy-Authorization", proxyAuth);
+                    }
                     if (conn instanceof HttpsURLConnection) {
                         HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
                         httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());

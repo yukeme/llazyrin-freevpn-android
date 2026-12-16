@@ -40,10 +40,17 @@ import java.util.Map;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import javax.net.ssl.HttpsURLConnection;
+
 import ru.llazyrin.goblinvpn.MainActivity;
 import ru.llazyrin.goblinvpn.R;
 import ru.llazyrin.goblinvpn.model.VpnServer;
+import ru.llazyrin.goblinvpn.net.AppUpdateManager;
+import ru.llazyrin.goblinvpn.net.CommunityPoolManager;
 import ru.llazyrin.goblinvpn.net.VpnSubscriptionClient;
+import ru.llazyrin.goblinvpn.net.WhitelistPoolManager;
+import ru.llazyrin.goblinvpn.security.MobileProvenConfigStorage;
+import ru.llazyrin.goblinvpn.service.GoblinVpnService;
 
 /**
  * Bottom-sheet style modal for selecting VPN servers with cyberpunk aesthetics.
@@ -52,6 +59,7 @@ import ru.llazyrin.goblinvpn.net.VpnSubscriptionClient;
 public class ServerSelectionDialog {
 
     public static final String FILTER_COMMUNITY_TOP = "__COMMUNITY_TOP__";
+    public static final String FILTER_WORKED_PREVIOUSLY = "__WORKED_PREVIOUSLY__";
     public static final String COMMUNITY_TOP_URL = "https://llazyrin.online/api/app/community/servers/top";
 
     public interface OnServerSelectedListener {
@@ -65,6 +73,8 @@ public class ServerSelectionDialog {
     private final List<VpnServer> aliveServers = new ArrayList<>();
     private final List<VpnServer> filteredServers = new ArrayList<>();
     private final List<VpnServer> communityServers = new ArrayList<>();
+    private final Map<String, MobileProvenConfigStorage.ProvenServerRecord> provenMap = new LinkedHashMap<>();
+    private final List<ListRow> adapterRows = new ArrayList<>();
     private boolean isFetchingCommunity = false;
     private VpnServer currentSelected;
     private boolean isAutoMode;
@@ -80,10 +90,12 @@ public class ServerSelectionDialog {
     private ImageView ivRefresh;
     private ServerAdapter adapter;
 
-    private String selectedFilter = null; // null = All, FILTER_COMMUNITY_TOP = Community Top, or country
+    private String selectedFilter = null; // null = All, FILTER_COMMUNITY_TOP, FILTER_WORKED_PREVIOUSLY, or country
     private final List<TextView> chipViews = new ArrayList<>();
     private TextView chipCommunityTop;
+    private TextView chipWorkedPreviously;
     private TextView chipAll;
+    private int lastProvenCount = -1;
     private final Map<String, String> countryMap = new LinkedHashMap<>();
 
     public static ServerSelectionDialog show(final Activity activity, final List<VpnServer> allServers, final VpnServer currentSelected, final OnServerSelectedListener listener) {
@@ -111,6 +123,7 @@ public class ServerSelectionDialog {
         if (allServers != null) {
             this.allServers.addAll(allServers);
         }
+        mergeProvenHistoryIntoServers();
         this.aliveServers.addAll(filterOnlyAlive(this.allServers));
         this.filteredServers.addAll(this.aliveServers);
 
@@ -178,7 +191,7 @@ public class ServerSelectionDialog {
             });
         }
 
-        adapter = new ServerAdapter(activity, filteredServers, currentSelected, isAutoMode, dialog, listener);
+        adapter = new ServerAdapter(activity, adapterRows, provenMap, currentSelected, isAutoMode, dialog, listener);
         if (listView != null) {
             listView.setAdapter(adapter);
         }
@@ -199,6 +212,7 @@ public class ServerSelectionDialog {
 
         // Setup country chips and search
         rebuildCountryChips();
+        applyFilter();
 
         if (etSearch != null) {
             etSearch.addTextChangedListener(new TextWatcher() {
@@ -272,6 +286,7 @@ public class ServerSelectionDialog {
                         allServers.add(cs);
                     }
                 }
+                mergeProvenHistoryIntoServers();
 
                 aliveServers.clear();
                 aliveServers.addAll(filterOnlyAlive(allServers));
@@ -345,16 +360,21 @@ public class ServerSelectionDialog {
             }
         }
 
-        // Avoid rebuilding views if chip list has identical keys
-        if (newMap.keySet().equals(countryMap.keySet()) && !chipViews.isEmpty()) {
+        // Avoid rebuilding views if chip list and proven count are unchanged
+        if (newMap.keySet().equals(countryMap.keySet()) && lastProvenCount == provenMap.size() && !chipViews.isEmpty()) {
             refreshChipsStyle();
             return;
         }
 
         countryMap.clear();
         countryMap.putAll(newMap);
+        lastProvenCount = provenMap.size();
+        if (FILTER_WORKED_PREVIOUSLY.equals(selectedFilter) && provenMap.isEmpty()) {
+            selectedFilter = null;
+        }
         layoutCountryChips.removeAllViews();
         chipViews.clear();
+        chipWorkedPreviously = null;
 
         // 1. Prominent Chip: "⭐ Лучшее от сообщества" (Community Top) at index 0
         chipCommunityTop = createCommunityChip(activity, "⭐ Лучшее от сообщества", FILTER_COMMUNITY_TOP);
@@ -374,6 +394,28 @@ public class ServerSelectionDialog {
         });
         chipViews.add(chipCommunityTop);
         layoutCountryChips.addView(chipCommunityTop);
+
+        // 1b. Chip: "🕒 Работали ранее (N)" when proven history is available
+        if (!provenMap.isEmpty()) {
+            chipWorkedPreviously = createCommunityChip(activity,
+                    "🕒 Работали ранее (" + provenMap.size() + ")",
+                    FILTER_WORKED_PREVIOUSLY);
+            chipWorkedPreviously.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    HapticFeedbackHelper.performTick(v);
+                    if (FILTER_WORKED_PREVIOUSLY.equals(selectedFilter)) {
+                        selectedFilter = null;
+                    } else {
+                        selectedFilter = FILTER_WORKED_PREVIOUSLY;
+                    }
+                    refreshChipsStyle();
+                    applyFilter();
+                }
+            });
+            chipViews.add(chipWorkedPreviously);
+            layoutCountryChips.addView(chipWorkedPreviously);
+        }
 
         // 2. Add "Все" chip
         chipAll = createChip(activity, "⚡ Все", null);
@@ -419,6 +461,7 @@ public class ServerSelectionDialog {
             TextView chip = chipViews.get(i);
             String tag = (String) chip.getTag();
             boolean isCommunity = FILTER_COMMUNITY_TOP.equals(tag);
+            boolean isWorked = FILTER_WORKED_PREVIOUSLY.equals(tag);
             boolean isSelected = (selectedFilter == null && tag == null) ||
                     (selectedFilter != null && selectedFilter.equals(tag));
 
@@ -431,6 +474,16 @@ public class ServerSelectionDialog {
                     chip.setBackgroundResource(R.drawable.bg_chip_community);
                     chip.setTextColor(Color.parseColor("#34D399"));
                     chip.setText("⭐ Лучшее от сообщества");
+                }
+            } else if (isWorked) {
+                if (isSelected) {
+                    chip.setBackgroundResource(R.drawable.bg_chip_community_selected);
+                    chip.setTextColor(Color.parseColor("#10B981"));
+                    chip.setText("🕒 Работали ранее (" + provenMap.size() + ") ✔");
+                } else {
+                    chip.setBackgroundResource(R.drawable.bg_chip_community);
+                    chip.setTextColor(Color.parseColor("#34D399"));
+                    chip.setText("🕒 Работали ранее (" + provenMap.size() + ")");
                 }
             } else {
                 if (isSelected) {
@@ -452,16 +505,58 @@ public class ServerSelectionDialog {
         }
     }
 
+    private void mergeProvenHistoryIntoServers() {
+        provenMap.clear();
+        List<MobileProvenConfigStorage.ProvenServerRecord> history =
+                MobileProvenConfigStorage.getInstance(activity).getAllProvenHistory();
+        if (history == null) {
+            history = Collections.emptyList();
+        }
+        for (MobileProvenConfigStorage.ProvenServerRecord rec : history) {
+            if (rec == null || rec.server == null || rec.server.getHost() == null) continue;
+            String key = rec.server.getServerKey().toLowerCase(Locale.ROOT);
+            provenMap.put(key, rec);
+        }
+
+        Map<String, VpnServer> existingByKey = new LinkedHashMap<>();
+        for (VpnServer s : allServers) {
+            if (s == null || s.getHost() == null) continue;
+            String key = s.getServerKey().toLowerCase(Locale.ROOT);
+            existingByKey.put(key, s);
+            MobileProvenConfigStorage.ProvenServerRecord rec = provenMap.get(key);
+            if (rec != null) {
+                s.setProvenOnWifi(rec.workedOnWifi);
+                s.setProvenOnCellular(rec.workedOnCellular);
+                s.setProvenLastSuccessMs(rec.lastSuccessMs);
+            }
+        }
+
+        for (MobileProvenConfigStorage.ProvenServerRecord rec : history) {
+            if (rec == null || rec.server == null || rec.server.getHost() == null) continue;
+            String key = rec.server.getServerKey().toLowerCase(Locale.ROOT);
+            if (!existingByKey.containsKey(key) && !MainActivity.isKnownDeadHost(rec.server.getHost())) {
+                allServers.add(rec.server);
+                existingByKey.put(key, rec.server);
+            }
+        }
+    }
+
     private void applyFilter() {
         String query = etSearch != null && etSearch.getText() != null ? etSearch.getText().toString().trim().toLowerCase(Locale.ROOT) : "";
         filteredServers.clear();
 
         boolean isCommunity = FILTER_COMMUNITY_TOP.equals(selectedFilter);
+        boolean isWorkedPreviously = FILTER_WORKED_PREVIOUSLY.equals(selectedFilter);
+        boolean isDefaultAllNoSearch = (selectedFilter == null && query.isEmpty());
         List<VpnServer> sourceList = isCommunity ? getCommunityTopServers() : aliveServers;
 
         for (VpnServer s : sourceList) {
+            if (s == null) continue;
             boolean matchCategory = true;
-            if (!isCommunity && selectedFilter != null) {
+            if (isWorkedPreviously) {
+                String key = s.getServerKey().toLowerCase(Locale.ROOT);
+                matchCategory = provenMap.containsKey(key);
+            } else if (!isCommunity && selectedFilter != null) {
                 matchCategory = getBaseCountry(s.getCountry()).equalsIgnoreCase(selectedFilter);
             }
 
@@ -478,12 +573,76 @@ public class ServerSelectionDialog {
             }
         }
 
+        final boolean activeCellular = WhitelistPoolManager.isRunningOnCellular(activity);
+        final Comparator<VpnServer> provenComparator = new Comparator<VpnServer>() {
+            @Override
+            public int compare(VpnServer a, VpnServer b) {
+                MobileProvenConfigStorage.ProvenServerRecord ra = provenMap.get(a.getServerKey().toLowerCase(Locale.ROOT));
+                MobileProvenConfigStorage.ProvenServerRecord rb = provenMap.get(b.getServerKey().toLowerCase(Locale.ROOT));
+                boolean aMatchesNet = ra != null && (activeCellular ? ra.workedOnCellular : ra.workedOnWifi);
+                boolean bMatchesNet = rb != null && (activeCellular ? rb.workedOnCellular : rb.workedOnWifi);
+                if (aMatchesNet != bMatchesNet) return aMatchesNet ? -1 : 1;
+                long tsA = ra != null ? ra.lastSuccessMs : a.getProvenLastSuccessMs();
+                long tsB = rb != null ? rb.lastSuccessMs : b.getProvenLastSuccessMs();
+                int tsComp = Long.compare(tsB, tsA);
+                if (tsComp != 0) return tsComp;
+                int cntA = ra != null ? ra.successCount : 0;
+                int cntB = rb != null ? rb.successCount : 0;
+                return Integer.compare(cntB, cntA);
+            }
+        };
+
+        adapterRows.clear();
+        adapterRows.add(ListRow.autoSelect());
+
+        if (isWorkedPreviously) {
+            Collections.sort(filteredServers, provenComparator);
+            for (VpnServer s : filteredServers) {
+                adapterRows.add(ListRow.server(s));
+            }
+        } else if (isDefaultAllNoSearch && !provenMap.isEmpty()) {
+            List<VpnServer> provenList = new ArrayList<>();
+            List<VpnServer> otherList = new ArrayList<>();
+            for (VpnServer s : filteredServers) {
+                if (provenMap.containsKey(s.getServerKey().toLowerCase(Locale.ROOT))) {
+                    provenList.add(s);
+                } else {
+                    otherList.add(s);
+                }
+            }
+            Collections.sort(provenList, provenComparator);
+            if (!provenList.isEmpty()) {
+                adapterRows.add(ListRow.header("🕒 РАБОТАЛИ РАНЕЕ"));
+                for (VpnServer s : provenList) {
+                    adapterRows.add(ListRow.server(s));
+                }
+            }
+            if (!otherList.isEmpty()) {
+                if (!provenList.isEmpty()) {
+                    adapterRows.add(ListRow.header("🌍 ВСЕ ЛОКАЦИИ"));
+                }
+                for (VpnServer s : otherList) {
+                    adapterRows.add(ListRow.server(s));
+                }
+            }
+        } else {
+            for (VpnServer s : filteredServers) {
+                adapterRows.add(ListRow.server(s));
+            }
+        }
+
         if (adapter != null) {
             adapter.notifyDataSetChanged();
         }
         if (tvEmpty != null) {
             if (filteredServers.isEmpty()) {
-                tvEmpty.setText(isCommunity ? "Серверы сообщества не найдены" : "Серверы не найдены");
+                if (isWorkedPreviously) {
+                    tvEmpty.setText("История подключений пока пуста");
+                } else if (isCommunity) {
+                    tvEmpty.setText("Серверы сообщества не найдены");
+                } else {
+                    tvEmpty.setText("Серверы не найдены");
+                }
                 tvEmpty.setVisibility(View.VISIBLE);
             } else {
                 tvEmpty.setVisibility(View.GONE);
@@ -567,17 +726,42 @@ public class ServerSelectionDialog {
         }).start();
     }
 
-    private static List<VpnServer> downloadCommunityTopServers(String urlStr, int timeoutMs) {
+    private List<VpnServer> downloadCommunityTopServers(String urlStr, int timeoutMs) {
         List<VpnServer> list = new ArrayList<>();
         HttpURLConnection conn = null;
         BufferedReader reader = null;
         try {
             URL url = new URL(urlStr);
-            conn = (HttpURLConnection) url.openConnection();
+            if (!"https".equalsIgnoreCase(url.getProtocol())) {
+                return list;
+            }
+            if (GoblinVpnService.isTunnelActuallyAlive(activity)) {
+                java.net.Proxy localProxy = new java.net.Proxy(
+                        java.net.Proxy.Type.HTTP,
+                        new java.net.InetSocketAddress("127.0.0.1", 10809)
+                );
+                conn = (HttpURLConnection) url.openConnection(localProxy);
+                String proxyAuth = GoblinVpnService.getLocalProxyAuthHeader();
+                if (proxyAuth != null && !proxyAuth.isEmpty()) {
+                    conn.setRequestProperty("Proxy-Authorization", proxyAuth);
+                }
+            } else {
+                conn = (HttpURLConnection) url.openConnection();
+            }
+            conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
-            conn.setRequestProperty("User-Agent", "llazyrinVPN/2.6.1 (Android)");
+            conn.setRequestProperty("User-Agent", "llazyrinVPN/3.1.7 (Android)");
             conn.setRequestProperty("Accept", "application/json, text/plain, */*");
+            if (conn instanceof HttpsURLConnection) {
+                HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+                httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
+                if ("llazyrin.online".equalsIgnoreCase(url.getHost())) {
+                    httpsConn.setSSLSocketFactory(AppUpdateManager.getPinnedSSLSocketFactory());
+                } else {
+                    httpsConn.setSSLSocketFactory(AppUpdateManager.getProtectedSystemSSLSocketFactory());
+                }
+            }
 
             int code = conn.getResponseCode();
             if (code >= 200 && code < 300) {
@@ -645,23 +829,16 @@ public class ServerSelectionDialog {
             try {
                 JSONObject item = arr.getJSONObject(i);
                 String uri = item.optString("raw_uri", item.optString("uri", item.optString("rawUri", item.optString("url", "")))).trim();
-                VpnServer server = null;
-                if (!uri.isEmpty() && uri.startsWith("vless://")) {
-                    server = VpnSubscriptionClient.parseVlessLine(uri);
+                if (uri.isEmpty() || !VpnSubscriptionClient.isRealityConfig(uri)) {
+                    continue;
                 }
-                if (server == null && item.has("host") && !uri.isEmpty()) {
-                    String host = item.optString("host");
-                    int port = item.optInt("port", 443);
-                    String flag = item.optString("flag", "🌐");
-                    String country = item.optString("country", "Сервер");
-                    String remark = item.optString("remark", flag + " " + country);
-                    int ping = item.optInt("ping", item.optInt("pingMs", 50));
-                    String sni = item.optString("sni", host);
-                    String security = item.optString("security", "reality");
-                    server = new VpnServer(uri, host, port, flag, country, remark, ping, sni, security);
-                }
-                // Only accept servers with verified valid URI so Xray-core can establish connection
-                if (server != null && server.getRawUri() != null && server.getRawUri().startsWith("vless://")) {
+                VpnServer server = VpnSubscriptionClient.parseVlessLine(uri);
+                // Only accept servers validated by VpnSubscriptionClient (Reality + public routable host)
+                if (server != null
+                        && server.getRawUri() != null
+                        && server.getRawUri().startsWith("vless://")
+                        && !MainActivity.isKnownDeadHost(server.getHost())
+                        && !CommunityPoolManager.isPrivateOrReservedHost(server.getHost())) {
                     server.setCommunityTop(true);
                     double score = item.optDouble("rating", item.optDouble("score", item.optDouble("communityScore", 4.95 - (i * 0.05))));
                     server.setCommunityScore(score);
@@ -804,17 +981,54 @@ public class ServerSelectionDialog {
         return (int) (dp * context.getResources().getDisplayMetrics().density + 0.5f);
     }
 
+    private static class ListRow {
+        static final int TYPE_HEADER = 0;
+        static final int TYPE_SERVER = 1;
+
+        final int type;
+        final boolean isAutoRow;
+        final String headerTitle;
+        final VpnServer server;
+
+        private ListRow(int type, boolean isAutoRow, String headerTitle, VpnServer server) {
+            this.type = type;
+            this.isAutoRow = isAutoRow;
+            this.headerTitle = headerTitle;
+            this.server = server;
+        }
+
+        static ListRow header(String title) {
+            return new ListRow(TYPE_HEADER, false, title, null);
+        }
+
+        static ListRow autoSelect() {
+            return new ListRow(TYPE_SERVER, true, null, null);
+        }
+
+        static ListRow server(VpnServer s) {
+            return new ListRow(TYPE_SERVER, false, null, s);
+        }
+    }
+
     private static class ServerAdapter extends BaseAdapter {
         private final Activity activity;
-        private final List<VpnServer> servers;
+        private final List<ListRow> rows;
+        private final Map<String, MobileProvenConfigStorage.ProvenServerRecord> provenMap;
         private VpnServer currentSelected;
         private boolean isAutoMode;
         private final Dialog dialog;
         private final OnServerSelectedListener listener;
 
-        ServerAdapter(Activity activity, List<VpnServer> servers, VpnServer currentSelected, boolean isAutoMode, Dialog dialog, OnServerSelectedListener listener) {
+        ServerAdapter(Activity activity,
+                      List<ListRow> rows,
+                      Map<String, MobileProvenConfigStorage.ProvenServerRecord> provenMap,
+                      VpnServer currentSelected,
+                      boolean isAutoMode,
+                      Dialog dialog,
+                      OnServerSelectedListener listener) {
             this.activity = activity;
-            this.servers = servers;
+            this.rows = rows;
+            this.provenMap = provenMap;
             this.currentSelected = currentSelected;
             this.isAutoMode = isAutoMode;
             this.dialog = dialog;
@@ -828,14 +1042,38 @@ public class ServerSelectionDialog {
         }
 
         @Override
+        public int getViewTypeCount() {
+            return 2;
+        }
+
+        @Override
+        public int getItemViewType(int position) {
+            if (rows == null || position < 0 || position >= rows.size()) {
+                return ListRow.TYPE_SERVER;
+            }
+            return rows.get(position).type;
+        }
+
+        @Override
+        public boolean areAllItemsEnabled() {
+            return false;
+        }
+
+        @Override
+        public boolean isEnabled(int position) {
+            return rows != null && position >= 0 && position < rows.size()
+                    && rows.get(position).type == ListRow.TYPE_SERVER;
+        }
+
+        @Override
         public int getCount() {
-            return (servers != null ? servers.size() : 0) + 1;
+            return rows != null ? rows.size() : 0;
         }
 
         @Override
         public Object getItem(int position) {
-            if (position == 0) return null;
-            return servers.get(position - 1);
+            if (rows == null || position < 0 || position >= rows.size()) return null;
+            return rows.get(position).server;
         }
 
         @Override
@@ -845,7 +1083,32 @@ public class ServerSelectionDialog {
 
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
-            if (convertView == null) {
+            ListRow row = rows.get(position);
+            if (row.type == ListRow.TYPE_HEADER) {
+                TextView headerView;
+                if (convertView instanceof TextView) {
+                    headerView = (TextView) convertView;
+                } else {
+                    headerView = new TextView(activity);
+                    headerView.setTextSize(11f);
+                    headerView.setTypeface(null, Typeface.BOLD);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        headerView.setLetterSpacing(0.06f);
+                    }
+                    int padH = dpToPx(activity, 4);
+                    int padTop = dpToPx(activity, 10);
+                    int padBot = dpToPx(activity, 6);
+                    headerView.setPadding(padH, padTop, padH, padBot);
+                    headerView.setClickable(false);
+                    headerView.setFocusable(false);
+                }
+                headerView.setText(row.headerTitle);
+                boolean isProvenHeader = row.headerTitle != null && row.headerTitle.contains("РАБОТАЛИ РАНЕЕ");
+                headerView.setTextColor(Color.parseColor(isProvenHeader ? "#34D399" : "#94A3B8"));
+                return headerView;
+            }
+
+            if (convertView == null || convertView.findViewById(R.id.tvItemName) == null) {
                 convertView = LayoutInflater.from(activity).inflate(R.layout.item_server, parent, false);
             }
 
@@ -853,12 +1116,13 @@ public class ServerSelectionDialog {
             TextView tvName = convertView.findViewById(R.id.tvItemName);
             TextView tvHost = convertView.findViewById(R.id.tvItemHost);
             TextView tvProtocol = convertView.findViewById(R.id.tvItemProtocol);
+            TextView tvNetworkBadge = convertView.findViewById(R.id.tvItemNetworkBadge);
             TextView tvPing = convertView.findViewById(R.id.tvItemPing);
             TextView tvCheck = convertView.findViewById(R.id.tvItemCheck);
             TextView tvCommunityBadge = convertView.findViewById(R.id.tvItemCommunityBadge);
 
-            if (position == 0) {
-                // "⚡ Автовыбор (Лучший пинг)" always at top
+            if (row.isAutoRow || row.server == null) {
+                // "⚡ Автовыбор (Лучший пинг)" always at position 0
                 tvFlag.setText("⚡");
                 tvFlag.setTextSize(22);
 
@@ -870,6 +1134,9 @@ public class ServerSelectionDialog {
                 if (tvProtocol != null) {
                     tvProtocol.setText("SMART");
                     tvProtocol.setTextColor(Color.parseColor("#32D786"));
+                }
+                if (tvNetworkBadge != null) {
+                    tvNetworkBadge.setVisibility(View.GONE);
                 }
                 if (tvCommunityBadge != null) {
                     tvCommunityBadge.setVisibility(View.GONE);
@@ -902,7 +1169,7 @@ public class ServerSelectionDialog {
                 });
 
             } else {
-                final VpnServer s = servers.get(position - 1);
+                final VpnServer s = row.server;
 
                 // 1. Flag emoji (24sp)
                 tvFlag.setText(s.getFlag());
@@ -946,6 +1213,29 @@ public class ServerSelectionDialog {
                     } else {
                         tvProtocol.setText("VLESS Reality");
                         tvProtocol.setTextColor(Color.parseColor("#32D786"));
+                    }
+                }
+
+                // 3b. Proven network history badge (Wi-Fi / LTE)
+                if (tvNetworkBadge != null) {
+                    String key = s.getServerKey().toLowerCase(Locale.ROOT);
+                    MobileProvenConfigStorage.ProvenServerRecord rec = provenMap != null ? provenMap.get(key) : null;
+                    boolean onWifi = (rec != null) ? rec.workedOnWifi : s.isProvenOnWifi();
+                    boolean onCell = (rec != null) ? rec.workedOnCellular : s.isProvenOnCellular();
+                    if (onWifi && onCell) {
+                        tvNetworkBadge.setText("📶 Wi-Fi · 📱 LTE");
+                        tvNetworkBadge.setTextColor(Color.parseColor("#34D399"));
+                        tvNetworkBadge.setVisibility(View.VISIBLE);
+                    } else if (onWifi) {
+                        tvNetworkBadge.setText("📶 Wi-Fi");
+                        tvNetworkBadge.setTextColor(Color.parseColor("#38BDF8"));
+                        tvNetworkBadge.setVisibility(View.VISIBLE);
+                    } else if (onCell) {
+                        tvNetworkBadge.setText("📱 Мобильная");
+                        tvNetworkBadge.setTextColor(Color.parseColor("#34D399"));
+                        tvNetworkBadge.setVisibility(View.VISIBLE);
+                    } else {
+                        tvNetworkBadge.setVisibility(View.GONE);
                     }
                 }
 

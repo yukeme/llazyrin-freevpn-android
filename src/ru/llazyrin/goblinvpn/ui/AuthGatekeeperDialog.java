@@ -34,6 +34,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
+import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -99,6 +100,8 @@ public class AuthGatekeeperDialog extends Dialog {
 
     private LinearLayout panelVerifyEmail;
     private TextView tvVerifyDesc;
+    private EditText etAuthVerifyCode;
+    private Button btnAuthVerifyCodeSubmit;
     private FrameLayout btnVerifyCheck;
     private FrameLayout btnVerifyResend;
     private TextView tvVerifyResendText;
@@ -153,6 +156,29 @@ public class AuthGatekeeperDialog extends Dialog {
                         || "ERR_EMAIL_NOT_VERIFIED".equals(result.errorCode)) {
                     forceDisconnectVpn(activity);
                     showDialog(activity, false);
+                } else if ("ERR_DEVICE_NOT_BOUND".equals(result.errorCode)
+                        || (!AppAuthManager.isCurrentDeviceBound(activity) && AppAuthManager.isLoggedInAndVerified(activity))) {
+                    AppAuthManager.bindCurrentDevice(activity, new AppAuthManager.AuthCallback() {
+                        @Override
+                        public void onResult(AppAuthManager.AuthResult bindRes) {
+                            if (activity.isFinishing()) return;
+                            if (bindRes.isBanned) {
+                                forceDisconnectVpn(activity);
+                                showDialog(activity, true);
+                            } else if ("ERR_MAX_DEVICES_EXCEEDED".equals(bindRes.errorCode)
+                                    && bindRes.swapToken != null && !bindRes.swapToken.isEmpty()) {
+                                forceDisconnectVpn(activity);
+                                showSwapDialog(activity, bindRes.swapToken, bindRes.devices);
+                            } else if ("ERR_SESSION_INVALID".equals(bindRes.errorCode)
+                                    || "ERR_DEVICE_REVOKED".equals(bindRes.errorCode)
+                                    || "ERR_EMAIL_NOT_VERIFIED".equals(bindRes.errorCode)) {
+                                forceDisconnectVpn(activity);
+                                showDialog(activity, false);
+                            } else {
+                                activity.onAccountEntitlementRefreshed();
+                            }
+                        }
+                    });
                 } else {
                     activity.onAccountEntitlementRefreshed();
                 }
@@ -166,6 +192,25 @@ public class AuthGatekeeperDialog extends Dialog {
             dc.setAction(GoblinVpnService.ACTION_DISCONNECT);
             activity.startService(dc);
         } catch (Throwable ignored) {}
+    }
+
+    public static synchronized void showSwapDialog(final MainActivity activity, final String swapToken, final JSONArray devices) {
+        if (activity == null || activity.isFinishing()) return;
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                if (activity.isFinishing()) return;
+                try {
+                    if (currentDialog == null || !currentDialog.isShowing()) {
+                        currentDialog = new AuthGatekeeperDialog(activity);
+                        currentDialog.show();
+                    }
+                    currentDialog.showDeviceSwapPanel(swapToken, devices);
+                } catch (Throwable t) {
+                    Log.e(TAG, "Error showing device swap dialog: " + t.getMessage(), t);
+                }
+            }
+        });
     }
 
     public static synchronized void showDialog(final MainActivity activity, final boolean forceBanMode) {
@@ -296,6 +341,8 @@ public class AuthGatekeeperDialog extends Dialog {
 
         panelVerifyEmail = findViewById(R.id.panelVerifyEmail);
         tvVerifyDesc = findViewById(R.id.tvVerifyDesc);
+        etAuthVerifyCode = findViewById(R.id.etAuthVerifyCode);
+        btnAuthVerifyCodeSubmit = findViewById(R.id.btnAuthVerifyCodeSubmit);
         btnVerifyCheck = findViewById(R.id.btnVerifyCheck);
         btnVerifyResend = findViewById(R.id.btnVerifyResend);
         tvVerifyResendText = findViewById(R.id.tvVerifyResendText);
@@ -498,6 +545,15 @@ public class AuthGatekeeperDialog extends Dialog {
                 handleSubmit();
             }
         });
+
+        if (btnAuthVerifyCodeSubmit != null) {
+            btnAuthVerifyCodeSubmit.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    HapticFeedbackHelper.performSoftTap(v);
+                    handleVerifyCodeSubmit();
+                }
+            });
+        }
 
         btnVerifyCheck.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { handleVerifyCheck(); }
@@ -706,6 +762,12 @@ public class AuthGatekeeperDialog extends Dialog {
                 showStatus("Пароли не совпадают", false);
                 return;
             }
+            if (!ref.isEmpty() && AppAuthManager.isOwnReferralCode(activity, ref)) {
+                String msg = "Нельзя активировать собственный реферальный код";
+                showStatus(msg, false);
+                Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show();
+                return;
+            }
             if (!cbRegPrivacy.isChecked()) {
                 showStatus("Необходимо принять политику конфиденциальности", false);
                 return;
@@ -769,8 +831,48 @@ public class AuthGatekeeperDialog extends Dialog {
         showPanel(panelVerifyEmail);
         tvAuthTitle.setText("Подтвердите почту");
         tvAuthSubtitle.setText(email);
-        tvVerifyDesc.setText("Мы отправили письмо со ссылкой подтверждения на " + email
-                + ".\n\nПерейдите по ссылке из письма (откроется личный кабинет llazyrin.online), а затем нажмите кнопку ниже.");
+        if (etAuthVerifyCode != null) {
+            etAuthVerifyCode.setText("");
+        }
+        tvVerifyDesc.setText("Мы отправили письмо с 6-значным кодом и ссылкой подтверждения на " + email
+                + ".\n\nВведите 6-значный код из письма ниже или перейдите по ссылке (откроется личный кабинет llazyrin.online).");
+    }
+
+    private void handleVerifyCodeSubmit() {
+        String targetEmail = (lastEnteredEmail != null && !lastEnteredEmail.isEmpty())
+                ? lastEnteredEmail : AppAuthManager.getPendingVerifyEmail(activity);
+        if ((targetEmail == null || targetEmail.isEmpty()) && etEmail != null) {
+            targetEmail = etEmail.getText().toString().trim();
+        }
+        if (targetEmail == null || targetEmail.isEmpty()) {
+            showStatus("Укажите email для подтверждения", false);
+            return;
+        }
+        String code = etAuthVerifyCode != null && etAuthVerifyCode.getText() != null
+                ? etAuthVerifyCode.getText().toString().trim() : "";
+        if (code.length() != 6 || !code.matches("\\d{6}")) {
+            showStatus("Введите корректный 6-значный код из письма", false);
+            return;
+        }
+        final String emailToVerify = targetEmail;
+        if (btnAuthVerifyCodeSubmit != null) {
+            btnAuthVerifyCodeSubmit.setEnabled(false);
+            btnAuthVerifyCodeSubmit.setText("Проверка...");
+        }
+        AppAuthManager.verifyEmailCode(activity, emailToVerify, code, new AppAuthManager.AuthCallback() {
+            @Override
+            public void onResult(AppAuthManager.AuthResult res) {
+                if (btnAuthVerifyCodeSubmit != null) {
+                    btnAuthVerifyCodeSubmit.setEnabled(true);
+                    btnAuthVerifyCodeSubmit.setText("Подтвердить кодом");
+                }
+                if (res.ok) {
+                    completeAuthSuccess();
+                } else {
+                    handleLoginOutcome(emailToVerify, res);
+                }
+            }
+        });
     }
 
     private void handleVerifyCheck() {

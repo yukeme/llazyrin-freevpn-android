@@ -72,13 +72,22 @@ import android.widget.Toast;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.URL;
+import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.net.ssl.HttpsURLConnection;
 
@@ -313,12 +322,12 @@ public class MainActivity extends Activity {
 
     // 3-Second Logo Hold Internet Speed Test State
     private static final long LOGO_HOLD_SPEEDTEST_MS = 3000L;
-    private static final long SPEEDTEST_PHASE_DURATION_MS = 2500L;
+    private static final long SPEEDTEST_PHASE_DURATION_MS = 5000L;
     private static final long SPEEDTEST_RESULT_TIMEOUT_MS = 20000L;
     private static final String SPEEDTEST_DL_PRIMARY = "https://cdn.llazyrin.online/api/app/speedtest/download";
-    private static final String SPEEDTEST_DL_FALLBACK = "https://speed.cloudflare.com/__down?bytes=2000000";
+    private static final String SPEEDTEST_DL_CLOUDFLARE = "https://speed.cloudflare.com/__down?bytes=25000000";
     private static final String SPEEDTEST_UL_PRIMARY = "https://cdn.llazyrin.online/api/app/speedtest/upload";
-    private static final String SPEEDTEST_UL_FALLBACK = "https://speed.cloudflare.com/__up";
+    private static final String SPEEDTEST_UL_CLOUDFLARE = "https://speed.cloudflare.com/__up";
     private final Handler logoHoldHandler = new Handler(Looper.getMainLooper());
     private final Handler speedTestRestoreHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService speedTestExecutor = Executors.newSingleThreadExecutor();
@@ -1729,7 +1738,12 @@ public class MainActivity extends Activity {
                     tvOpenCabinetBtnText.setText("👤 Открыть личный кабинет");
                 }
                 if (isFinishing()) return;
-                String targetUrl = (url != null && !url.isEmpty()) ? url : "https://llazyrin.online/cabinet";
+                String candidateUrl = (url != null && !url.trim().isEmpty()) ? url.trim() : "https://llazyrin.online/cabinet";
+                if (!isValidCabinetHandoffUrl(candidateUrl)) {
+                    AppLogger.w("MainActivity", "Rejected untrusted cabinet handoff URL");
+                    candidateUrl = "https://llazyrin.online/cabinet";
+                }
+                final String targetUrl = candidateUrl;
                 boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(MainActivity.this);
                 if (!ok && !vpnAlive) {
                     Toast.makeText(
@@ -1738,17 +1752,20 @@ public class MainActivity extends Activity {
                             Toast.LENGTH_LONG
                     ).show();
                 }
-                if (launchCustomTabForCabinet(targetUrl)) {
-                    return;
-                }
                 try {
                     Intent i = new Intent(MainActivity.this, InAppBrowserActivity.class);
                     i.putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl);
                     i.putExtra(InAppBrowserActivity.EXTRA_TITLE, "Личный кабинет");
                     startActivity(i);
+                    return;
                 } catch (Exception e) {
+                    if (launchCustomTabForCabinet(targetUrl)) {
+                        return;
+                    }
                     try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)));
+                        Intent viewIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl));
+                        viewIntent.addCategory(Intent.CATEGORY_BROWSABLE);
+                        startActivity(viewIntent);
                     } catch (Exception ignored) {
                         Toast.makeText(MainActivity.this, "Откройте https://llazyrin.online/cabinet", Toast.LENGTH_SHORT).show();
                     }
@@ -1757,14 +1774,44 @@ public class MainActivity extends Activity {
         });
     }
 
+    private static boolean isValidCabinetHandoffUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            Uri uri = Uri.parse(rawUrl.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            String userInfo = uri.getUserInfo();
+            return "https".equalsIgnoreCase(scheme)
+                    && "llazyrin.online".equalsIgnoreCase(host)
+                    && (userInfo == null || userInfo.isEmpty());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean supportsCustomTabsService(PackageManager pm, String pkg) {
+        if (pm == null || pkg == null || pkg.isEmpty()) return false;
+        try {
+            Intent serviceIntent = new Intent("android.support.customtabs.action.CustomTabsService");
+            serviceIntent.setPackage(pkg);
+            return pm.resolveService(serviceIntent, 0) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /**
      * Opens Personal Cabinet via Custom Tabs so traffic uses the system browser UID
      * and goes through the active Xray VPN tunnel cleanly (unlike in-app WebView whose UID bypasses TUN).
      */
     private boolean launchCustomTabForCabinet(String targetUrl) {
+        if (!isValidCabinetHandoffUrl(targetUrl)) {
+            return false;
+        }
         try {
-            Uri uri = Uri.parse(targetUrl);
+            Uri uri = Uri.parse(targetUrl.trim());
             Intent customTab = new Intent(Intent.ACTION_VIEW, uri);
+            customTab.addCategory(Intent.CATEGORY_BROWSABLE);
             Bundle extras = new Bundle();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
                 extras.putBinder("android.support.customtabs.extra.SESSION", null);
@@ -1781,7 +1828,7 @@ public class MainActivity extends Activity {
                     new Intent(Intent.ACTION_VIEW, uri), PackageManager.MATCH_DEFAULT_ONLY);
             if (def != null && def.activityInfo != null && !getPackageName().equals(def.activityInfo.packageName)) {
                 String defPkg = def.activityInfo.packageName;
-                if (!"android".equals(defPkg)) {
+                if (!"android".equals(defPkg) && supportsCustomTabsService(pm, defPkg)) {
                     preferredPkg = defPkg;
                 }
             }
@@ -1792,7 +1839,7 @@ public class MainActivity extends Activity {
                     for (android.content.pm.ResolveInfo ri : candidates) {
                         if (ri == null || ri.activityInfo == null) continue;
                         String pkg = ri.activityInfo.packageName;
-                        if (getPackageName().equals(pkg)) continue;
+                        if (getPackageName().equals(pkg) || !supportsCustomTabsService(pm, pkg)) continue;
                         if ("com.android.chrome".equals(pkg)) {
                             preferredPkg = pkg;
                             break;
@@ -1956,6 +2003,14 @@ public class MainActivity extends Activity {
     public void onAccountAuthenticated() {
         updateSettingsTabValues();
         updateUi();
+        AppAuthManager.syncEntitlement(this, new AppAuthManager.AuthCallback() {
+            @Override
+            public void onResult(AppAuthManager.AuthResult res) {
+                if (isFinishing()) return;
+                updateSettingsTabValues();
+                updateUi();
+            }
+        });
         if (!launchAdTriggeredThisSession && AppAuthManager.isLoggedInAndVerified(this) && !AppAuthManager.isAccountBanned(this)) {
             launchAdTriggeredThisSession = true;
             AdManager.getInstance().showAppLaunchAdIfNeeded(this, null);
@@ -2143,38 +2198,109 @@ public class MainActivity extends Activity {
     private void showManageDevicesDialog() {
         try {
             JSONArray arr = new JSONArray(AppAuthManager.getDevicesJson(this));
+            final boolean currentBound = AppAuthManager.isCurrentDeviceBound(this);
             if (arr.length() == 0) {
-                Toast.makeText(this, "Активные устройства не найдены. Синхронизируйте аккаунт.", Toast.LENGTH_SHORT).show();
-                AppAuthManager.syncEntitlement(this, null);
+                AppAuthManager.syncEntitlement(this, new AppAuthManager.AuthCallback() {
+                    @Override
+                    public void onResult(AppAuthManager.AuthResult res) {
+                        if (isFinishing()) return;
+                        updateSettingsTabValues();
+                        updateUi();
+                    }
+                });
+                new AlertDialog.Builder(this)
+                        .setTitle("Устройства (0 / 3)")
+                        .setMessage("Активные устройства не найдены. Синхронизация запущена — вы можете привязать это устройство прямо сейчас.")
+                        .setPositiveButton("🔗 Привязать это устройство", new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                bindCurrentDeviceFromDialog();
+                            }
+                        })
+                        .setNegativeButton("Закрыть", null)
+                        .show();
                 return;
             }
             final String[] labels = new String[arr.length()];
             final String[] ids = new String[arr.length()];
-            String myDid = AppAuthManager.getDeviceId(this);
+            final String myDid = AppAuthManager.getDeviceId(this);
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.getJSONObject(i);
                 ids[i] = o.optString("device_id", "");
                 String suffix = ids[i].equals(myDid) ? " (Это устройство)" : "";
                 labels[i] = "Слот #" + o.optInt("slot_index", i + 1) + " • " + o.optString("device_model", "Android") + suffix;
             }
-            new AlertDialog.Builder(this)
+            AlertDialog.Builder builder = new AlertDialog.Builder(this)
                     .setTitle("Устройства (" + arr.length() + " / 3) — нажмите для отвязки")
                     .setItems(labels, new DialogInterface.OnClickListener() {
                         @Override public void onClick(DialogInterface dialog, final int which) {
                             final String targetDid = ids[which];
-                            AppAuthManager.removeDevice(MainActivity.this, targetDid, new AppAuthManager.AuthCallback() {
-                                @Override public void onResult(AppAuthManager.AuthResult res) {
-                                    Toast.makeText(MainActivity.this, res.message, Toast.LENGTH_SHORT).show();
-                                    AuthGatekeeperDialog.checkAndShowIfNeeded(MainActivity.this);
-                                }
-                            });
+                            if (targetDid != null && targetDid.equals(myDid)) {
+                                new AlertDialog.Builder(MainActivity.this)
+                                        .setTitle("Отвязать текущее устройство?")
+                                        .setMessage("Это устройство будет удалено из списка доверенных слотов. После отвязки потребуется повторно войти или привязать устройство. Продолжить?")
+                                        .setPositiveButton("Отвязать", new DialogInterface.OnClickListener() {
+                                            @Override
+                                            public void onClick(DialogInterface d, int w) {
+                                                performRemoveDevice(targetDid);
+                                            }
+                                        })
+                                        .setNegativeButton("Отмена", null)
+                                        .show();
+                            } else {
+                                performRemoveDevice(targetDid);
+                            }
                         }
                     })
-                    .setNegativeButton("Закрыть", null)
-                    .show();
+                    .setNegativeButton("Закрыть", null);
+            if (!currentBound) {
+                builder.setPositiveButton("🔗 Привязать это устройство", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        bindCurrentDeviceFromDialog();
+                    }
+                });
+            }
+            builder.show();
         } catch (Exception e) {
             Toast.makeText(this, "Ошибка списка устройств", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    private void bindCurrentDeviceFromDialog() {
+        AppAuthManager.bindCurrentDevice(MainActivity.this, new AppAuthManager.AuthCallback() {
+            @Override
+            public void onResult(AppAuthManager.AuthResult res) {
+                if (isFinishing()) return;
+                String msg = (res != null && res.message != null && !res.message.isEmpty())
+                        ? res.message
+                        : ((res != null && res.ok) ? "Устройство привязано" : "Не удалось привязать устройство");
+                Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
+                updateSettingsTabValues();
+                updateUi();
+                AuthGatekeeperDialog.checkAndShowIfNeeded(MainActivity.this);
+            }
+        });
+    }
+
+    private void performRemoveDevice(final String targetDid) {
+        AppAuthManager.removeDevice(MainActivity.this, targetDid, new AppAuthManager.AuthCallback() {
+            @Override public void onResult(AppAuthManager.AuthResult res) {
+                if (isFinishing()) return;
+                String msg = (res != null && res.message != null && !res.message.isEmpty())
+                        ? res.message : "Статус устройства обновлен";
+                Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
+                AppAuthManager.syncEntitlement(MainActivity.this, new AppAuthManager.AuthCallback() {
+                    @Override
+                    public void onResult(AppAuthManager.AuthResult syncRes) {
+                        if (isFinishing()) return;
+                        updateSettingsTabValues();
+                        updateUi();
+                        AuthGatekeeperDialog.checkAndShowIfNeeded(MainActivity.this);
+                    }
+                });
+            }
+        });
     }
 
     private void openTelegramUrl(String url) {
@@ -3341,19 +3467,46 @@ public class MainActivity extends Activity {
         showDialogScrim();
 
         List<VpnServer> dialogServers = new ArrayList<>();
+        Set<String> seenKeys = new HashSet<>();
+        try {
+            List<VpnServer> provenServers = isCellular
+                    ? MobileProvenConfigStorage.getInstance(this).getProvenMobileServers(false)
+                    : MobileProvenConfigStorage.getInstance(this).getProvenWifiServers();
+            if (provenServers != null) {
+                for (VpnServer ps : provenServers) {
+                    if (ps == null || isKnownDeadHost(ps.getHost())) continue;
+                    if (isCellular && (WhitelistPoolManager.isBlockedMobileHost(ps.getHost())
+                            || WhitelistPoolManager.isBlockedMobileSni(ps.getSni()))) {
+                        continue;
+                    }
+                    if (seenKeys.add(ps.getServerKey())) {
+                        dialogServers.add(ps);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
         if (isCellular) {
             for (VpnServer s : serverList) {
                 if (s != null && !isKnownDeadHost(s.getHost()) && WhitelistPoolManager.getInstance(this).isWhitelistedForMobile(s.getHost())) {
-                    dialogServers.add(s);
+                    if (seenKeys.add(s.getServerKey())) {
+                        dialogServers.add(s);
+                    }
                 }
             }
             if (dialogServers.isEmpty()) {
-                dialogServers.addAll(serverList);
+                for (VpnServer s : serverList) {
+                    if (s != null && seenKeys.add(s.getServerKey())) {
+                        dialogServers.add(s);
+                    }
+                }
             }
         } else {
             for (VpnServer s : serverList) {
                 if (s != null && !isKnownDeadHost(s.getHost())) {
-                    dialogServers.add(s);
+                    if (seenKeys.add(s.getServerKey())) {
+                        dialogServers.add(s);
+                    }
                 }
             }
         }
@@ -4287,89 +4440,194 @@ public class MainActivity extends Activity {
     }
 
     private double measureDownloadMbps(final int gen) {
-        String[] urls = new String[] { SPEEDTEST_DL_PRIMARY, SPEEDTEST_DL_FALLBACK };
-        byte[] buf = new byte[16384];
-        for (String endpoint : urls) {
-            if (gen != speedTestGeneration) return 0.0;
-            long totalBytes = 0L;
-            long startNs = System.nanoTime();
-            long deadlineNs = startNs + SPEEDTEST_PHASE_DURATION_MS * 1_000_000L;
-            long lastUiNs = startNs;
-            boolean endpointSucceeded = false;
+        final boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(this);
+        final String[] urls = vpnAlive
+                ? new String[] { SPEEDTEST_DL_CLOUDFLARE, SPEEDTEST_DL_PRIMARY }
+                : new String[] { SPEEDTEST_DL_PRIMARY, SPEEDTEST_DL_CLOUDFLARE };
 
-            while (System.nanoTime() < deadlineNs && gen == speedTestGeneration) {
-                HttpURLConnection conn = null;
-                InputStream in = null;
-                try {
-                    conn = openSpeedTestConnection(endpoint, "GET");
-                    int code = conn.getResponseCode();
-                    if (code < 200 || code >= 300) {
-                        break;
-                    }
-                    endpointSucceeded = true;
-                    in = conn.getInputStream();
-                    int read;
-                    while (System.nanoTime() < deadlineNs && gen == speedTestGeneration && (read = in.read(buf)) != -1) {
-                        totalBytes += read;
-                        long nowNs = System.nanoTime();
-                        if (nowNs - lastUiNs >= 150_000_000L) {
-                            lastUiNs = nowNs;
-                            double sec = Math.max(0.05, (nowNs - startNs) / 1_000_000_000.0);
-                            final double liveMbps = (totalBytes * 8.0) / (sec * 1_000_000.0);
-                            runOnUiThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    if (gen == speedTestGeneration && isSpeedTestActive && tvPing != null) {
-                                        tvPing.setText(String.format(Locale.US, "%.1f", liveMbps));
+        for (final String endpoint : urls) {
+            if (gen != speedTestGeneration) return 0.0;
+            final AtomicLong totalBytes = new AtomicLong(0L);
+            final AtomicLong transferStartNs = new AtomicLong(0L);
+            final AtomicLong lastByteNs = new AtomicLong(0L);
+            final AtomicLong deadlineNs = new AtomicLong(System.nanoTime() + 12_000_000_000L);
+            final AtomicLong lastUiNs = new AtomicLong(0L);
+            final AtomicBoolean endpointSucceeded = new AtomicBoolean(false);
+            final int workers = 2;
+            final CountDownLatch latch = new CountDownLatch(workers);
+            ExecutorService dlPool = Executors.newFixedThreadPool(workers);
+
+            for (int w = 0; w < workers; w++) {
+                dlPool.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        byte[] buf = new byte[16384];
+                        try {
+                            while (gen == speedTestGeneration && System.nanoTime() < deadlineNs.get()) {
+                                HttpURLConnection conn = null;
+                                InputStream in = null;
+                                long iterBytes = 0L;
+                                boolean iterOk = false;
+                                try {
+                                    conn = openSpeedTestConnection(endpoint, "GET");
+                                    int code = conn.getResponseCode();
+                                    if (code < 200 || code >= 300) {
+                                        break;
+                                    }
+                                    in = conn.getInputStream();
+                                    int firstRead = in.read(buf);
+                                    if (firstRead <= 0) {
+                                        break;
+                                    }
+                                    long firstNs = System.nanoTime();
+                                    if (transferStartNs.compareAndSet(0L, firstNs)) {
+                                        deadlineNs.set(firstNs + SPEEDTEST_PHASE_DURATION_MS * 1_000_000L);
+                                        lastUiNs.compareAndSet(0L, firstNs);
+                                    }
+                                    iterOk = true;
+                                    endpointSucceeded.set(true);
+                                    iterBytes += firstRead;
+                                    totalBytes.addAndGet(firstRead);
+                                    lastByteNs.set(firstNs);
+
+                                    int read;
+                                    while (gen == speedTestGeneration
+                                            && System.nanoTime() < deadlineNs.get()
+                                            && (read = in.read(buf)) != -1) {
+                                        if (read > 0) {
+                                            iterBytes += read;
+                                            long curTotal = totalBytes.addAndGet(read);
+                                            long nowNs = System.nanoTime();
+                                            lastByteNs.set(nowNs);
+                                            long prevUi = lastUiNs.get();
+                                            if (nowNs - prevUi >= 150_000_000L && lastUiNs.compareAndSet(prevUi, nowNs)) {
+                                                long tStart = transferStartNs.get();
+                                                if (tStart > 0L) {
+                                                    double sec = Math.max(0.05, (nowNs - tStart) / 1_000_000_000.0);
+                                                    final double liveMbps = (curTotal * 8.0) / (sec * 1_000_000.0);
+                                                    runOnUiThread(new Runnable() {
+                                                        @Override
+                                                        public void run() {
+                                                            if (gen == speedTestGeneration && isSpeedTestActive && tvPing != null) {
+                                                                tvPing.setText(String.format(Locale.US, "%.1f", liveMbps));
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (iterBytes <= 0L) {
+                                        break;
+                                    }
+                                } catch (Exception e) {
+                                    AppLogger.w("SpeedTest", "Download worker failed (" + endpoint + "): " + e.getMessage());
+                                    if (!iterOk) {
+                                        break;
+                                    }
+                                } finally {
+                                    try { if (in != null) in.close(); } catch (Exception ignored) {}
+                                    if (conn != null) {
+                                        try { conn.disconnect(); } catch (Exception ignored) {}
                                     }
                                 }
-                            });
+                            }
+                        } finally {
+                            latch.countDown();
                         }
                     }
-                    if (totalBytes <= 0L) {
-                        endpointSucceeded = false;
-                        break;
-                    }
-                } catch (Exception e) {
-                    AppLogger.w("SpeedTest", "Download endpoint failed (" + endpoint + "): " + e.getMessage());
-                    if (!endpointSucceeded) {
-                        break;
-                    }
-                } finally {
-                    try { if (in != null) in.close(); } catch (Exception ignored) {}
-                    if (conn != null) {
-                        try { conn.disconnect(); } catch (Exception ignored) {}
-                    }
-                }
+                });
             }
 
-            if (endpointSucceeded && totalBytes > 0L) {
-                double elapsedSec = Math.max(0.1, (System.nanoTime() - startNs) / 1_000_000_000.0);
-                return (totalBytes * 8.0) / (elapsedSec * 1_000_000.0);
+            try {
+                latch.await(SPEEDTEST_PHASE_DURATION_MS + 7000L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally {
+                dlPool.shutdownNow();
+            }
+
+            long tStart = transferStartNs.get();
+            long tEnd = lastByteNs.get();
+            long bytes = totalBytes.get();
+            if (endpointSucceeded.get() && tStart > 0L && bytes > 0L) {
+                long durationNs = Math.max(tEnd - tStart, 100_000_000L);
+                double elapsedSec = durationNs / 1_000_000_000.0;
+                return (bytes * 8.0) / (elapsedSec * 1_000_000.0);
             }
         }
         return 0.0;
     }
 
     private double measureUploadMbps(final int gen) {
-        String[] urls = new String[] { SPEEDTEST_UL_PRIMARY, SPEEDTEST_UL_FALLBACK };
-        byte[] payload = new byte[1024 * 1024]; // 1MB buffer
-        for (int i = 0; i < payload.length; i++) {
-            payload[i] = (byte) (0x41 + (i % 26));
-        }
+        final boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(this);
+        final String[] urls = vpnAlive
+                ? new String[] { SPEEDTEST_UL_CLOUDFLARE, SPEEDTEST_UL_PRIMARY }
+                : new String[] { SPEEDTEST_UL_PRIMARY, SPEEDTEST_UL_CLOUDFLARE };
+
+        final int maxPayloadBytes = 2 * 1024 * 1024; // 2 MB uncompressible buffer
+        final byte[] payload = new byte[maxPayloadBytes];
+        new SecureRandom().nextBytes(payload);
         final int chunkSize = 16384;
+        final int warmupBytes = 256 * 1024; // 256 KB warm-up discarded from timing
 
         for (String endpoint : urls) {
             if (gen != speedTestGeneration) return 0.0;
-            long totalSent = 0L;
-            long startNs = System.nanoTime();
-            long deadlineNs = startNs + SPEEDTEST_PHASE_DURATION_MS * 1_000_000L;
-            long lastUiNs = startNs;
+
+            boolean warmupOk = false;
+            HttpURLConnection warmConn = null;
+            OutputStream warmOut = null;
+            InputStream warmIn = null;
+            try {
+                warmConn = openSpeedTestConnection(endpoint, "POST");
+                warmConn.setDoOutput(true);
+                warmConn.setRequestProperty("Content-Type", "application/octet-stream");
+                warmConn.setFixedLengthStreamingMode(warmupBytes);
+                warmOut = warmConn.getOutputStream();
+                int off = 0;
+                while (gen == speedTestGeneration && off < warmupBytes) {
+                    int len = Math.min(chunkSize, warmupBytes - off);
+                    warmOut.write(payload, off, len);
+                    off += len;
+                }
+                warmOut.flush();
+                warmOut.close();
+                warmOut = null;
+                int warmCode = warmConn.getResponseCode();
+                try {
+                    warmIn = (warmCode >= 200 && warmCode < 400) ? warmConn.getInputStream() : warmConn.getErrorStream();
+                    if (warmIn != null) {
+                        byte[] drain = new byte[1024];
+                        while (warmIn.read(drain) != -1) {}
+                    }
+                } catch (Exception ignored) {}
+                warmupOk = (warmCode >= 200 && warmCode < 300);
+            } catch (Exception e) {
+                AppLogger.w("SpeedTest", "Upload warm-up failed (" + endpoint + "): " + e.getMessage());
+            } finally {
+                try { if (warmOut != null) warmOut.close(); } catch (Exception ignored) {}
+                try { if (warmIn != null) warmIn.close(); } catch (Exception ignored) {}
+                if (warmConn != null) {
+                    try { warmConn.disconnect(); } catch (Exception ignored) {}
+                }
+            }
+            if (!warmupOk || gen != speedTestGeneration) {
+                continue;
+            }
+
+            long confirmedSent = 0L;
+            long transferStartNs = System.nanoTime();
+            long deadlineNs = transferStartNs + SPEEDTEST_PHASE_DURATION_MS * 1_000_000L;
+            long lastConfirmedNs = transferStartNs;
+            int postTargetBytes = 512 * 1024; // 512 KB - 2 MB per POST
             boolean endpointSucceeded = false;
 
             while (System.nanoTime() < deadlineNs && gen == speedTestGeneration) {
                 HttpURLConnection conn = null;
                 OutputStream out = null;
+                InputStream in = null;
+                long perRequestSent = 0L;
+                long reqStartNs = System.nanoTime();
                 try {
                     conn = openSpeedTestConnection(endpoint, "POST");
                     conn.setDoOutput(true);
@@ -4378,57 +4636,67 @@ public class MainActivity extends Activity {
                     out = conn.getOutputStream();
 
                     int offset = 0;
-                    while (System.nanoTime() < deadlineNs && gen == speedTestGeneration && offset < payload.length) {
-                        int len = Math.min(chunkSize, payload.length - offset);
+                    while (gen == speedTestGeneration && offset < postTargetBytes) {
+                        if (System.nanoTime() >= deadlineNs && perRequestSent >= 65536L) {
+                            break;
+                        }
+                        int len = Math.min(chunkSize, postTargetBytes - offset);
                         out.write(payload, offset, len);
                         offset += len;
-                        totalSent += len;
-
-                        long nowNs = System.nanoTime();
-                        if (nowNs - lastUiNs >= 150_000_000L) {
-                            lastUiNs = nowNs;
-                            double sec = Math.max(0.05, (nowNs - startNs) / 1_000_000_000.0);
-                            final double liveMbps = (totalSent * 8.0) / (sec * 1_000_000.0);
-                            runOnUiThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    if (gen == speedTestGeneration && isSpeedTestActive && tvTotalTraffic != null) {
-                                        tvTotalTraffic.setText(String.format(Locale.US, "%.1f", liveMbps));
-                                    }
-                                }
-                            });
-                        }
+                        perRequestSent += len;
                     }
                     out.flush();
                     out.close();
                     out = null;
 
                     int code = conn.getResponseCode();
-                    if (code >= 200 && code < 300) {
-                        endpointSucceeded = true;
-                    } else {
-                        if (!endpointSucceeded) {
-                            totalSent = 0L;
+                    try {
+                        in = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+                        if (in != null) {
+                            byte[] drain = new byte[1024];
+                            while (in.read(drain) != -1) {}
                         }
+                    } catch (Exception ignored) {}
+
+                    if (code >= 200 && code < 300 && perRequestSent > 0L) {
+                        long nowNs = System.nanoTime();
+                        confirmedSent += perRequestSent;
+                        lastConfirmedNs = nowNs;
+                        endpointSucceeded = true;
+
+                        long reqDurationNs = nowNs - reqStartNs;
+                        if (reqDurationNs < 400_000_000L && postTargetBytes < maxPayloadBytes) {
+                            postTargetBytes = Math.min(maxPayloadBytes, postTargetBytes * 2);
+                        }
+
+                        double sec = Math.max(0.05, (lastConfirmedNs - transferStartNs) / 1_000_000_000.0);
+                        final double liveMbps = (confirmedSent * 8.0) / (sec * 1_000_000.0);
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (gen == speedTestGeneration && isSpeedTestActive && tvTotalTraffic != null) {
+                                    tvTotalTraffic.setText(String.format(Locale.US, "%.1f", liveMbps));
+                                }
+                            }
+                        });
+                    } else {
                         break;
                     }
                 } catch (Exception e) {
                     AppLogger.w("SpeedTest", "Upload endpoint failed (" + endpoint + "): " + e.getMessage());
-                    if (!endpointSucceeded) {
-                        totalSent = 0L;
-                        break;
-                    }
+                    break;
                 } finally {
                     try { if (out != null) out.close(); } catch (Exception ignored) {}
+                    try { if (in != null) in.close(); } catch (Exception ignored) {}
                     if (conn != null) {
                         try { conn.disconnect(); } catch (Exception ignored) {}
                     }
                 }
             }
 
-            if (endpointSucceeded && totalSent > 0L) {
-                double elapsedSec = Math.max(0.1, (System.nanoTime() - startNs) / 1_000_000_000.0);
-                return (totalSent * 8.0) / (elapsedSec * 1_000_000.0);
+            if (endpointSucceeded && confirmedSent > 0L && lastConfirmedNs > transferStartNs) {
+                double elapsedSec = Math.max(0.1, (lastConfirmedNs - transferStartNs) / 1_000_000_000.0);
+                return (confirmedSent * 8.0) / (elapsedSec * 1_000_000.0);
             }
         }
         return 0.0;
@@ -4436,17 +4704,26 @@ public class MainActivity extends Activity {
 
     private HttpURLConnection openSpeedTestConnection(String urlStr, String method) throws Exception {
         URL url = new URL(urlStr);
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        conn.setConnectTimeout(6000);
-        conn.setReadTimeout(6000);
+        HttpURLConnection conn;
+        if (GoblinVpnService.isTunnelActuallyAlive(this)) {
+            GoblinVpnService.installLocalProxyAuthenticator();
+            Proxy localHttpProxy = new Proxy(Proxy.Type.HTTP, new InetSocketAddress("127.0.0.1", GoblinVpnService.getLocalHttpProxyPort()));
+            conn = (HttpURLConnection) url.openConnection(localHttpProxy);
+            String proxyAuth = GoblinVpnService.getLocalProxyAuthHeader();
+            if (proxyAuth != null && !proxyAuth.isEmpty()) {
+                conn.setRequestProperty("Proxy-Authorization", proxyAuth);
+            }
+        } else {
+            conn = (HttpURLConnection) url.openConnection();
+        }
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(5000);
         conn.setRequestMethod(method);
         conn.setUseCaches(false);
+        conn.setInstanceFollowRedirects(false);
+        conn.setRequestProperty("Accept-Encoding", "identity");
+        conn.setRequestProperty("Cache-Control", "no-store");
         conn.setRequestProperty("User-Agent", "GoblinVPN-SpeedTest/" + AppUpdateManager.getAppVersionName(this));
-        if (conn instanceof HttpsURLConnection) {
-            try {
-                ((HttpsURLConnection) conn).setSSLSocketFactory(AppUpdateManager.getProtectedSystemSSLSocketFactory());
-            } catch (Throwable ignored) {}
-        }
         return conn;
     }
 

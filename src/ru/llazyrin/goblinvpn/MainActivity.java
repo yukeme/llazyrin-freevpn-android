@@ -1947,7 +1947,7 @@ public class MainActivity extends Activity {
             String host = uri.getHost();
             String userInfo = uri.getUserInfo();
             return "https".equalsIgnoreCase(scheme)
-                    && "llazyrin.online".equalsIgnoreCase(host)
+                    && ("llazyrin.online".equalsIgnoreCase(host) || "cdn.llazyrin.online".equalsIgnoreCase(host))
                     && (userInfo == null || userInfo.isEmpty());
         } catch (Exception e) {
             return false;

@@ -24,6 +24,7 @@ import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Base64;
 import android.util.Log;
 import android.view.View;
@@ -48,11 +49,15 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+
+import org.json.JSONObject;
 
 import go.Seq;
 import libv2ray.CoreCallbackHandler;
@@ -88,6 +93,13 @@ public class GoblinVpnService extends VpnService {
 
     public static final long FREE_SESSION_LIMIT_MS = AppAuthManager.FREE_SESSION_LIMIT_MS;
     private static volatile long freeSessionExpireElapsedMs = 0L;
+    private static final String FREE_SESSION_PREFS_NAME = "goblin_free_session_prefs";
+    private static final String KEY_FREE_WINDOW_ACTIVE = "free_window_active";
+    private static final String KEY_FREE_WINDOW_END_ELAPSED_MS = "free_window_end_elapsed_ms";
+    private static final String KEY_FREE_WINDOW_BOOT_COUNT = "free_window_boot_count";
+    private static final String KEY_FREE_REMAINING_MS = "free_remaining_ms";
+    private static final Object FREE_SESSION_LOCK = new Object();
+    private static final long ENTITLEMENT_SYNC_INTERVAL_MS = 45L * 60L * 1000L;
 
     public static final String EXTRA_SERVER = "extra_server";
     public static final String EXTRA_STATE = "extra_state";
@@ -115,15 +127,38 @@ public class GoblinVpnService extends VpnService {
     private static final String KEY_LAST_RESTRICTED_TG = "last_restricted_tg";
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
-    private static final ExecutorService DELAY_PROBE_EXECUTOR = Executors.newCachedThreadPool(new ThreadFactory() {
-        private int count = 0;
+    private static final ThreadPoolExecutor DELAY_PROBE_EXECUTOR = new ThreadPoolExecutor(
+            2,
+            8,
+            30L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<Runnable>(32),
+            new ThreadFactory() {
+                private final AtomicInteger count = new AtomicInteger(0);
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "GoblinTunnelProbe-" + count.incrementAndGet());
+                    t.setDaemon(true);
+                    return t;
+                }
+            },
+            new ThreadPoolExecutor.AbortPolicy()
+    );
+    private static final ExecutorService TUNNEL_LIFECYCLE_EXEC = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override
         public Thread newThread(Runnable r) {
-            Thread t = new Thread(r, "GoblinTunnelProbe-" + (++count));
+            Thread t = new Thread(r, "GoblinTunnelLifecycle");
             t.setDaemon(true);
             return t;
         }
     });
+    private static final Object CORE_ENV_LOCK = new Object();
+    private static final AtomicBoolean CORE_ENV_INITIALIZED = new AtomicBoolean(false);
+    private static final AtomicBoolean AUTHENTICATOR_INSTALLED = new AtomicBoolean(false);
+
+    static {
+        DELAY_PROBE_EXECUTOR.allowCoreThreadTimeOut(true);
+    }
 
     public interface StateListener {
         void onStateChanged(VpnState state, VpnServer server);
@@ -170,8 +205,12 @@ public class GoblinVpnService extends VpnService {
                 boolean isLoopbackSite = (site != null && site.isLoopbackAddress());
                 boolean isLocalHost = "127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host);
                 if (isLoopbackSite
-                        || (isLocalHost && (port == LocalHttpProxyBridge.BRIDGE_PORT || port == 10809 || port == 10808 || port <= 0))
-                        || (host == null && (port == LocalHttpProxyBridge.BRIDGE_PORT || port == 10809 || port == 10808))) {
+                        || (isLocalHost && (port == LocalHttpProxyBridge.BRIDGE_PORT || port == 10809 || port == 10808 || port > 0))
+                        || (host == null && (port == LocalHttpProxyBridge.BRIDGE_PORT || port == 10809 || port == 10808 || port > 0))) {
+                    java.net.PasswordAuthentication epAuth = AppAuthManager.getEphemeralPasswordAuthentication(port);
+                    if (epAuth != null) {
+                        return epAuth;
+                    }
                     String u = sProxyUser;
                     String p = sProxyPass;
                     if (u != null && p != null && !u.isEmpty() && !p.isEmpty()) {
@@ -209,7 +248,6 @@ public class GoblinVpnService extends VpnService {
             synchronized (PROXY_CRED_LOCK) {
                 if (sProxyUser == null || sProxyPass == null || sProxyAuthHeader == null) {
                     rotateProxyCredentials();
-        ensureHttpProxyBridge();
                 }
             }
         }
@@ -224,9 +262,13 @@ public class GoblinVpnService extends VpnService {
     }
 
     public static void installLocalProxyAuthenticator() {
-        try {
-            Authenticator.setDefault(LOCAL_PROXY_AUTHENTICATOR);
-        } catch (Throwable ignored) {}
+        if (AUTHENTICATOR_INSTALLED.compareAndSet(false, true)) {
+            try {
+                Authenticator.setDefault(LOCAL_PROXY_AUTHENTICATOR);
+            } catch (Throwable t) {
+                AUTHENTICATOR_INSTALLED.set(false);
+            }
+        }
     }
 
     public static String getLocalProxyUser() {
@@ -239,15 +281,26 @@ public class GoblinVpnService extends VpnService {
         return sProxyPass;
     }
 
+    public static String getProxyBasicAuthHeader() {
+        return getLocalProxyAuthHeader();
+    }
+
     private static volatile LocalHttpProxyBridge sHttpProxyBridge = null;
 
     private static void ensureHttpProxyBridge() {
+        ensureProxyCredentials();
         synchronized (PROXY_CRED_LOCK) {
             if (sHttpProxyBridge == null) {
                 sHttpProxyBridge = new LocalHttpProxyBridge(new LocalHttpProxyBridge.CredentialSupplier() {
                     @Override public String getUser() { return getLocalProxyUser(); }
                     @Override public String getPass() { return getLocalProxyPass(); }
                     @Override public String getAuthHeader() { return getLocalProxyAuthHeader(); }
+                    @Override public LocalHttpProxyBridge.CredentialSnapshot getSnapshot() {
+                        ensureProxyCredentials();
+                        synchronized (PROXY_CRED_LOCK) {
+                            return new LocalHttpProxyBridge.CredentialSnapshot(sProxyUser, sProxyPass, sProxyAuthHeader);
+                        }
+                    }
                 });
             }
             sHttpProxyBridge.start();
@@ -263,11 +316,7 @@ public class GoblinVpnService extends VpnService {
     }
 
     public static int getLocalHttpProxyPort() {
-        LocalHttpProxyBridge b = sHttpProxyBridge;
-        if (b != null && b.isAlive()) {
-            return LocalHttpProxyBridge.BRIDGE_PORT;
-        }
-        return 10809;
+        return LocalHttpProxyBridge.BRIDGE_PORT;
     }
 
     public static String getLocalProxyAuthHeader() {
@@ -334,6 +383,9 @@ public class GoblinVpnService extends VpnService {
                         AutoSwitchEngine.getInstance(GoblinVpnService.this).onScreenWakeHealthCheck();
                     } catch (Throwable ignored) {}
                 }
+                try {
+                    AutoSwitchEngine.getInstance(GoblinVpnService.this).onScreenOn();
+                } catch (Throwable ignored) {}
             }
         }
     };
@@ -460,11 +512,12 @@ public class GoblinVpnService extends VpnService {
     }
 
     private final AtomicLong activeSessionId = new AtomicLong(0);
+    private volatile int lastStartId = 0;
     private ParcelFileDescriptor vpnInterface = null;
     private volatile int lastEstablishedMtu = 1500;
     private volatile CoreController coreController = null;
     private volatile boolean coreShutdownSignaled = false;
-    private Thread workerThread = null;
+    private Thread monitorThread = null;
     private volatile boolean isRunning = false;
     private final Object tunnelLock = new Object();
 
@@ -499,16 +552,56 @@ public class GoblinVpnService extends VpnService {
         }
 
         try {
-            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-            if (wm != null) {
-                if (tunnelWifiLock == null) {
-                    tunnelWifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "llazyrinVPN:WifiLock");
-                    tunnelWifiLock.setReferenceCounted(false);
+            boolean isOnWifi = false;
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    Network active = cm.getActiveNetwork();
+                    if (active != null) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                        if (caps != null
+                                && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                                && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                            isOnWifi = true;
+                        }
+                    }
                 }
-                if (!tunnelWifiLock.isHeld()) {
-                    tunnelWifiLock.acquire();
-                    AppLogger.i(TAG, "Acquired WifiManager.WifiLock (llazyrinVPN:WifiLock)");
+                if (!isOnWifi && !WhitelistPoolManager.isRunningOnCellular(this)) {
+                    Network[] nets = cm.getAllNetworks();
+                    if (nets != null) {
+                        for (Network net : nets) {
+                            if (net == null) continue;
+                            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                            if (caps != null
+                                    && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                                    && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                                isOnWifi = true;
+                                break;
+                            }
+                        }
+                    }
                 }
+            }
+            if (isOnWifi) {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    if (tunnelWifiLock == null) {
+                        int wifiMode = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                        tunnelWifiLock = wm.createWifiLock(wifiMode, "llazyrinVPN:WifiLock");
+                        tunnelWifiLock.setReferenceCounted(false);
+                    }
+                    if (!tunnelWifiLock.isHeld()) {
+                        tunnelWifiLock.acquire();
+                        AppLogger.i(TAG, "Acquired WifiManager.WifiLock (llazyrinVPN:WifiLock)");
+                    }
+                }
+            } else if (tunnelWifiLock != null && tunnelWifiLock.isHeld()) {
+                tunnelWifiLock.release();
+                tunnelWifiLock = null;
             }
         } catch (Exception e) {
             Log.w(TAG, "Failed to acquire WifiLock: " + e.getMessage());
@@ -605,6 +698,10 @@ public class GoblinVpnService extends VpnService {
         return true;
     }
 
+    public static boolean isTunnelConnectedAndAlive(Context context) {
+        return currentState == VpnState.CONNECTED && isTunnelActuallyAlive(context);
+    }
+
     /**
      * Resets VPN state to DISCONNECTED when the OS or standby killed the tunnel/service
      * so UI, notification, persisted session, and AutoSwitchEngine stay synchronized.
@@ -631,14 +728,25 @@ public class GoblinVpnService extends VpnService {
         persistSessionActiveStatic(appCtx, false, null, false);
 
         if (svc != null) {
-            svc.stopTunnel();
-            clearProxyCredentials();
+            svc.isRunning = false;
+            svc.activeSessionId.incrementAndGet();
+            synchronized (svc.tunnelLock) {
+                svc.tunnelLock.notifyAll();
+            }
             svc.stopForegroundNotification();
             currentServer = null;
             svc.updateState(VpnState.DISCONNECTED);
-            try {
-                svc.stopSelf();
-            } catch (Throwable ignored) {}
+            TUNNEL_LIFECYCLE_EXEC.execute(new Runnable() {
+                @Override
+                public void run() {
+                    svc.stopTunnelInternal();
+                    if (!svc.isRunning) {
+                        stopHttpProxyBridge();
+                        clearProxyCredentials();
+                        svc.stopSelfIfNotRunning();
+                    }
+                }
+            });
             return;
         }
 
@@ -698,7 +806,7 @@ public class GoblinVpnService extends VpnService {
         try {
             SharedPreferences prefs = context.getApplicationContext().getSharedPreferences(SESSION_PREFS_NAME, Context.MODE_PRIVATE);
             SharedPreferences.Editor editor = prefs.edit();
-            if (active && server != null) {
+            if (active && server != null && !AppAuthManager.isGuestMode(context)) {
                 editor.putBoolean(KEY_WAS_VPN_ACTIVE, true);
                 editor.putString(KEY_LAST_SERVER_RAW_URI, server.getRawUri() != null ? server.getRawUri() : "");
                 editor.putString(KEY_LAST_SERVER_KEY, server.getServerKey() != null ? server.getServerKey() : "");
@@ -871,8 +979,7 @@ public class GoblinVpnService extends VpnService {
         sAppContext = getApplicationContext();
         createNotificationChannel();
         AppLogger.init(getApplicationContext());
-        AppLogger.i(TAG, "GoblinVpnService created, initializing Xray environment...");
-        initXrayEnvironment();
+        AppLogger.i(TAG, "GoblinVpnService created (CoreEnv deferred off Main Thread).");
 
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -903,37 +1010,80 @@ public class GoblinVpnService extends VpnService {
         }
     }
 
-    private synchronized void initXrayEnvironment() {
-        try {
-            copyAssetFile("geoip.dat");
-            copyAssetFile("geosite.dat");
-            Seq.setContext(getApplicationContext());
-            Libv2ray.initCoreEnv(getFilesDir().getAbsolutePath(), "");
-            Log.i(TAG, "Xray-core initialized. Version: " + Libv2ray.checkVersionX());
-        } catch (Throwable t) {
-            Log.e(TAG, "Failed to initialize Xray environment: " + t.getMessage(), t);
+    public static void ensureCoreEnvInitialized(Context ctx) {
+        if (CORE_ENV_INITIALIZED.get()) {
+            return;
+        }
+        Context resolved = (ctx != null) ? ctx.getApplicationContext() : sAppContext;
+        if (resolved == null) {
+            return;
+        }
+        synchronized (CORE_ENV_LOCK) {
+            if (CORE_ENV_INITIALIZED.get()) {
+                return;
+            }
+            try {
+                boolean geoipOk = copyAssetFileAtomic(resolved, "geoip.dat");
+                boolean geositeOk = copyAssetFileAtomic(resolved, "geosite.dat");
+                if (!geoipOk || !geositeOk) {
+                    Log.e(TAG, "Asset copy incomplete (geoip=" + geoipOk + ", geosite=" + geositeOk + ")");
+                    return;
+                }
+                Seq.setContext(resolved);
+                Libv2ray.initCoreEnv(resolved.getFilesDir().getAbsolutePath(), "");
+                CORE_ENV_INITIALIZED.set(true);
+                Log.i(TAG, "Xray-core initialized off Main Thread. Version: " + Libv2ray.checkVersionX());
+            } catch (Throwable t) {
+                Log.e(TAG, "Failed to initialize Xray environment: " + t.getMessage(), t);
+            }
         }
     }
 
-    private void copyAssetFile(String fileName) {
-        File dest = new File(getFilesDir(), fileName);
-        if (!dest.exists() || dest.length() == 0) {
-            try {
-                InputStream in = getAssets().open(fileName);
-                FileOutputStream out = new FileOutputStream(dest);
-                byte[] buf = new byte[65536];
-                int r;
-                while ((r = in.read(buf)) != -1) {
-                    out.write(buf, 0, r);
-                }
-                out.flush();
-                out.close();
-                in.close();
-                Log.i(TAG, "Copied asset " + fileName + " (" + dest.length() + " bytes)");
-            } catch (Exception e) {
-                Log.e(TAG, "Error copying asset " + fileName + ": " + e.getMessage(), e);
-            }
+    private void initXrayEnvironment() {
+        ensureCoreEnvInitialized(this);
+    }
+
+    private static boolean copyAssetFileAtomic(Context ctx, String fileName) {
+        File filesDir = ctx.getFilesDir();
+        File dest = new File(filesDir, fileName);
+        if (dest.exists() && dest.length() > 1024L) {
+            return true;
         }
+        File tmp = new File(filesDir, fileName + ".tmp");
+        if (tmp.exists()) {
+            tmp.delete();
+        }
+        long writtenBytes = 0L;
+        try (InputStream in = ctx.getAssets().open(fileName);
+             FileOutputStream out = new FileOutputStream(tmp)) {
+            byte[] buf = new byte[65536];
+            int r;
+            while ((r = in.read(buf)) != -1) {
+                out.write(buf, 0, r);
+                writtenBytes += r;
+            }
+            out.flush();
+            out.getFD().sync();
+        } catch (Exception e) {
+            Log.e(TAG, "Error copying asset " + fileName + ": " + e.getMessage(), e);
+            if (tmp.exists()) tmp.delete();
+            return dest.exists() && dest.length() > 0L;
+        }
+        if (writtenBytes <= 0L || tmp.length() != writtenBytes) {
+            Log.e(TAG, "Atomic copy size mismatch for " + fileName + ": written=" + writtenBytes + ", tmpLen=" + tmp.length());
+            tmp.delete();
+            return false;
+        }
+        if (dest.exists() && !dest.delete()) {
+            Log.w(TAG, "Could not delete stale asset file before rename: " + dest.getAbsolutePath());
+        }
+        if (!tmp.renameTo(dest)) {
+            Log.e(TAG, "Failed to rename tmp asset file to " + dest.getAbsolutePath());
+            tmp.delete();
+            return false;
+        }
+        Log.i(TAG, "Copied asset atomically " + fileName + " (" + dest.length() + " bytes)");
+        return dest.exists() && dest.length() == writtenBytes;
     }
 
     public static VpnState getCurrentState() {
@@ -952,11 +1102,166 @@ public class GoblinVpnService extends VpnService {
         return isPausedByUser;
     }
 
+    private static int getBootCount(Context ctx) {
+        if (ctx == null) return 0;
+        try {
+            return Settings.Global.getInt(ctx.getContentResolver(), "boot_count", 0);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
     public static long getFreeSessionRemainingMs() {
         long exp = freeSessionExpireElapsedMs;
         if (exp <= 0L) return 0L;
         long rem = exp - SystemClock.elapsedRealtime();
         return Math.max(0L, rem);
+    }
+
+    public static boolean isFreeSessionExpired(Context ctx) {
+        if (ctx == null) return false;
+        if (AppAuthManager.isPremiumActive(ctx)) {
+            return false;
+        }
+        synchronized (FREE_SESSION_LOCK) {
+            try {
+                SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(FREE_SESSION_PREFS_NAME, Context.MODE_PRIVATE);
+                if (!sp.getBoolean(KEY_FREE_WINDOW_ACTIVE, false)) {
+                    return false;
+                }
+                int currentBoot = getBootCount(ctx);
+                int savedBoot = sp.getInt(KEY_FREE_WINDOW_BOOT_COUNT, -1);
+                if (savedBoot == currentBoot) {
+                    long endElapsed = sp.getLong(KEY_FREE_WINDOW_END_ELAPSED_MS, 0L);
+                    return (endElapsed - SystemClock.elapsedRealtime()) <= 0L;
+                }
+                long savedRemaining = sp.getLong(KEY_FREE_REMAINING_MS, 0L);
+                return savedRemaining <= 0L;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+    }
+
+    public static void extendFreeSessionByReward(Context ctx, long extraMs) {
+        if (ctx == null || extraMs <= 0L) return;
+        Context appCtx = ctx.getApplicationContext();
+        synchronized (FREE_SESSION_LOCK) {
+            long nowElapsed = SystemClock.elapsedRealtime();
+            int bootCount = getBootCount(appCtx);
+            SharedPreferences sp = appCtx.getSharedPreferences(FREE_SESSION_PREFS_NAME, Context.MODE_PRIVATE);
+
+            long currentRemaining = 0L;
+            if (freeSessionExpireElapsedMs > nowElapsed) {
+                currentRemaining = freeSessionExpireElapsedMs - nowElapsed;
+            } else if (sp.getBoolean(KEY_FREE_WINDOW_ACTIVE, false)) {
+                int savedBoot = sp.getInt(KEY_FREE_WINDOW_BOOT_COUNT, -1);
+                if (savedBoot == bootCount) {
+                    currentRemaining = Math.max(0L, sp.getLong(KEY_FREE_WINDOW_END_ELAPSED_MS, 0L) - nowElapsed);
+                } else {
+                    currentRemaining = Math.max(0L, sp.getLong(KEY_FREE_REMAINING_MS, 0L));
+                }
+            }
+
+            long newRemaining = currentRemaining + extraMs;
+            long newEndElapsed = nowElapsed + newRemaining;
+            sp.edit()
+                    .putBoolean(KEY_FREE_WINDOW_ACTIVE, true)
+                    .putLong(KEY_FREE_WINDOW_END_ELAPSED_MS, newEndElapsed)
+                    .putInt(KEY_FREE_WINDOW_BOOT_COUNT, bootCount)
+                    .putLong(KEY_FREE_REMAINING_MS, newRemaining)
+                    .apply();
+
+            GoblinVpnService svc = activeInstance;
+            if ((freeSessionExpireElapsedMs > 0L || (svc != null && svc.isRunning))
+                    && !AppAuthManager.isPremiumActive(appCtx)) {
+                freeSessionExpireElapsedMs = newEndElapsed;
+            }
+            AppLogger.i(TAG, "🎁 Extended Free session quota by " + (extraMs / 60000L)
+                    + "m -> remaining=" + (newRemaining / 60000L) + "m");
+        }
+    }
+
+    public static void clearFreeSessionTimerIfPremium(Context ctx) {
+        Context appCtx = (ctx != null) ? ctx.getApplicationContext() : sAppContext;
+        if (appCtx == null) return;
+        if (!AppAuthManager.isPremiumActive(appCtx)) {
+            return;
+        }
+        synchronized (FREE_SESSION_LOCK) {
+            freeSessionExpireElapsedMs = 0L;
+            try {
+                appCtx.getSharedPreferences(FREE_SESSION_PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .clear()
+                        .apply();
+            } catch (Throwable ignored) {}
+        }
+        final GoblinVpnService svc = activeInstance;
+        if (svc != null && currentState == VpnState.CONNECTED) {
+            try {
+                NetworkPreferences prefs = NetworkPreferences.getInstance(appCtx);
+                VpnServer srv = currentServer;
+                String ksSuffix = prefs.isKillSwitchEnabled() ? " • Kill Switch" : "";
+                String dnsSuffix = " • DNS: " + prefs.getDnsOption().getBadge();
+                svc.updateNotification("Защищенный туннель активен (" + (srv != null ? srv.getDisplayName() : "VLESS Reality") + ")" + dnsSuffix + ksSuffix + " • ⚡ PREMIUM");
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static long activateOrResumeFreeSessionWindow(Context ctx) {
+        Context appCtx = (ctx != null) ? ctx.getApplicationContext() : sAppContext;
+        if (appCtx == null) return 0L;
+        if (AppAuthManager.isPremiumActive(appCtx)) {
+            clearFreeSessionTimerIfPremium(appCtx);
+            return 0L;
+        }
+        synchronized (FREE_SESSION_LOCK) {
+            long nowElapsed = SystemClock.elapsedRealtime();
+            int bootCount = getBootCount(appCtx);
+            SharedPreferences sp = appCtx.getSharedPreferences(FREE_SESSION_PREFS_NAME, Context.MODE_PRIVATE);
+            boolean hasWindow = sp.getBoolean(KEY_FREE_WINDOW_ACTIVE, false);
+            int savedBoot = sp.getInt(KEY_FREE_WINDOW_BOOT_COUNT, -1);
+            long savedEnd = sp.getLong(KEY_FREE_WINDOW_END_ELAPSED_MS, 0L);
+            long savedRem = sp.getLong(KEY_FREE_REMAINING_MS, 0L);
+
+            long remaining;
+            if (!hasWindow) {
+                remaining = FREE_SESSION_LIMIT_MS;
+            } else if (savedBoot == bootCount) {
+                long rem = savedEnd - nowElapsed;
+                remaining = (rem > 0L) ? rem : FREE_SESSION_LIMIT_MS;
+            } else {
+                remaining = (savedRem > 0L) ? savedRem : FREE_SESSION_LIMIT_MS;
+            }
+
+            long newEnd = nowElapsed + remaining;
+            sp.edit()
+                    .putBoolean(KEY_FREE_WINDOW_ACTIVE, true)
+                    .putLong(KEY_FREE_WINDOW_END_ELAPSED_MS, newEnd)
+                    .putInt(KEY_FREE_WINDOW_BOOT_COUNT, bootCount)
+                    .putLong(KEY_FREE_REMAINING_MS, remaining)
+                    .apply();
+            freeSessionExpireElapsedMs = newEnd;
+            return newEnd;
+        }
+    }
+
+    private static void persistFreeSessionRemaining(Context ctx, long remainingMs) {
+        if (ctx == null) return;
+        synchronized (FREE_SESSION_LOCK) {
+            try {
+                SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(FREE_SESSION_PREFS_NAME, Context.MODE_PRIVATE);
+                SharedPreferences.Editor ed = sp.edit()
+                        .putBoolean(KEY_FREE_WINDOW_ACTIVE, true)
+                        .putInt(KEY_FREE_WINDOW_BOOT_COUNT, getBootCount(ctx))
+                        .putLong(KEY_FREE_REMAINING_MS, Math.max(0L, remainingMs));
+                if (remainingMs <= 0L) {
+                    ed.putLong(KEY_FREE_WINDOW_END_ELAPSED_MS, 0L);
+                }
+                ed.apply();
+            } catch (Throwable ignored) {}
+        }
     }
 
     private void showFreeLimitExpiredNotification() {
@@ -1011,11 +1316,12 @@ public class GoblinVpnService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         activeInstance = this;
         sAppContext = getApplicationContext();
+        lastStartId = startId;
+        createNotificationChannel();
+
         if (intent == null) {
             // Android восстанавливает процесс после нехватки памяти / ожидания (START_STICKY)
-            createNotificationChannel();
-            Notification fgNotif = buildNotification("Восстановление VPN-соединения…", false);
-            startForegroundCompat(fgNotif);
+            startForegroundCompat(buildNotification("Восстановление VPN-соединения…", false));
 
             if (isRunning && currentState == VpnState.CONNECTED && isTunnelActuallyAlive(this)) {
                 updateNotification(null);
@@ -1038,11 +1344,15 @@ public class GoblinVpnService extends VpnService {
             currentServer = null;
             updateState(VpnState.DISCONNECTED);
             stopForegroundNotification();
-            stopSelf();
+            stopSelfResult(startId);
             return START_NOT_STICKY;
         }
 
         String action = intent.getAction();
+        if (ACTION_CONNECT.equals(action) || ACTION_RESUME.equals(action) || action == null) {
+            startForegroundCompat(buildNotification("Подключение…", false));
+        }
+
         if (ACTION_CONNECT.equals(action)) {
             VpnServer server = null;
             try {
@@ -1071,6 +1381,15 @@ public class GoblinVpnService extends VpnService {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
+        if (AppAuthManager.isGuestMode(this)) {
+            Log.i(TAG, "onTaskRemoved: Guest session active — disconnecting VPN and exiting guest mode.");
+            isExplicitUserDisconnect = true;
+            persistSessionActive(false, null);
+            AppAuthManager.exitGuestMode();
+            disconnect();
+            super.onTaskRemoved(rootIntent);
+            return;
+        }
         Log.i(TAG, "onTaskRemoved: Activity task removed/swiped, keeping VPN foreground service active.");
         if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING || currentState == VpnState.PAUSED) {
             updateNotification(null);
@@ -1091,27 +1410,8 @@ public class GoblinVpnService extends VpnService {
     }
 
     public void connect(final VpnServer server, final boolean restrictedTelegramOnly, final boolean autoWaveSelect, final boolean speculativeWarmStart) {
-        if (!AppAuthManager.isApkSignatureValid(this)
-                || AppAuthManager.isAccountBanned(this)
-                || !AppAuthManager.isLoggedInAndVerified(this)) {
-            AppLogger.w(TAG, "Refusing VPN start: account unverified, banned, or tampered APK.");
-            isRunning = false;
-            updateState(VpnState.DISCONNECTED);
-            try {
-                Intent errBc = new Intent(ACTION_STATE_CHANGED);
-                errBc.setPackage(getPackageName());
-                errBc.putExtra(EXTRA_STATE, VpnState.DISCONNECTED.name());
-                errBc.putExtra(EXTRA_ERROR_MESSAGE, AppAuthManager.isAccountBanned(this)
-                        ? "Доступ к приложению заблокирован"
-                        : "Войдите и подтвердите почту для запуска VPN");
-                sendBroadcast(errBc);
-            } catch (Throwable ignored) {}
-            stopSelf();
-            return;
-        }
-        // Cancel any previous session non-blockingly on Main Thread; workerThread closes the previous tunnel off-main.
         final long session = activeSessionId.incrementAndGet();
-        isRunning = false;
+        isRunning = true;
         waveSelecting = false;
         try {
             if (waveCancelToken != null) waveCancelToken.set(true);
@@ -1119,20 +1419,17 @@ public class GoblinVpnService extends VpnService {
         synchronized (tunnelLock) {
             tunnelLock.notifyAll();
         }
-        final Thread prevWorker = workerThread;
-        if (prevWorker != null) {
-            try { prevWorker.interrupt(); } catch (Exception ignored) {}
-            workerThread = null;
+        final Thread prevMonitor = monitorThread;
+        if (prevMonitor != null) {
+            try { prevMonitor.interrupt(); } catch (Exception ignored) {}
+            monitorThread = null;
         }
-        rotateProxyCredentials();
-        ensureHttpProxyBridge();
         isExplicitUserDisconnect = false;
         isPausedByUser = false;
         pausedServer = null;
         this.isRestrictedTelegramOnly = restrictedTelegramOnly;
         final AtomicBoolean currentWaveCancel = new AtomicBoolean(false);
         this.waveCancelToken = currentWaveCancel;
-        acquireWakeLocks();
 
         currentServer = server;
         final boolean isCellAtStart = WhitelistPoolManager.isRunningOnCellular(this);
@@ -1152,26 +1449,65 @@ public class GoblinVpnService extends VpnService {
 
         if (!foregroundStarted) {
             Log.e(TAG, "Could not start foreground service. Aborting connection.");
+            isRunning = false;
             connectionStageHint = null;
             releaseWakeLocks();
             updateState(VpnState.ERROR);
-            stopSelf();
+            stopSelfIfNotRunning();
             return;
         }
 
-        isRunning = true;
-        workerThread = new Thread(new Runnable() {
+        TUNNEL_LIFECYCLE_EXEC.execute(new Runnable() {
             @Override
             public void run() {
                 boolean initialHandshakeFailed = false;
+                boolean handedOffToMonitor = false;
                 try {
-                    // Tear down any previous Xray core/TUN on background thread (never on Main Thread!)
+                    if (activeSessionId.get() != session || !isRunning || isExplicitUserDisconnect) {
+                        return;
+                    }
+
+                    // 1. Auth & RSA Entitlement check off Main Thread (supports 1x syncEntitlement recovery)
+                    if (!verifyAuthAndEntitlementOffMain()) {
+                        if (activeSessionId.get() == session) {
+                            isRunning = false;
+                            waveSelecting = false;
+                            connectionStageHint = null;
+                            updateState(VpnState.DISCONNECTED);
+                            try {
+                                Intent errBc = new Intent(ACTION_STATE_CHANGED);
+                                errBc.setPackage(getPackageName());
+                                errBc.putExtra(EXTRA_STATE, VpnState.DISCONNECTED.name());
+                                errBc.putExtra(EXTRA_ERROR_MESSAGE, AppAuthManager.isAccountBanned(GoblinVpnService.this)
+                                        ? "Доступ к приложению заблокирован"
+                                        : "Войдите и подтвердите почту для запуска VPN");
+                                sendBroadcast(errBc);
+                            } catch (Throwable ignored) {}
+                            stopForegroundNotification();
+                            stopSelfIfNotRunning();
+                        }
+                        return;
+                    }
+
+                    if (activeSessionId.get() != session || !isRunning || isExplicitUserDisconnect) {
+                        return;
+                    }
+
+                    acquireWakeLocks();
+                    rotateProxyCredentials();
+                    ensureHttpProxyBridge();
+
+                    // Tear down any previous Xray core/TUN serialized on TUNNEL_LIFECYCLE_EXEC
                     closeVpnInterface();
                     if (activeSessionId.get() != session || !isRunning) {
                         return;
                     }
-                    // Ensure Xray core is initialized before wave probing or TUN creation
-                    initXrayEnvironment();
+
+                    // Ensure 28MB geoip/geosite assets & Libv2ray core env are initialized off Main Thread
+                    ensureCoreEnvInitialized(GoblinVpnService.this);
+                    if (activeSessionId.get() != session || !isRunning) {
+                        return;
+                    }
 
                     VpnServer targetNode = server;
                     if (needWaveResolution) {
@@ -1233,18 +1569,33 @@ public class GoblinVpnService extends VpnService {
                                 targetNode = AutoSwitchEngine.getInstance(GoblinVpnService.this).selectFallbackNonCellularServer();
                             }
                         }
-                        connectionStageHint = null;
                         if (currentWaveCancel.get() || activeSessionId.get() != session || !isRunning || isExplicitUserDisconnect) {
                             return;
                         }
                         if (targetNode == null) {
+                            if (AutoSwitchEngine.getInstance(GoblinVpnService.this).hasActivePersistentRetry()
+                                    && !isExplicitUserDisconnect && !isPausedByUser) {
+                                AppLogger.i(TAG, "Wave selection yielded no node; keeping FGS alive in persistent retry state.");
+                                isRunning = false;
+                                if (connectionStageHint == null || connectionStageHint.isEmpty()) {
+                                    connectionStageHint = "Поиск рабочего узла…";
+                                }
+                                releaseWakeLocks();
+                                startForegroundCompat(buildNotification("Поиск рабочего узла…", false));
+                                updateNotification(null);
+                                broadcastStateOnly();
+                                return;
+                            }
+                            connectionStageHint = null;
                             AppLogger.e(TAG, "Wave selection yielded no target server. Stopping.");
                             isRunning = false;
+                            releaseWakeLocks();
                             updateState(VpnState.ERROR);
                             stopForegroundNotification();
-                            stopSelf();
+                            stopSelfIfNotRunning();
                             return;
                         }
+                        connectionStageHint = null;
                         currentServer = targetNode;
                         updateNotification(null);
                         broadcastStateOnly();
@@ -1259,9 +1610,10 @@ public class GoblinVpnService extends VpnService {
                         Log.e(TAG, "Failed to establish VPN interface (null returned from establish)");
                         if (activeSessionId.get() == session) {
                             isRunning = false;
+                            releaseWakeLocks();
                             updateState(VpnState.ERROR);
                             stopForegroundNotification();
-                            stopSelf();
+                            stopSelfIfNotRunning();
                         }
                         return;
                     }
@@ -1306,6 +1658,11 @@ public class GoblinVpnService extends VpnService {
                     String configJson = XrayConfigGenerator.generateXrayConfig(activeTarget, bypassRu, actualMtu);
                     Log.i(TAG, "Starting Xray-core loop with generated VLESS Reality configuration (MTU=" + actualMtu + ")...");
 
+                    // Ensure no ephemeral auth proxy holds loopback sockets or conflicts before CoreController start
+                    try {
+                        AppAuthManager.stopEphemeralAuthProxy();
+                    } catch (Throwable ignored) {}
+
                     CoreController localController = Libv2ray.newCoreController(new CoreCallbackHandler() {
                         @Override
                         public long startup() {
@@ -1341,7 +1698,6 @@ public class GoblinVpnService extends VpnService {
 
                     // =========================================================================
                     // FAST INITIAL HANDSHAKE WATCHDOG + PARALLEL WARM-START CHECK
-                    // On speculative warm start (2.8s cellular / 2.2s Wi-Fi), runs parallel TCP liveness + in-tunnel 204 probes
                     // =========================================================================
                     boolean handshakeOk = false;
                     final long watchdogStartMs = SystemClock.elapsedRealtime();
@@ -1377,13 +1733,13 @@ public class GoblinVpnService extends VpnService {
                         });
                     }
                     final String[] cellularTargets = new String[]{
-                            ServerPinger.HTTP_204_GSTATIC,
-                            ServerPinger.HTTP_204_CLOUDFLARE,
+                            ServerPinger.HTTPS_204_GSTATIC,
+                            ServerPinger.HTTPS_204_CLOUDFLARE,
                             ServerPinger.TELEGRAM_API_URL
                     };
                     final String[] wifiTargets = new String[]{
-                            ServerPinger.HTTP_204_GSTATIC,
-                            ServerPinger.HTTP_204_CLOUDFLARE
+                            ServerPinger.HTTPS_204_CLOUDFLARE,
+                            ServerPinger.HTTPS_204_GSTATIC
                     };
                     final String[] targets = isCellular ? cellularTargets : wifiTargets;
                     final int initialWarmupMs = isCellular ? 80 : 150;
@@ -1397,7 +1753,6 @@ public class GoblinVpnService extends VpnService {
                             @Override
                             public void run() {
                                 try {
-                                    // Brief warm-up so Xray startLoop() finishes initializing outbound handlers
                                     Thread.sleep(initialWarmupMs);
                                 } catch (InterruptedException ie) {
                                     return;
@@ -1441,7 +1796,6 @@ public class GoblinVpnService extends VpnService {
                     }
                     probeExecutor.shutdown();
 
-                    // Adaptive polling up to deadline (high frequency 80ms cellular / 35ms Wi-Fi for instant handover)
                     while (isRunning && activeSessionId.get() == session && (SystemClock.elapsedRealtime() - watchdogStartMs < watchdogDeadlineMs)) {
                         try {
                             Thread.sleep(pollIntervalMs);
@@ -1501,7 +1855,7 @@ public class GoblinVpnService extends VpnService {
                         initialHandshakeFailed = true;
                         AppLogger.w(TAG, "❌ Initial Handshake FAILED after " + watchdogDeadlineMs
                                 + "ms (target=" + (activeTarget != null ? activeTarget.getHost() + ":" + activeTarget.getPort() + ", SNI=" + activeTarget.getSni() : "null")
-                                + ", cellular=" + isCellular + "). Triggering instant auto-failover!");
+                                + ", cellular=" + isCellular + "). Closing Session #" + session + " before auto-failover!");
                         if (isCellular && activeTarget != null) {
                             ru.llazyrin.goblinvpn.security.MobileProvenConfigStorage.getInstance(GoblinVpnService.this)
                                     .recordFailure(activeTarget.getServerKey());
@@ -1509,96 +1863,226 @@ public class GoblinVpnService extends VpnService {
                             ru.llazyrin.goblinvpn.security.MobileProvenConfigStorage.getInstance(GoblinVpnService.this)
                                     .recordWifiFailure(activeTarget.getServerKey());
                         }
+                        // Close Session N BEFORE invoking onInitialConnectFailed so Session N+1 is never raced
+                        if (activeSessionId.get() == session) {
+                            closeVpnInterface();
+                        }
                         AutoSwitchEngine.getInstance(GoblinVpnService.this).onInitialConnectFailed(activeTarget);
+                        if (activeSessionId.get() == session
+                                && !isExplicitUserDisconnect
+                                && !isPausedByUser
+                                && AutoSwitchEngine.getInstance(GoblinVpnService.this).hasActivePersistentRetry()) {
+                            isRunning = false;
+                            releaseWakeLocks();
+                            startForegroundCompat(buildNotification("Поиск рабочего узла…", false));
+                            updateNotification(null);
+                            broadcastStateOnly();
+                        }
                         return;
                     }
 
-                    if (activeSessionId.get() == session) {
-                        boolean isPremNow = AppAuthManager.isPremiumActive(GoblinVpnService.this);
-                        freeSessionExpireElapsedMs = isPremNow ? 0L : (SystemClock.elapsedRealtime() + FREE_SESSION_LIMIT_MS);
-                        connectionStageHint = null;
-                        updateState(VpnState.CONNECTED);
-                        String ksSuffix = prefs.isKillSwitchEnabled() ? " • Kill Switch" : "";
-                        String dnsSuffix = " • DNS: " + prefs.getDnsOption().getBadge();
-                        String tierSuffix = isPremNow ? " • ⚡ PREMIUM" : " • Free (3ч)";
-                        updateNotification("Защищенный туннель активен (" + (activeTarget != null ? activeTarget.getDisplayName() : "VLESS Reality") + ")" + dnsSuffix + ksSuffix + tierSuffix);
-                        Log.i(TAG, "VPN tunnel actively routing traffic through Xray-core.");
+                    if (activeSessionId.get() != session || !isRunning) {
+                        return;
                     }
 
-                    // Monitor loop keeping connection alive (event-driven wait on tunnelLock)
-                    while (isRunning && activeSessionId.get() == session) {
-                        if (freeSessionExpireElapsedMs > 0L) {
-                            if (AppAuthManager.isPremiumActive(GoblinVpnService.this)) {
-                                freeSessionExpireElapsedMs = 0L;
-                            } else if (SystemClock.elapsedRealtime() >= freeSessionExpireElapsedMs) {
-                                AppLogger.w(TAG, "⏱️ Free 3-hour session limit reached — disconnecting VPN tunnel.");
-                                freeSessionExpireElapsedMs = 0L;
-                                isExplicitUserDisconnect = true;
-                                persistSessionActive(false, null);
-                                showFreeLimitExpiredNotification();
-                                try {
-                                    Intent limitBc = new Intent(ACTION_FREE_LIMIT_REACHED);
-                                    limitBc.setPackage(getPackageName());
-                                    sendBroadcast(limitBc);
-                                } catch (Throwable ignored) {}
-                                break;
-                            }
-                        }
-                        if (AppAuthManager.isAccountBanned(GoblinVpnService.this)) {
-                            AppLogger.w(TAG, "🚫 Account banned while VPN active — terminating tunnel.");
-                            isExplicitUserDisconnect = true;
-                            persistSessionActive(false, null);
-                            break;
-                        }
-                        CoreController controllerSnapshot;
-                        synchronized (tunnelLock) {
-                            if (!isRunning || activeSessionId.get() != session || vpnInterface == null || coreShutdownSignaled) {
-                                break;
-                            }
-                            controllerSnapshot = coreController;
-                        }
-                        if (controllerSnapshot != null && !controllerSnapshot.getIsRunning()) {
-                            Log.w(TAG, "Xray core loop exited unexpectedly");
-                            break;
-                        }
-                        synchronized (tunnelLock) {
-                            if (!isRunning || activeSessionId.get() != session || vpnInterface == null || coreShutdownSignaled) {
-                                break;
-                            }
-                            try {
-                                tunnelLock.wait(5000L);
-                            } catch (InterruptedException ie) {
-                                break;
-                            }
-                        }
-                    }
-
-                } catch (Throwable t) {
-                    Log.e(TAG, "Error in VPN worker thread", t);
-                } finally {
-                    if (initialHandshakeFailed) {
-                        closeVpnInterface();
-                        Log.i(TAG, "Worker thread session #" + session + " closed cleanly after initial handshake failover.");
-                    } else if (activeSessionId.get() == session) {
-                        closeVpnInterface();
-                        if (isRunning && !isExplicitUserDisconnect) {
-                            AppLogger.w(TAG, "Tunnel dropped unexpectedly while active! Triggering auto-recovery...");
-                            AutoSwitchEngine.getInstance(GoblinVpnService.this)
-                                    .onTunnelDroppedUnexpectedly(currentServer, "Обрыв соединения сотовой сетью (БС)");
-                        } else if (isExplicitUserDisconnect) {
-                            updateState(VpnState.DISCONNECTED);
-                        } else {
-                            if (currentState != VpnState.DISCONNECTED && currentState != VpnState.ERROR) {
-                                updateState(VpnState.DISCONNECTED);
-                            }
-                        }
+                    boolean isPremNow = AppAuthManager.isPremiumActive(GoblinVpnService.this);
+                    if (isPremNow) {
+                        clearFreeSessionTimerIfPremium(GoblinVpnService.this);
                     } else {
-                        Log.i(TAG, "Worker thread session #" + session + " terminated gracefully (superseded by session #" + activeSessionId.get() + ")");
+                        activateOrResumeFreeSessionWindow(GoblinVpnService.this);
+                    }
+                    connectionStageHint = null;
+                    updateState(VpnState.CONNECTED);
+                    String ksSuffix = prefs.isKillSwitchEnabled() ? " • Kill Switch" : "";
+                    String dnsSuffix = " • DNS: " + prefs.getDnsOption().getBadge();
+                    String tierSuffix = isPremNow ? " • ⚡ PREMIUM" : " • Free (3ч)";
+                    updateNotification("Защищенный туннель активен (" + (activeTarget != null ? activeTarget.getDisplayName() : "VLESS Reality") + ")" + dnsSuffix + ksSuffix + tierSuffix);
+                    Log.i(TAG, "VPN tunnel actively routing traffic through Xray-core.");
+
+                    // Hand off idle wait loop to monitor thread so TUNNEL_LIFECYCLE_EXEC stays non-blocking
+                    handedOffToMonitor = true;
+                    Thread mThread = new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            runMonitorLoop(session);
+                        }
+                    }, "GoblinVpnMonitor-" + session);
+                    mThread.setDaemon(true);
+                    monitorThread = mThread;
+                    mThread.start();
+                } catch (Throwable t) {
+                    Log.e(TAG, "Error in VPN lifecycle connect task", t);
+                } finally {
+                    if (!handedOffToMonitor && activeSessionId.get() == session) {
+                        if (initialHandshakeFailed) {
+                            closeVpnInterface();
+                            Log.i(TAG, "Session #" + session + " closed cleanly after initial handshake failover.");
+                        } else if (!isRunning) {
+                            closeVpnInterface();
+                        }
                     }
                 }
             }
-        }, "GoblinVpnWorkerThread");
-        workerThread.start();
+        });
+    }
+
+    private boolean verifyAuthAndEntitlementOffMain() {
+        if (!AppAuthManager.isApkSignatureValid(this)
+                || AppAuthManager.isAccountBanned(this)) {
+            AppLogger.w(TAG, "Refusing VPN start: account banned or tampered APK.");
+            return false;
+        }
+        if (AppAuthManager.isGuestMode(this)) {
+            return true;
+        }
+        if (!AppAuthManager.isLoggedInAndVerified(this)) {
+            AppLogger.w(TAG, "Refusing VPN start: account unverified.");
+            return false;
+        }
+        JSONObject ent = AppAuthManager.getVerifiedEntitlement(this);
+        if (ent == null) {
+            AppLogger.w(TAG, "Verified entitlement missing or expired/clock-skewed; running single syncEntitlement recovery...");
+            final CountDownLatch syncLatch = new CountDownLatch(1);
+            try {
+                AppAuthManager.syncEntitlement(this, new AppAuthManager.AuthCallback() {
+                    @Override
+                    public void onResult(AppAuthManager.AuthResult res) {
+                        syncLatch.countDown();
+                    }
+                });
+                syncLatch.await(6000L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable ignored) {}
+            ent = AppAuthManager.getVerifiedEntitlement(this);
+        }
+        if (ent == null || AppAuthManager.isAccountBanned(this)) {
+            AppLogger.w(TAG, "Refusing VPN start: verified entitlement unavailable after sync or account banned.");
+            return false;
+        }
+        return true;
+    }
+
+    private void runMonitorLoop(final long session) {
+        long lastEntSyncElapsedMs = SystemClock.elapsedRealtime();
+        try {
+            while (isRunning && activeSessionId.get() == session) {
+                long nowElapsed = SystemClock.elapsedRealtime();
+                if (!AppAuthManager.isGuestMode(GoblinVpnService.this)
+                        && (nowElapsed - lastEntSyncElapsedMs) >= ENTITLEMENT_SYNC_INTERVAL_MS) {
+                    lastEntSyncElapsedMs = nowElapsed;
+                    try {
+                        AppAuthManager.syncEntitlement(GoblinVpnService.this, new AppAuthManager.AuthCallback() {
+                            @Override
+                            public void onResult(AppAuthManager.AuthResult res) {
+                                if (activeSessionId.get() != session || !isRunning) return;
+                                if (AppAuthManager.isAccountBanned(GoblinVpnService.this)) {
+                                    AppLogger.w(TAG, "🚫 Remote ban detected on 45m entitlement sync — terminating tunnel.");
+                                    isExplicitUserDisconnect = true;
+                                    persistSessionActive(false, null);
+                                    synchronized (tunnelLock) {
+                                        tunnelLock.notifyAll();
+                                    }
+                                } else if (AppAuthManager.isPremiumActive(GoblinVpnService.this)) {
+                                    clearFreeSessionTimerIfPremium(GoblinVpnService.this);
+                                }
+                            }
+                        });
+                    } catch (Throwable ignored) {}
+                }
+
+                if (freeSessionExpireElapsedMs > 0L) {
+                    if (AppAuthManager.isPremiumActive(GoblinVpnService.this)) {
+                        clearFreeSessionTimerIfPremium(GoblinVpnService.this);
+                    } else {
+                        long remMs = freeSessionExpireElapsedMs - nowElapsed;
+                        if (remMs <= 0L) {
+                            AppLogger.w(TAG, "⏱️ Free 3-hour session limit reached — disconnecting VPN tunnel.");
+                            persistFreeSessionRemaining(GoblinVpnService.this, 0L);
+                            freeSessionExpireElapsedMs = 0L;
+                            isExplicitUserDisconnect = true;
+                            persistSessionActive(false, null);
+                            showFreeLimitExpiredNotification();
+                            try {
+                                Intent limitBc = new Intent(ACTION_FREE_LIMIT_REACHED);
+                                limitBc.setPackage(getPackageName());
+                                sendBroadcast(limitBc);
+                            } catch (Throwable ignored) {}
+                            break;
+                        } else {
+                            persistFreeSessionRemaining(GoblinVpnService.this, remMs);
+                        }
+                    }
+                }
+                if (AppAuthManager.isAccountBanned(GoblinVpnService.this)) {
+                    AppLogger.w(TAG, "🚫 Account banned while VPN active — terminating tunnel.");
+                    isExplicitUserDisconnect = true;
+                    persistSessionActive(false, null);
+                    break;
+                }
+                CoreController controllerSnapshot;
+                synchronized (tunnelLock) {
+                    if (!isRunning || activeSessionId.get() != session || vpnInterface == null || coreShutdownSignaled) {
+                        break;
+                    }
+                    controllerSnapshot = coreController;
+                }
+                if (controllerSnapshot != null && !controllerSnapshot.getIsRunning()) {
+                    Log.w(TAG, "Xray core loop exited unexpectedly");
+                    break;
+                }
+                synchronized (tunnelLock) {
+                    if (!isRunning || activeSessionId.get() != session || vpnInterface == null || coreShutdownSignaled) {
+                        break;
+                    }
+                    try {
+                        tunnelLock.wait(5000L);
+                    } catch (InterruptedException ie) {
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Error in VPN monitor loop", t);
+        } finally {
+            if (activeSessionId.get() == session) {
+                final boolean wasRunning = isRunning;
+                final boolean explicitDc = isExplicitUserDisconnect;
+                final VpnServer lastSrv = currentServer;
+                if (explicitDc) {
+                    isRunning = false;
+                }
+                TUNNEL_LIFECYCLE_EXEC.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (activeSessionId.get() != session) {
+                            return;
+                        }
+                        closeVpnInterface();
+                        if (wasRunning && !explicitDc && !isExplicitUserDisconnect) {
+                            AppLogger.w(TAG, "Tunnel dropped unexpectedly while active! Triggering auto-recovery...");
+                            AutoSwitchEngine.getInstance(GoblinVpnService.this)
+                                    .onTunnelDroppedUnexpectedly(lastSrv, "Обрыв соединения сотовой сетью (БС)");
+                        } else if (explicitDc || isExplicitUserDisconnect) {
+                            isRunning = false;
+                            stopHttpProxyBridge();
+                            clearProxyCredentials();
+                            stopForegroundNotification();
+                            updateState(VpnState.DISCONNECTED);
+                            stopSelfIfNotRunning();
+                        } else {
+                            isRunning = false;
+                            if (currentState != VpnState.DISCONNECTED && currentState != VpnState.ERROR) {
+                                updateState(VpnState.DISCONNECTED);
+                            }
+                            stopSelfIfNotRunning();
+                        }
+                    }
+                });
+            } else {
+                Log.i(TAG, "Monitor session #" + session + " terminated gracefully (superseded by session #" + activeSessionId.get() + ")");
+            }
+        }
     }
 
     /**
@@ -1653,7 +2137,9 @@ public class GoblinVpnService extends VpnService {
                         AppLogger.i(TAG, "Restricted Telegram-Only mode configured for " + allowedTelegramCount + " packages.");
                     } else {
                         // Regular split tunneling configuration
-                        NetworkPreferences.AppRoutingMode routingMode = prefs.getAppRoutingMode();
+                        NetworkPreferences.AppRoutingMode routingMode = AppAuthManager.isGuestMode(this)
+                                ? NetworkPreferences.AppRoutingMode.ALL
+                                : prefs.getAppRoutingMode();
                         java.util.Set<String> routedPackages = prefs.getRoutedPackages();
 
                         if (routingMode == NetworkPreferences.AppRoutingMode.ONLY_SELECTED) {
@@ -1765,26 +2251,28 @@ public class GoblinVpnService extends VpnService {
     }
 
     /**
-     * Stop active worker thread and close tunnel without calling stopSelf().
+     * Stop active monitor thread and close tunnel without calling stopSelf().
      */
-    private void stopTunnel() {
-        activeSessionId.incrementAndGet();
-        isRunning = false;
-        waveSelecting = false;
-        try {
-            if (waveCancelToken != null) waveCancelToken.set(true);
-        } catch (Throwable ignored) {}
-        synchronized (tunnelLock) {
-            tunnelLock.notifyAll();
-        }
-        if (workerThread != null) {
-            try {
-                workerThread.interrupt();
-            } catch (Exception ignored) {}
-            workerThread = null;
-        }
+    private void stopTunnelInternal() {
         closeVpnInterface();
         releaseWakeLocks();
+    }
+
+    private void stopSelfIfNotRunning() {
+        if (isRunning || isPausedByUser) {
+            return;
+        }
+        try {
+            if (!isExplicitUserDisconnect && AutoSwitchEngine.getInstance(this).hasActivePersistentRetry()) {
+                return;
+            }
+        } catch (Throwable ignored) {}
+        int sid = lastStartId;
+        if (sid > 0) {
+            stopSelfResult(sid);
+        } else {
+            stopSelf();
+        }
     }
 
     /**
@@ -1841,6 +2329,14 @@ public class GoblinVpnService extends VpnService {
 
         svc.isRunning = false;
         svc.activeSessionId.incrementAndGet();
+        synchronized (svc.tunnelLock) {
+            svc.tunnelLock.notifyAll();
+        }
+        final Thread prevMon = svc.monitorThread;
+        if (prevMon != null) {
+            try { prevMon.interrupt(); } catch (Exception ignored) {}
+            svc.monitorThread = null;
+        }
         svc.persistSessionActive(false, null);
         svc.stopForegroundNotification();
         svc.releaseWakeLocks();
@@ -1857,16 +2353,17 @@ public class GoblinVpnService extends VpnService {
                 svc.sendBroadcast(broadcast);
             } catch (Exception ignored) {}
         }
-        new Thread(new Runnable() {
+        TUNNEL_LIFECYCLE_EXEC.execute(new Runnable() {
             @Override
             public void run() {
-                svc.stopTunnel();
+                svc.stopTunnelInternal();
                 if (!svc.isRunning) {
+                    stopHttpProxyBridge();
                     clearProxyCredentials();
+                    svc.stopSelfIfNotRunning();
                 }
-                svc.stopSelf();
             }
-        }, "GoblinVpn-PinnedFail").start();
+        });
     }
 
     /**
@@ -1888,25 +2385,25 @@ public class GoblinVpnService extends VpnService {
         synchronized (tunnelLock) {
             tunnelLock.notifyAll();
         }
-        final Thread prevWorker = workerThread;
-        if (prevWorker != null) {
-            try { prevWorker.interrupt(); } catch (Exception ignored) {}
-            workerThread = null;
+        final Thread prevMon = monitorThread;
+        if (prevMon != null) {
+            try { prevMon.interrupt(); } catch (Exception ignored) {}
+            monitorThread = null;
         }
         releaseWakeLocks();
         updateState(VpnState.PAUSED);
         createNotificationChannel();
         startForegroundCompat(buildNotification("Пауза", false));
 
-        new Thread(new Runnable() {
+        TUNNEL_LIFECYCLE_EXEC.execute(new Runnable() {
             @Override
             public void run() {
-                stopTunnel();
+                stopTunnelInternal();
                 if (!isRunning) {
                     stopHttpProxyBridge();
                 }
             }
-        }, "GoblinVpn-Pause").start();
+        });
     }
 
     /**
@@ -1937,21 +2434,29 @@ public class GoblinVpnService extends VpnService {
             if (waveCancelToken != null) waveCancelToken.set(true);
         } catch (Throwable ignored) {}
         activeSessionId.incrementAndGet();
+        synchronized (tunnelLock) {
+            tunnelLock.notifyAll();
+        }
+        final Thread prevMon = monitorThread;
+        if (prevMon != null) {
+            try { prevMon.interrupt(); } catch (Exception ignored) {}
+            monitorThread = null;
+        }
         updateState(VpnState.DISCONNECTED);
         stopForegroundNotification();
         releaseWakeLocks();
 
-        new Thread(new Runnable() {
+        TUNNEL_LIFECYCLE_EXEC.execute(new Runnable() {
             @Override
             public void run() {
-                stopTunnel();
+                stopTunnelInternal();
                 if (!isRunning) {
                     stopHttpProxyBridge();
                     clearProxyCredentials();
+                    stopSelfIfNotRunning();
                 }
-                stopSelf();
             }
-        }, "GoblinVpn-Disconnect").start();
+        });
     }
 
     /**
@@ -2029,11 +2534,31 @@ public class GoblinVpnService extends VpnService {
                 isScreenReceiverRegistered = false;
             }
         }
+        isRunning = false;
+        waveSelecting = false;
+        try {
+            if (waveCancelToken != null) waveCancelToken.set(true);
+        } catch (Throwable ignored) {}
         activeSessionId.incrementAndGet();
-        stopTunnel();
-        stopHttpProxyBridge();
-        clearProxyCredentials();
+        synchronized (tunnelLock) {
+            tunnelLock.notifyAll();
+        }
+        final Thread prevMon = monitorThread;
+        if (prevMon != null) {
+            try { prevMon.interrupt(); } catch (Exception ignored) {}
+            monitorThread = null;
+        }
         releaseWakeLocks();
+        TUNNEL_LIFECYCLE_EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                stopTunnelInternal();
+                if (!isRunning) {
+                    stopHttpProxyBridge();
+                    clearProxyCredentials();
+                }
+            }
+        });
         if (isExplicitUserDisconnect) {
             persistSessionActive(false, null);
         } else if (currentState != VpnState.DISCONNECTED && currentState != VpnState.ERROR) {
@@ -2302,9 +2827,9 @@ public class GoblinVpnService extends VpnService {
 
         Intent resumeIntent = new Intent(this, GoblinVpnService.class);
         resumeIntent.setAction(ACTION_RESUME);
-        PendingIntent piResume = PendingIntent.getService(
-                this, 2, resumeIntent, piFlags
-        );
+        PendingIntent piResume = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                ? PendingIntent.getForegroundService(this, 3, resumeIntent, piFlags)
+                : PendingIntent.getService(this, 3, resumeIntent, piFlags);
 
         Notification.Builder builder;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -2357,14 +2882,6 @@ public class GoblinVpnService extends VpnService {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
-
-        Intent restoreIntent = new Intent(this, GoblinVpnService.class);
-        restoreIntent.setAction(ACTION_RESTORE_NOTIFICATION);
-        PendingIntent piDelete = PendingIntent.getService(
-                this, 999, restoreIntent,
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0
-        );
-        builder.setDeleteIntent(piDelete);
 
         if (connectedTimestamp > 0 && currentState == VpnState.CONNECTED) {
             builder.setWhen(connectedTimestamp);

@@ -329,8 +329,12 @@ public class MainActivity extends Activity {
     private static final long SPEEDTEST_RESULT_TIMEOUT_MS = 20000L;
     private static final String SPEEDTEST_DL_PRIMARY = "https://cdn.llazyrin.online/api/app/speedtest/download";
     private static final String SPEEDTEST_DL_CLOUDFLARE = "https://speed.cloudflare.com/__down?bytes=25000000";
+    private static final String SPEEDTEST_DL_HETZNER = "https://nbg1-speed.hetzner.com/100MB.bin";
+    private static final String SPEEDTEST_DL_OVH = "https://proof.ovh.net/files/10Mb.dat";
+    private static final String SPEEDTEST_DL_ORIGIN = "https://llazyrin.online/api/app/speedtest/download";
     private static final String SPEEDTEST_UL_PRIMARY = "https://cdn.llazyrin.online/api/app/speedtest/upload";
     private static final String SPEEDTEST_UL_CLOUDFLARE = "https://speed.cloudflare.com/__up";
+    private static final String SPEEDTEST_UL_ORIGIN = "https://llazyrin.online/api/app/speedtest/upload";
     private final Handler logoHoldHandler = new Handler(Looper.getMainLooper());
     private final Handler speedTestRestoreHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService speedTestExecutor = Executors.newSingleThreadExecutor();
@@ -662,12 +666,17 @@ public class MainActivity extends Activity {
         }
 
         try {
-            // Silent background check for updates & notify system tray if newer version available
+            Intent launchIntent = getIntent();
+            boolean hasExplicitUpdateCheck = launchIntent != null
+                    && launchIntent.getBooleanExtra(AppUpdateManager.EXTRA_CHECK_UPDATE, false);
             lastAutoUpdateCheckMs = System.currentTimeMillis();
-            AppUpdateManager.checkForUpdates(this, false);
+            if (!hasExplicitUpdateCheck) {
+                // Silent background check for updates & notify system tray if newer version available
+                AppUpdateManager.checkForUpdates(this, false);
+            }
 
-            // Check if opened via notification with EXTRA_CHECK_UPDATE or open_inbox
-            handleUpdateIntent(getIntent());
+            // Check if opened via notification with EXTRA_CHECK_UPDATE, open_inbox, or payment-return
+            handleUpdateIntent(launchIntent);
         } catch (Throwable t) {
             AppLogger.e("MainActivity", "Error in update checks / intent handling", t);
         }
@@ -682,12 +691,46 @@ public class MainActivity extends Activity {
 
     private void handleUpdateIntent(Intent intent) {
         if (intent == null) return;
+        Uri data = intent.getData();
+        if (data != null && "llazyrinvpn".equalsIgnoreCase(data.getScheme())) {
+            if ("payment-return".equalsIgnoreCase(data.getHost())) {
+                intent.setData(null);
+                handlePaymentReturnUri();
+            } else if ("auth-google".equalsIgnoreCase(data.getHost())) {
+                intent.setData(null);
+                String handoff = data.getQueryParameter("handoff");
+                String error = data.getQueryParameter("error");
+                boolean localMode = "1".equals(data.getQueryParameter("local"));
+                AuthGatekeeperDialog.handleGoogleCallback(this, handoff, error, localMode);
+            }
+        }
         if (intent.getBooleanExtra(AppUpdateManager.EXTRA_CHECK_UPDATE, false)) {
+            intent.removeExtra(AppUpdateManager.EXTRA_CHECK_UPDATE);
+            lastAutoUpdateCheckMs = System.currentTimeMillis();
             AppUpdateManager.checkForUpdates(this, true);
         } else if (intent.getBooleanExtra("open_inbox", false)) {
+            intent.removeExtra("open_inbox");
             animateNotificationIconColor(false);
             NotificationInboxDialog.show(this);
         }
+    }
+
+    private void handlePaymentReturnUri() {
+        Toast.makeText(this, "Проверяем статус оплаты…", Toast.LENGTH_SHORT).show();
+        AppAuthManager.syncEntitlement(this, new AppAuthManager.AuthCallback() {
+            @Override
+            public void onResult(AppAuthManager.AuthResult res) {
+                if (isFinishing()) return;
+                GoblinVpnService.clearFreeSessionTimerIfPremium(MainActivity.this);
+                updateSettingsTabValues();
+                updateUi();
+                if (AppAuthManager.isPremiumActive(MainActivity.this)) {
+                    Toast.makeText(MainActivity.this, "✓ Подписка Premium активирована! Реклама и лимит отключены.", Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(MainActivity.this, "Статус подписки обновлен", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
     }
 
     private void checkAutoConnect() {
@@ -1105,6 +1148,11 @@ public class MainActivity extends Activity {
             rowAppRouting.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    if (AppAuthManager.isGuestMode(MainActivity.this)) {
+                        HapticFeedbackHelper.performTick(v);
+                        showGuestAuthRequiredDialog();
+                        return;
+                    }
                     new AppRoutingDialog(MainActivity.this, new AppRoutingDialog.OnRoutingChangedListener() {
                         @Override
                         public void onRoutingChanged(NetworkPreferences.AppRoutingMode newMode, java.util.Set<String> newSelectedPackages) {
@@ -1120,6 +1168,11 @@ public class MainActivity extends Activity {
             rowAutoSwitchServer.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    if (AppAuthManager.isGuestMode(MainActivity.this)) {
+                        HapticFeedbackHelper.performTick(v);
+                        showGuestAuthRequiredDialog();
+                        return;
+                    }
                     NetworkPreferences prefs = NetworkPreferences.getInstance(MainActivity.this);
                     boolean newAutoSwitch = !prefs.isAutoSwitchServerEnabled();
                     prefs.setAutoSwitchServerEnabled(newAutoSwitch);
@@ -1241,6 +1294,11 @@ public class MainActivity extends Activity {
             btnResetSettings.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    if (AppAuthManager.isGuestMode(MainActivity.this)) {
+                        HapticFeedbackHelper.performButtonClick(v);
+                        switchFromGuestToLogin();
+                        return;
+                    }
                     showResetConfirmationDialog();
                 }
             });
@@ -1684,6 +1742,7 @@ public class MainActivity extends Activity {
 
     private void updateSettingsTabValues() {
         NetworkPreferences prefs = NetworkPreferences.getInstance(this);
+        boolean isGuest = AppAuthManager.isGuestMode(this);
         if (tvClientId != null) {
             tvClientId.setText(prefs.getClientId());
         }
@@ -1692,11 +1751,29 @@ public class MainActivity extends Activity {
             String bypass = prefs.isBypassRuTrafficEnabled() ? "РФ напрямую" : "Весь трафик";
             tvTunnelSummary.setText(dnsBadge + " • " + bypass);
         }
-        if (tvAppRoutingSummary != null) {
-            NetworkPreferences.AppRoutingMode mode = prefs.getAppRoutingMode();
-            tvAppRoutingSummary.setText(mode.getTitle() + " • " + prefs.getRoutedPackages().size() + " приложений");
+        if (rowAppRouting != null) {
+            rowAppRouting.setAlpha(isGuest ? 0.55f : 1.0f);
         }
-        setAutoSwitchToggleState(prefs.isAutoSwitchServerEnabled(), false);
+        if (tvAppRoutingSummary != null) {
+            if (isGuest) {
+                tvAppRoutingSummary.setText("Недоступно в гостевом режиме");
+            } else {
+                NetworkPreferences.AppRoutingMode mode = prefs.getAppRoutingMode();
+                tvAppRoutingSummary.setText(mode.getTitle() + " • " + prefs.getRoutedPackages().size() + " приложений");
+            }
+        }
+        if (rowAutoSwitchServer != null) {
+            rowAutoSwitchServer.setAlpha(isGuest ? 0.55f : 1.0f);
+        }
+        if (isGuest) {
+            setAutoSwitchToggleState(false, false);
+            if (tvAutoSwitchSummary != null) {
+                tvAutoSwitchSummary.setText("Отключено в гостевом режиме");
+                tvAutoSwitchSummary.setTextColor(Color.parseColor("#94A3B8"));
+            }
+        } else {
+            setAutoSwitchToggleState(prefs.isAutoSwitchServerEnabled(), false);
+        }
         setCommunityShareToggleState(prefs.isShareWithCommunityEnabled(), false);
         if (tvVipSettingsStatus != null) {
             boolean isVip = AdManager.getInstance().isVipBoostActive(this);
@@ -1717,19 +1794,38 @@ public class MainActivity extends Activity {
         }
 
         if (tvSubscriptionTier != null) {
-            boolean isPrem = AppAuthManager.isPremiumActive(this);
-            if (isPrem) {
-                String until = AppAuthManager.getPremiumUntilHuman(this);
-                tvSubscriptionTier.setText("⚡ PREMIUM" + (until != null && !until.isEmpty() ? " (" + until + ")" : ""));
-                tvSubscriptionTier.setTextColor(Color.parseColor("#34D399"));
-            } else {
-                tvSubscriptionTier.setText("Бесплатный (3ч • Реклама)");
+            if (isGuest) {
+                tvSubscriptionTier.setText("Гостевой режим (3ч • Реклама)");
                 tvSubscriptionTier.setTextColor(Color.parseColor("#94A3B8"));
+            } else {
+                boolean isPrem = AppAuthManager.isPremiumActive(this);
+                if (isPrem) {
+                    String until = AppAuthManager.getPremiumUntilHuman(this);
+                    tvSubscriptionTier.setText("⚡ PREMIUM" + (until != null && !until.isEmpty() ? " (" + until + ")" : ""));
+                    tvSubscriptionTier.setTextColor(Color.parseColor("#34D399"));
+                } else {
+                    tvSubscriptionTier.setText("Бесплатный (3ч • Реклама)");
+                    tvSubscriptionTier.setTextColor(Color.parseColor("#94A3B8"));
+                }
             }
         }
         if (tvDevicesSummary != null) {
-            int cnt = AppAuthManager.getDevicesSummary(this).size();
-            tvDevicesSummary.setText(cnt + " / 3 активно ↗");
+            if (isGuest) {
+                tvDevicesSummary.setText("Требуется вход ↗");
+            } else {
+                int cnt = AppAuthManager.getDevicesSummary(this).size();
+                tvDevicesSummary.setText(cnt + " / 3 активно ↗");
+            }
+        }
+        if (rowPromoAndReferral != null) {
+            rowPromoAndReferral.setAlpha(isGuest ? 0.55f : 1.0f);
+        }
+        if (btnResetSettings != null) {
+            if (isGuest) {
+                btnResetSettings.setText("🚪 Войти в аккаунт");
+            } else {
+                btnResetSettings.setText(R.string.settings_btn_reset);
+            }
         }
     }
 
@@ -1744,6 +1840,10 @@ public class MainActivity extends Activity {
     }
 
     private void openPersonalCabinetInBrowser() {
+        if (AppAuthManager.isGuestMode(this)) {
+            showGuestAuthRequiredDialog();
+            return;
+        }
         if (isFinishing() || cabinetHandoffInFlight || cabinetAutoConnectInFlight) return;
         boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(this);
         if (!vpnAlive) {
@@ -1850,6 +1950,21 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static boolean isValidHttpsUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            Uri uri = Uri.parse(rawUrl.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            String userInfo = uri.getUserInfo();
+            return "https".equalsIgnoreCase(scheme)
+                    && host != null && !host.trim().isEmpty()
+                    && (userInfo == null || userInfo.isEmpty());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private boolean supportsCustomTabsService(PackageManager pm, String pkg) {
         if (pm == null || pkg == null || pkg.isEmpty()) return false;
         try {
@@ -1862,6 +1977,16 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * Opens an HTTPS URL (e.g., Google OAuth) via Custom Tabs, falling back to Intent.ACTION_VIEW.
+     */
+    public boolean launchCustomTabUrl(String targetUrl) {
+        if (!isValidHttpsUrl(targetUrl)) {
+            return false;
+        }
+        return launchCustomTabInternal(targetUrl, true);
+    }
+
+    /**
      * Opens Personal Cabinet via Custom Tabs so traffic uses the system browser UID
      * and goes through the active Xray VPN tunnel cleanly (unlike in-app WebView whose UID bypasses TUN).
      */
@@ -1869,6 +1994,10 @@ public class MainActivity extends Activity {
         if (!isValidCabinetHandoffUrl(targetUrl)) {
             return false;
         }
+        return launchCustomTabInternal(targetUrl, false);
+    }
+
+    private boolean launchCustomTabInternal(String targetUrl, boolean fallbackToActionView) {
         try {
             Uri uri = Uri.parse(targetUrl.trim());
             Intent customTab = new Intent(Intent.ACTION_VIEW, uri);
@@ -1911,14 +2040,28 @@ public class MainActivity extends Activity {
                     }
                 }
             }
-            if (preferredPkg == null) {
-                return false;
+            if (preferredPkg != null) {
+                customTab.setPackage(preferredPkg);
+                startActivity(customTab);
+                return true;
             }
-            customTab.setPackage(preferredPkg);
-            startActivity(customTab);
-            return true;
+            if (fallbackToActionView) {
+                Intent viewIntent = new Intent(Intent.ACTION_VIEW, uri);
+                viewIntent.addCategory(Intent.CATEGORY_BROWSABLE);
+                startActivity(viewIntent);
+                return true;
+            }
+            return false;
         } catch (Exception e) {
             AppLogger.w("MainActivity", "Custom Tab launch fallback: " + e.getMessage());
+            if (fallbackToActionView) {
+                try {
+                    Intent viewIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl.trim()));
+                    viewIntent.addCategory(Intent.CATEGORY_BROWSABLE);
+                    startActivity(viewIntent);
+                    return true;
+                } catch (Exception ignored) {}
+            }
             return false;
         }
     }
@@ -2024,6 +2167,7 @@ public class MainActivity extends Activity {
                     HapticFeedbackHelper.performButtonClick(v);
                     dialog.dismiss();
                     AppAuthManager.logout(MainActivity.this);
+                    launchAdTriggeredThisSession = false;
                     NetworkPreferences prefs = NetworkPreferences.getInstance(MainActivity.this);
                     prefs.resetAllPreferences();
                     if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING) {
@@ -2061,17 +2205,74 @@ public class MainActivity extends Activity {
         }
     }
 
+    public void onGuestModeEntered() {
+        isAutoMode = true;
+        selectedServer = null;
+        try {
+            NetworkPreferences prefs = NetworkPreferences.getInstance(this);
+            prefs.setAutoServerMode(true);
+            prefs.setSelectedServerHost(null);
+        } catch (Throwable ignored) {}
+        updateSettingsTabValues();
+        updateBottomCard();
+        updateUi();
+        if (!launchAdTriggeredThisSession && AppAuthManager.isGuestMode(this) && !AppAuthManager.isAccountBanned(this)) {
+            launchAdTriggeredThisSession = true;
+            AdManager.getInstance().showAppLaunchAdIfNeeded(this, null);
+        }
+    }
+
+    public void switchFromGuestToLogin() {
+        AppAuthManager.exitGuestMode();
+        launchAdTriggeredThisSession = false;
+        if (currentState == VpnState.CONNECTED || currentState == VpnState.CONNECTING || currentState == VpnState.PAUSED) {
+            currentState = VpnState.DISCONNECTED;
+            try {
+                Intent dcIntent = new Intent(this, GoblinVpnService.class);
+                dcIntent.setAction(GoblinVpnService.ACTION_DISCONNECT);
+                startService(dcIntent);
+            } catch (Throwable ignored) {}
+        }
+        updateSettingsTabValues();
+        updateBottomCard();
+        updateUi();
+        AuthGatekeeperDialog.showDialog(this, false);
+    }
+
+    public void showGuestAuthRequiredDialog() {
+        if (isFinishing()) return;
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Требуется авторизация")
+                .setMessage("Необходимо авторизоваться, чтобы использовать эту функцию.")
+                .setPositiveButton("Войти", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        switchFromGuestToLogin();
+                    }
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
     public void onAccountAuthenticated() {
         updateSettingsTabValues();
         updateUi();
-        AppAuthManager.syncEntitlement(this, new AppAuthManager.AuthCallback() {
-            @Override
-            public void onResult(AppAuthManager.AuthResult res) {
-                if (isFinishing()) return;
-                updateSettingsTabValues();
-                updateUi();
-            }
-        });
+        long lastSyncMs = AppAuthManager.getLastSuccessfulBundleSyncMs();
+        long nowMs = System.currentTimeMillis();
+        boolean hasFreshBundle = AppAuthManager.getVerifiedEntitlement(this) != null
+                && lastSyncMs > 0L
+                && nowMs >= lastSyncMs
+                && (nowMs - lastSyncMs) < 30_000L;
+        if (!hasFreshBundle) {
+            AppAuthManager.syncEntitlement(this, new AppAuthManager.AuthCallback() {
+                @Override
+                public void onResult(AppAuthManager.AuthResult res) {
+                    if (isFinishing()) return;
+                    updateSettingsTabValues();
+                    updateUi();
+                }
+            });
+        }
         if (!launchAdTriggeredThisSession && AppAuthManager.isLoggedInAndVerified(this) && !AppAuthManager.isAccountBanned(this)) {
             launchAdTriggeredThisSession = true;
             AdManager.getInstance().showAppLaunchAdIfNeeded(this, null);
@@ -2089,14 +2290,12 @@ public class MainActivity extends Activity {
 
     private void showFreeLimitExpiredDialog() {
         if (isFinishing()) return;
-        new AlertDialog.Builder(this)
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("⏱️ Лимит 3 часа завершён")
                 .setMessage("Время бесплатной VPN-сессии (3 часа) закончилось, соединение отключено.\n\nВы можете подключиться заново или оформить Premium в личном кабинете на llazyrin.online (без рекламы, таймера и ограничений).")
                 .setPositiveButton("В кабинет", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface dialog, int which) {
-                        try {
-                            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://llazyrin.online/cabinet")));
-                        } catch (Exception ignored) {}
+                        openPersonalCabinetInBrowser();
                     }
                 })
                 .setNegativeButton("Закрыть", null)
@@ -2104,6 +2303,10 @@ public class MainActivity extends Activity {
     }
 
     private void showPromoCodeDialog() {
+        if (AppAuthManager.isGuestMode(this)) {
+            showGuestAuthRequiredDialog();
+            return;
+        }
         if (isFinishing()) return;
         final Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -2257,6 +2460,10 @@ public class MainActivity extends Activity {
     }
 
     private void showManageDevicesDialog() {
+        if (AppAuthManager.isGuestMode(this)) {
+            showGuestAuthRequiredDialog();
+            return;
+        }
         if (isFinishing()) return;
         try {
             JSONArray arr = new JSONArray(AppAuthManager.getDevicesJson(this));
@@ -2483,7 +2690,9 @@ public class MainActivity extends Activity {
                 Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
                 updateSettingsTabValues();
                 updateUi();
-                AuthGatekeeperDialog.checkAndShowIfNeeded(MainActivity.this);
+                if (res == null || !res.ok) {
+                    AuthGatekeeperDialog.checkAndShowIfNeeded(MainActivity.this);
+                }
             }
         });
     }
@@ -2495,15 +2704,9 @@ public class MainActivity extends Activity {
                 String msg = (res != null && res.message != null && !res.message.isEmpty())
                         ? res.message : "Статус устройства обновлен";
                 Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
-                AppAuthManager.syncEntitlement(MainActivity.this, new AppAuthManager.AuthCallback() {
-                    @Override
-                    public void onResult(AppAuthManager.AuthResult syncRes) {
-                        if (isFinishing()) return;
-                        updateSettingsTabValues();
-                        updateUi();
-                        AuthGatekeeperDialog.checkAndShowIfNeeded(MainActivity.this);
-                    }
-                });
+                updateSettingsTabValues();
+                updateUi();
+                AuthGatekeeperDialog.checkAndShowIfNeeded(MainActivity.this, true);
             }
         });
     }
@@ -3002,7 +3205,7 @@ public class MainActivity extends Activity {
                         }
 
                         NetworkPreferences prefs = NetworkPreferences.getInstance(MainActivity.this);
-                        isAutoMode = prefs.isAutoServerMode();
+                        isAutoMode = AppAuthManager.isGuestMode(MainActivity.this) || prefs.isAutoServerMode();
                         if (isAutoMode) {
                             selectedServer = null;
                         } else {
@@ -3156,7 +3359,8 @@ public class MainActivity extends Activity {
             dcIntent.setAction(GoblinVpnService.ACTION_DISCONNECT);
             startService(dcIntent);
         } else if (currentState == VpnState.PAUSED) {
-            if (AppAuthManager.isAccountBanned(this) || !AppAuthManager.isLoggedInAndVerified(this)) {
+            if (AppAuthManager.isAccountBanned(this)
+                    || (!AppAuthManager.isLoggedInAndVerified(this) && !AppAuthManager.isGuestMode(this))) {
                 AuthGatekeeperDialog.checkAndShowIfNeeded(this);
                 return;
             }
@@ -3164,24 +3368,30 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "Ошибка проверки подлинности приложения", Toast.LENGTH_LONG).show();
                 return;
             }
-            Intent prepareIntent = VpnService.prepare(this);
-            if (prepareIntent != null) {
-                currentState = VpnState.CONNECTING;
-                updateUi();
-                startActivityForResult(prepareIntent, VPN_REQUEST_CODE);
+            if (AppAuthManager.isPremiumActive(this)) {
+                performResumeFromPaused();
                 return;
             }
-            currentState = VpnState.CONNECTING;
-            updateUi();
-            Intent resumeIntent = new Intent(this, GoblinVpnService.class);
-            resumeIntent.setAction(GoblinVpnService.ACTION_RESUME);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(resumeIntent);
-            } else {
-                startService(resumeIntent);
-            }
+            AdManager.getInstance().showPreConnectAdIfNeeded(this, new AdCallback() {
+                @Override
+                public void onAdCompleted() {
+                    if (isFinishing()) return;
+                    performResumeFromPaused();
+                }
+
+                @Override
+                public void onAdSkipped() {
+                    Toast.makeText(MainActivity.this, "Для бесплатного запуска досмотрите рекламу или подключите Premium", Toast.LENGTH_SHORT).show();
+                }
+
+                @Override
+                public void onAdFailed(String reason) {
+                    onAdCompleted();
+                }
+            });
         } else {
-            if (AppAuthManager.isAccountBanned(this) || !AppAuthManager.isLoggedInAndVerified(this)) {
+            if (AppAuthManager.isAccountBanned(this)
+                    || (!AppAuthManager.isLoggedInAndVerified(this) && !AppAuthManager.isGuestMode(this))) {
                 AuthGatekeeperDialog.checkAndShowIfNeeded(this);
                 return;
             }
@@ -3214,6 +3424,25 @@ public class MainActivity extends Activity {
                     onAdCompleted();
                 }
             });
+        }
+    }
+
+    private void performResumeFromPaused() {
+        Intent prepareIntent = VpnService.prepare(this);
+        if (prepareIntent != null) {
+            currentState = VpnState.CONNECTING;
+            updateUi();
+            startActivityForResult(prepareIntent, VPN_REQUEST_CODE);
+            return;
+        }
+        currentState = VpnState.CONNECTING;
+        updateUi();
+        Intent resumeIntent = new Intent(this, GoblinVpnService.class);
+        resumeIntent.setAction(GoblinVpnService.ACTION_RESUME);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(resumeIntent);
+        } else {
+            startService(resumeIntent);
         }
     }
 
@@ -3323,10 +3552,11 @@ public class MainActivity extends Activity {
         WhitelistPoolManager.setLastKnownCellular(isCellular);
 
         NetworkPreferences prefs = NetworkPreferences.getInstance(this);
+        boolean connectAutoMode = AppAuthManager.isGuestMode(this) || isAutoMode;
         Intent startIntent = new Intent(this, GoblinVpnService.class);
         startIntent.setAction(GoblinVpnService.ACTION_CONNECT);
 
-        if (isAutoMode && isCellular) {
+        if (connectAutoMode && isCellular) {
             // Instant Warm Start on Cellular: connect immediately to healthy StickyMobile (with parallel in-tunnel check),
             // or pop pre-verified queue (#2); launch Wave probing only on true Cold Start or failed sticky failover.
             VpnServer sticky = null;
@@ -3352,7 +3582,7 @@ public class MainActivity extends Activity {
                 pendingWaveSelectUi = true;
                 startIntent.putExtra(GoblinVpnService.EXTRA_AUTO_WAVE_SELECT, true);
             }
-        } else if (isAutoMode) {
+        } else if (connectAutoMode) {
             // Instant Wi-Fi connect: pop pre-verified Wi-Fi node, else sticky/proven Wi-Fi node (with parallel check), else <1s fast race
             pendingWaveSelectUi = false;
             VpnServer preVerifiedWifi = null;
@@ -3441,7 +3671,7 @@ public class MainActivity extends Activity {
             isCellular = WhitelistPoolManager.isRunningOnCellular(this);
         } catch (Throwable ignored) {}
 
-        if (!isAutoMode && selectedServer != null && !isKnownDeadHost(selectedServer.getHost())) {
+        if (!AppAuthManager.isGuestMode(this) && !isAutoMode && selectedServer != null && !isKnownDeadHost(selectedServer.getHost())) {
             // Strictly respect manual server selection: never silently override user's chosen server
             return selectedServer;
         }
@@ -3612,7 +3842,7 @@ public class MainActivity extends Activity {
             } catch (Throwable ignored) {}
         }
 
-        if (!isAutoMode && selectedServer != null && !isKnownDeadHost(selectedServer.getHost())) {
+        if (!AppAuthManager.isGuestMode(this) && !isAutoMode && selectedServer != null && !isKnownDeadHost(selectedServer.getHost())) {
             return selectedServer;
         }
 
@@ -3741,9 +3971,14 @@ public class MainActivity extends Activity {
             }
         }
 
-        activeServerDialog = ServerSelectionDialog.show(this, dialogServers, selectedServer, isAutoMode, new ServerSelectionDialog.OnServerSelectedListener() {
+        final boolean guestActive = AppAuthManager.isGuestMode(this);
+        activeServerDialog = ServerSelectionDialog.show(this, dialogServers, guestActive ? null : selectedServer, guestActive || isAutoMode, new ServerSelectionDialog.OnServerSelectedListener() {
             @Override
             public void onServerSelected(VpnServer server) {
+                if (AppAuthManager.isGuestMode(MainActivity.this)) {
+                    onAutoSelectChosen();
+                    return;
+                }
                 hideDialogScrim();
                 isAutoMode = false;
                 selectedServer = server;
@@ -3887,13 +4122,26 @@ public class MainActivity extends Activity {
                 ? GoblinVpnService.getCurrentServer() : target;
         updateSecurityStatusPill(currentState, curActive);
 
+        final boolean isGuest = AppAuthManager.isGuestMode(this);
+        if (isGuest) {
+            isAutoMode = true;
+        }
+
         if (isAutoMode) {
             tvCardFlag.setText("⚡");
-            String country = (target != null && target.getCountry() != null) ? target.getCountry() : "Быстрый";
-            tvCardTitle.setText("Автовыбор (" + country + ")");
-            if (tvCardBadge != null) {
-                tvCardBadge.setText("АВТОВЫБОР");
-                tvCardBadge.setVisibility(View.VISIBLE);
+            if (isGuest) {
+                tvCardTitle.setText("Автовыбор");
+                if (tvCardBadge != null) {
+                    tvCardBadge.setText("ГОСТЬ");
+                    tvCardBadge.setVisibility(View.VISIBLE);
+                }
+            } else {
+                String country = (target != null && target.getCountry() != null) ? target.getCountry() : "Быстрый";
+                tvCardTitle.setText("Автовыбор (" + country + ")");
+                if (tvCardBadge != null) {
+                    tvCardBadge.setText("АВТОВЫБОР");
+                    tvCardBadge.setVisibility(View.VISIBLE);
+                }
             }
             updateBottomCardPing(target != null ? target.getPingMs() : 70);
         } else if (target != null) {
@@ -4679,6 +4927,11 @@ public class MainActivity extends Activity {
             public void run() {
                 final double dlMbps = measureDownloadMbps(gen);
                 if (gen != speedTestGeneration || isFinishing()) return;
+                if (dlMbps <= 0.0 && GoblinVpnService.isTunnelActuallyAlive(MainActivity.this)) {
+                    try {
+                        AutoSwitchEngine.getInstance(MainActivity.this).reportBrokenHttpsOnCurrentNode("SpeedTest HTTPS failure");
+                    } catch (Throwable ignored) {}
+                }
 
                 runOnUiThread(new Runnable() {
                     @Override
@@ -4694,7 +4947,8 @@ public class MainActivity extends Activity {
                             }
                         }
                         if (tvPingSubtext != null) {
-                            tvPingSubtext.setText(dlMbps > 0.0 ? "Замер завершён" : "Нет ответа");
+                            tvPingSubtext.setText(dlMbps > 0.0 ? "Замер завершён"
+                                    : (GoblinVpnService.isTunnelActuallyAlive(MainActivity.this) ? "Узел не отвечает" : "Нет ответа"));
                         }
                         if (tvTotalTraffic != null) {
                             tvTotalTraffic.setText("0.0");
@@ -4739,8 +4993,8 @@ public class MainActivity extends Activity {
     private double measureDownloadMbps(final int gen) {
         final boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(this);
         final String[] urls = vpnAlive
-                ? new String[] { SPEEDTEST_DL_CLOUDFLARE, SPEEDTEST_DL_PRIMARY }
-                : new String[] { SPEEDTEST_DL_PRIMARY, SPEEDTEST_DL_CLOUDFLARE };
+                ? new String[] { SPEEDTEST_DL_CLOUDFLARE, SPEEDTEST_DL_PRIMARY, SPEEDTEST_DL_HETZNER, SPEEDTEST_DL_OVH, SPEEDTEST_DL_ORIGIN }
+                : new String[] { SPEEDTEST_DL_PRIMARY, SPEEDTEST_DL_HETZNER, SPEEDTEST_DL_OVH, SPEEDTEST_DL_CLOUDFLARE };
 
         for (final String endpoint : urls) {
             if (gen != speedTestGeneration) return 0.0;
@@ -4859,8 +5113,8 @@ public class MainActivity extends Activity {
     private double measureUploadMbps(final int gen) {
         final boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(this);
         final String[] urls = vpnAlive
-                ? new String[] { SPEEDTEST_UL_CLOUDFLARE, SPEEDTEST_UL_PRIMARY }
-                : new String[] { SPEEDTEST_UL_PRIMARY, SPEEDTEST_UL_CLOUDFLARE };
+                ? new String[] { SPEEDTEST_UL_CLOUDFLARE, SPEEDTEST_UL_PRIMARY, SPEEDTEST_UL_ORIGIN }
+                : new String[] { SPEEDTEST_UL_PRIMARY, SPEEDTEST_UL_CLOUDFLARE, SPEEDTEST_UL_ORIGIN };
 
         final int maxPayloadBytes = 2 * 1024 * 1024; // 2 MB uncompressible buffer
         final byte[] payload = new byte[maxPayloadBytes];
@@ -4929,14 +5183,11 @@ public class MainActivity extends Activity {
                     conn = openSpeedTestConnection(endpoint, "POST");
                     conn.setDoOutput(true);
                     conn.setRequestProperty("Content-Type", "application/octet-stream");
-                    conn.setChunkedStreamingMode(chunkSize);
+                    conn.setFixedLengthStreamingMode(postTargetBytes);
                     out = conn.getOutputStream();
 
                     int offset = 0;
-                    while (gen == speedTestGeneration && offset < postTargetBytes) {
-                        if (System.nanoTime() >= deadlineNs && perRequestSent >= 65536L) {
-                            break;
-                        }
+                    while (offset < postTargetBytes) {
                         int len = Math.min(chunkSize, postTargetBytes - offset);
                         out.write(payload, offset, len);
                         offset += len;
@@ -5013,11 +5264,11 @@ public class MainActivity extends Activity {
         } else {
             conn = (HttpURLConnection) url.openConnection();
         }
-        conn.setConnectTimeout(5000);
-        conn.setReadTimeout(5000);
+        conn.setConnectTimeout(6000);
+        conn.setReadTimeout(6000);
         conn.setRequestMethod(method);
         conn.setUseCaches(false);
-        conn.setInstanceFollowRedirects(false);
+        conn.setInstanceFollowRedirects("GET".equalsIgnoreCase(method));
         conn.setRequestProperty("Accept-Encoding", "identity");
         conn.setRequestProperty("Cache-Control", "no-store");
         conn.setRequestProperty("User-Agent", "GoblinVPN-SpeedTest/" + AppUpdateManager.getAppVersionName(this));

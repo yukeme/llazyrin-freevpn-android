@@ -89,8 +89,11 @@ public class AuthGatekeeperDialog extends Dialog {
     private CheckBox cbRegMarketing;
     private TextView tvRegMarketingLabel;
     private TextView tvForgotPassword;
+    private TextView tvGuestModeLink;
     private FrameLayout btnSubmit;
     private TextView tvSubmitText;
+    private FrameLayout btnGoogleSignIn;
+    private TextView tvGoogleSignInText;
 
     private LinearLayout panelForgotPassword;
     private EditText etForgotEmail;
@@ -128,6 +131,10 @@ public class AuthGatekeeperDialog extends Dialog {
     }
 
     public static synchronized void checkAndShowIfNeeded(final MainActivity activity) {
+        checkAndShowIfNeeded(activity, false);
+    }
+
+    public static synchronized void checkAndShowIfNeeded(final MainActivity activity, final boolean forceRefresh) {
         if (activity == null || activity.isFinishing()) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && activity.isDestroyed()) return;
 
@@ -137,10 +144,23 @@ public class AuthGatekeeperDialog extends Dialog {
             return;
         }
 
+        if (AppAuthManager.isGuestMode(activity)) {
+            return;
+        }
+
         if (!AppAuthManager.isLoggedInAndVerified(activity)) {
             forceDisconnectVpn(activity);
             showDialog(activity, false);
             return;
+        }
+
+        if (!forceRefresh && AppAuthManager.isCurrentDeviceBound(activity)
+                && AppAuthManager.getVerifiedEntitlement(activity) != null) {
+            long lastSyncMs = AppAuthManager.getLastSuccessfulBundleSyncMs();
+            long nowMs = System.currentTimeMillis();
+            if (lastSyncMs > 0L && nowMs >= lastSyncMs && (nowMs - lastSyncMs) < 60_000L) {
+                return;
+            }
         }
 
         // Sync fresh entitlement & ban status in background
@@ -283,6 +303,7 @@ public class AuthGatekeeperDialog extends Dialog {
         if (AppAuthManager.isAccountBanned(activity)) {
             showBannedPanel(AppAuthManager.getBanReason(activity));
         } else {
+            AppAuthManager.prewarmAuthTransportAsync(activity);
             String pending = AppAuthManager.getPendingVerifyEmail(activity);
             if (pending != null && !pending.isEmpty()) {
                 lastEnteredEmail = pending;
@@ -340,8 +361,11 @@ public class AuthGatekeeperDialog extends Dialog {
         }
         tvRegMarketingLabel = findViewById(R.id.tvRegMarketingLabel);
         tvForgotPassword = findViewById(R.id.tvForgotPasswordLink);
+        tvGuestModeLink = findViewById(R.id.tvGuestModeLink);
         btnSubmit = findViewById(R.id.btnAuthPrimarySubmit);
         tvSubmitText = findViewById(R.id.tvAuthSubmitText);
+        btnGoogleSignIn = findViewById(R.id.btnGoogleSignIn);
+        tvGoogleSignInText = findViewById(R.id.tvGoogleSignInText);
 
         panelForgotPassword = findViewById(R.id.panelForgotPassword);
         etForgotEmail = findViewById(R.id.etForgotEmail);
@@ -547,6 +571,24 @@ public class AuthGatekeeperDialog extends Dialog {
             }
         });
 
+        if (tvGuestModeLink != null) {
+            tvGuestModeLink.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    HapticFeedbackHelper.performSoftTap(v);
+                    handleGuestModeClick();
+                }
+            });
+        }
+
+        if (btnGoogleSignIn != null) {
+            btnGoogleSignIn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    HapticFeedbackHelper.performSoftTap(v);
+                    handleGoogleSignInClick();
+                }
+            });
+        }
+
         if (btnForgotSubmit != null) {
             btnForgotSubmit.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
@@ -617,6 +659,7 @@ public class AuthGatekeeperDialog extends Dialog {
             @Override public void onClick(View v) {
                 HapticFeedbackHelper.performTick(v);
                 AppAuthManager.logout(activity);
+                AppAuthManager.prewarmAuthTransportAsync(activity);
                 showPanel(panelAuthForms);
                 setAuthTabMode(false, false);
                 setBrandAuthTitle();
@@ -683,13 +726,19 @@ public class AuthGatekeeperDialog extends Dialog {
                 layoutRegisterExtra.setAlpha(1f);
                 layoutRegisterExtra.setVisibility(View.VISIBLE);
             }
-            tvForgotPassword.setVisibility(View.GONE);
+            if (tvGuestModeLink != null) {
+                tvGuestModeLink.setVisibility(View.VISIBLE);
+            }
+            tvForgotPassword.setVisibility(View.INVISIBLE);
             tvSubmitText.setText("Создать аккаунт");
             tvAuthSubtitle.setText("Регистрация за 15 секунд • Подтвердите почту");
         } else {
             layoutRegisterExtra.animate().cancel();
             layoutRegisterExtra.setAlpha(1f);
             layoutRegisterExtra.setVisibility(View.GONE);
+            if (tvGuestModeLink != null) {
+                tvGuestModeLink.setVisibility(View.VISIBLE);
+            }
             tvForgotPassword.setVisibility(View.VISIBLE);
             tvSubmitText.setText("Войти в аккаунт");
             tvAuthSubtitle.setText("Вход в ваш аккаунт llazyrinVPN");
@@ -835,6 +884,14 @@ public class AuthGatekeeperDialog extends Dialog {
     }
 
     private void handleLoginOutcome(String email, AppAuthManager.AuthResult res) {
+        handleLoginOutcome(res, email);
+    }
+
+    private void handleLoginOutcome(AppAuthManager.AuthResult res, String email) {
+        if (res == null) {
+            showStatus("Проблема с подключением к серверу. Повторите попытку немного позднее.", false);
+            return;
+        }
         if (res.isBanned) {
             showBannedPanel(res.banReason);
             return;
@@ -843,14 +900,246 @@ public class AuthGatekeeperDialog extends Dialog {
             showVerifyPanel(email);
             return;
         }
-        if ("ERR_MAX_DEVICES_EXCEEDED".equals(res.errorCode) && res.swapToken != null && !res.swapToken.isEmpty()) {
+        if (("ERR_MAX_DEVICES_EXCEEDED".equals(res.errorCode) || "ERR_DEVICE_LIMIT".equals(res.errorCode))
+                && res.swapToken != null && !res.swapToken.isEmpty()) {
             showDeviceSwapPanel(res.swapToken, res.devices);
             return;
         }
         if (res.ok) {
             completeAuthSuccess();
         } else {
-            showStatus(res.message, false);
+            String msg = (res.message != null && !res.message.trim().isEmpty())
+                    ? res.message
+                    : "Проблема с подключением к серверу. Повторите попытку немного позднее.";
+            showStatus(msg, false);
+        }
+    }
+
+    private AppAuthManager.GoogleLoopbackServer activeLoopbackServer;
+    private boolean googleExchangeInFlight = false;
+    private String pendingOAuthState = "";
+    private String pendingPkceVerifier = "";
+    private String pendingGoogleReferral = "";
+
+    private void stopActiveLoopbackServer() {
+        if (activeLoopbackServer != null) {
+            try { activeLoopbackServer.close(); } catch (Throwable ignored) {}
+            activeLoopbackServer = null;
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        // Keep activeLoopbackServer alive while Chrome Custom Tab is foregrounded;
+        // cleanup happens when dialog finishes or starts a new sign-in.
+    }
+
+    public static synchronized void handleGoogleCallback(final MainActivity activity, final String handoff, final String error) {
+        handleGoogleCallback(activity, handoff, error, false);
+    }
+
+    public static synchronized void handleGoogleCallback(final MainActivity activity, final String handoff, final String error, final boolean localLoopbackOnly) {
+        if (activity == null || activity.isFinishing()) return;
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                if (activity.isFinishing()) return;
+                try {
+                    if (currentDialog == null || !currentDialog.isShowing()) {
+                        if (localLoopbackOnly) {
+                            return;
+                        }
+                        currentDialog = new AuthGatekeeperDialog(activity);
+                        currentDialog.show();
+                    }
+                    if (AppAuthManager.isAccountBanned(activity)) {
+                        currentDialog.showBannedPanel(AppAuthManager.getBanReason(activity));
+                        return;
+                    }
+                    if (localLoopbackOnly) {
+                        if (currentDialog.googleExchangeInFlight || currentDialog.activeLoopbackServer != null) {
+                            currentDialog.showStatus("Завершаем вход через Google...", true);
+                        }
+                        return;
+                    }
+                    currentDialog.processGoogleCallback(handoff, error);
+                } catch (Throwable t) {
+                    Log.e(TAG, "Error handling Google callback: " + t.getMessage(), t);
+                }
+            }
+        });
+    }
+
+    private void processGoogleCallback(String handoff, String error) {
+        showPanel(panelAuthForms);
+        setAuthTabMode(false, false);
+        if (error != null && !error.trim().isEmpty()) {
+            showStatus(formatGoogleCallbackError(error.trim()), false);
+            return;
+        }
+        if (handoff == null || handoff.trim().isEmpty()) {
+            showStatus("Не получен токен входа через Google. Повторите попытку.", false);
+            return;
+        }
+        if (btnGoogleSignIn != null) btnGoogleSignIn.setEnabled(false);
+        if (tvGoogleSignInText != null) tvGoogleSignInText.setText("Завершение входа...");
+        showStatus("Завершаем вход через Google...", true);
+        String deviceModel = Build.MANUFACTURER + " " + Build.MODEL;
+        AppAuthManager.exchangeGoogleHandoff(activity, handoff.trim(), deviceModel, new AppAuthManager.AuthCallback() {
+            @Override
+            public void onResult(AppAuthManager.AuthResult res) {
+                if (btnGoogleSignIn != null) btnGoogleSignIn.setEnabled(true);
+                if (tvGoogleSignInText != null) tvGoogleSignInText.setText("Войти через Google");
+                handleLoginOutcome(res, "");
+            }
+        });
+    }
+
+    private static String formatGoogleCallbackError(String error) {
+        if ("access_denied".equalsIgnoreCase(error) || "cancelled".equalsIgnoreCase(error)) {
+            return "Вход через Google отменён.";
+        }
+        if ("ERR_GOOGLE_NOT_CONFIGURED".equalsIgnoreCase(error)) {
+            return "Вход через Google временно недоступен.";
+        }
+        if ("ERR_ACCOUNT_BANNED".equalsIgnoreCase(error)) {
+            return "Аккаунт заблокирован администратором.";
+        }
+        if (error.startsWith("ERR_")) {
+            return "Не удалось выполнить вход через Google. Повторите попытку немного позднее.";
+        }
+        return error;
+    }
+
+    private void handleGoogleSignInClick() {
+        String ref = "";
+        if (isRegisterMode && etReferralCode != null && etReferralCode.getText() != null) {
+            ref = etReferralCode.getText().toString().trim();
+            if (!ref.isEmpty() && AppAuthManager.isOwnReferralCode(activity, ref)) {
+                String msg = "Нельзя активировать собственный реферальный код";
+                showStatus(msg, false);
+                Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show();
+                return;
+            }
+        }
+        stopActiveLoopbackServer();
+        googleExchangeInFlight = false;
+        pendingOAuthState = "";
+        pendingPkceVerifier = "";
+        pendingGoogleReferral = ref;
+
+        final String pkceVerifier;
+        final String pkceChallenge;
+        final String loopbackRedirectUri;
+        try {
+            pkceVerifier = AppAuthManager.generatePkceVerifier();
+            pkceChallenge = AppAuthManager.computePkceChallengeS256(pkceVerifier);
+            activeLoopbackServer = new AppAuthManager.GoogleLoopbackServer(new AppAuthManager.GoogleLoopbackCallback() {
+                @Override
+                public void onResult(String state, String code, String error) {
+                    onGoogleLoopbackCompleted(state, code, error);
+                }
+            });
+            loopbackRedirectUri = activeLoopbackServer.getRedirectUri();
+            pendingPkceVerifier = pkceVerifier;
+        } catch (Throwable t) {
+            stopActiveLoopbackServer();
+            showStatus("Не удалось подготовить безопасный вход через Google", false);
+            return;
+        }
+
+        if (btnGoogleSignIn != null) btnGoogleSignIn.setEnabled(false);
+        if (tvGoogleSignInText != null) tvGoogleSignInText.setText("Подключение к Google...");
+        tvAuthStatus.setVisibility(View.GONE);
+        final String deviceModel = Build.MANUFACTURER + " " + Build.MODEL;
+        AppAuthManager.startGoogleAuth(activity, deviceModel, ref, loopbackRedirectUri, pkceChallenge, new AppAuthManager.AuthCallback() {
+            @Override
+            public void onResult(AppAuthManager.AuthResult res) {
+                if (btnGoogleSignIn != null) btnGoogleSignIn.setEnabled(true);
+                if (tvGoogleSignInText != null) tvGoogleSignInText.setText("Войти через Google");
+                if (res == null) {
+                    stopActiveLoopbackServer();
+                    showStatus("Проблема со входом — не удалось связаться с сервером. Повторите попытку немного позднее.", false);
+                    return;
+                }
+                if (res.isBanned) {
+                    stopActiveLoopbackServer();
+                    showBannedPanel(res.banReason);
+                    return;
+                }
+                if (res.ok && res.authUrl != null && !res.authUrl.trim().isEmpty()) {
+                    pendingOAuthState = res.oauthState != null ? res.oauthState : "";
+                    if (!activity.launchCustomTabUrl(res.authUrl.trim())) {
+                        stopActiveLoopbackServer();
+                        showStatus("Не удалось открыть браузер для входа через Google", false);
+                    }
+                } else {
+                    stopActiveLoopbackServer();
+                    String msg = (res.message != null && !res.message.trim().isEmpty())
+                            ? res.message
+                            : "Вход через Google временно недоступен";
+                    showStatus(msg, false);
+                }
+            }
+        });
+    }
+
+    private void onGoogleLoopbackCompleted(String state, String code, String error) {
+        stopActiveLoopbackServer();
+        if (error != null && !error.trim().isEmpty()) {
+            googleExchangeInFlight = false;
+            if (!"timeout".equalsIgnoreCase(error.trim())) {
+                showStatus(formatGoogleCallbackError(error.trim()), false);
+            }
+            return;
+        }
+        if (code == null || code.trim().isEmpty() || state == null || state.trim().isEmpty()) {
+            googleExchangeInFlight = false;
+            showStatus("Не получен код авторизации Google. Повторите попытку.", false);
+            return;
+        }
+        if (pendingOAuthState != null && !pendingOAuthState.isEmpty() && !pendingOAuthState.equals(state.trim())) {
+            googleExchangeInFlight = false;
+            showStatus("Ошибка проверки состояния входа Google. Повторите попытку.", false);
+            return;
+        }
+        googleExchangeInFlight = true;
+        if (btnGoogleSignIn != null) btnGoogleSignIn.setEnabled(false);
+        if (tvGoogleSignInText != null) tvGoogleSignInText.setText("Завершение входа...");
+        showStatus("Завершаем вход через Google...", true);
+        String deviceModel = Build.MANUFACTURER + " " + Build.MODEL;
+        AppAuthManager.exchangeGoogleCode(activity, state.trim(), code.trim(), pendingPkceVerifier, deviceModel, pendingGoogleReferral,
+                new AppAuthManager.AuthCallback() {
+                    @Override
+                    public void onResult(AppAuthManager.AuthResult res) {
+                        googleExchangeInFlight = false;
+                        if (btnGoogleSignIn != null) btnGoogleSignIn.setEnabled(true);
+                        if (tvGoogleSignInText != null) tvGoogleSignInText.setText("Войти через Google");
+                        handleLoginOutcome(res, "");
+                    }
+                });
+    }
+
+    private void handleGuestModeClick() {
+        stopActiveLoopbackServer();
+        if (AppAuthManager.isAccountBanned(activity)) {
+            showBannedPanel(AppAuthManager.getBanReason(activity));
+            return;
+        }
+        if (!AppAuthManager.enterGuestMode(activity)) {
+            showStatus("Не удалось активировать гостевой режим", false);
+            return;
+        }
+        try {
+            if (resendTimer != null) resendTimer.cancel();
+            if (tabColorAnimator != null) tabColorAnimator.cancel();
+            dismiss();
+            currentDialog = null;
+            Toast.makeText(activity, "Гостевой режим активирован", Toast.LENGTH_SHORT).show();
+            activity.onGuestModeEntered();
+        } catch (Throwable t) {
+            Log.e(TAG, "Error entering guest mode: " + t.getMessage(), t);
         }
     }
 
@@ -1073,6 +1362,7 @@ public class AuthGatekeeperDialog extends Dialog {
     }
 
     private void completeAuthSuccess() {
+        stopActiveLoopbackServer();
         try {
             if (resendTimer != null) resendTimer.cancel();
             if (tabColorAnimator != null) tabColorAnimator.cancel();

@@ -1845,7 +1845,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (isFinishing() || cabinetHandoffInFlight || cabinetAutoConnectInFlight) return;
-        boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(this);
+        boolean vpnAlive = GoblinVpnService.isTunnelConnectedAndAlive(this);
         if (!vpnAlive && AppAuthManager.getEphemeralProxyPort() > 0) {
             continueCabinetHandoffAndOpen();
             return;
@@ -1864,7 +1864,7 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "Подключаем VPN для быстрого входа в кабинет…", Toast.LENGTH_SHORT).show();
                 AppLogger.i("MainActivity", "Silent Auto-VPN initiated for Personal Cabinet");
                 startVpnService();
-                if (GoblinVpnService.isTunnelActuallyAlive(this) && pendingOpenCabinetAfterVpn) {
+                if (GoblinVpnService.isTunnelConnectedAndAlive(this) && pendingOpenCabinetAfterVpn) {
                     completeSilentVpnCabinetOpen();
                     return;
                 }
@@ -1909,7 +1909,7 @@ public class MainActivity extends Activity {
                     candidateUrl = "https://llazyrin.online/cabinet";
                 }
                 final String targetUrl = candidateUrl;
-                boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(MainActivity.this);
+                boolean vpnAlive = GoblinVpnService.isTunnelConnectedAndAlive(MainActivity.this);
                 if (!ok && !vpnAlive) {
                     Toast.makeText(
                             MainActivity.this,

@@ -1846,6 +1846,10 @@ public class MainActivity extends Activity {
         }
         if (isFinishing() || cabinetHandoffInFlight || cabinetAutoConnectInFlight) return;
         boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(this);
+        if (!vpnAlive && AppAuthManager.getEphemeralProxyPort() > 0) {
+            continueCabinetHandoffAndOpen();
+            return;
+        }
         if (!vpnAlive) {
             Intent prep = null;
             try {
@@ -1868,7 +1872,7 @@ public class MainActivity extends Activity {
                     @Override
                     public void run() {
                         if (pendingOpenCabinetAfterVpn) {
-                            AppLogger.w("MainActivity", "Silent Auto-VPN timed out after 12s; proceeding with handoff");
+                            AppLogger.w("MainActivity", "Silent Auto-VPN timed out after 7s; proceeding with handoff");
                             pendingOpenCabinetAfterVpn = false;
                             cabinetAutoConnectInFlight = false;
                             pendingCabinetAutoTimeout = null;
@@ -1878,7 +1882,7 @@ public class MainActivity extends Activity {
                         }
                     }
                 };
-                vipTickerHandler.postDelayed(pendingCabinetAutoTimeout, 12000L);
+                vipTickerHandler.postDelayed(pendingCabinetAutoTimeout, 7000L);
                 return;
             }
         }
@@ -2263,20 +2267,33 @@ public class MainActivity extends Activity {
                 && lastSyncMs > 0L
                 && nowMs >= lastSyncMs
                 && (nowMs - lastSyncMs) < 30_000L;
-        if (!hasFreshBundle) {
-            AppAuthManager.syncEntitlement(this, new AppAuthManager.AuthCallback() {
-                @Override
-                public void onResult(AppAuthManager.AuthResult res) {
-                    if (isFinishing()) return;
-                    updateSettingsTabValues();
-                    updateUi();
+        if (hasFreshBundle) {
+            if (!launchAdTriggeredThisSession
+                    && AppAuthManager.isLoggedInAndVerified(this)
+                    && !AppAuthManager.isAccountBanned(this)
+                    && !AppAuthManager.isPremiumActive(this)) {
+                launchAdTriggeredThisSession = true;
+                AdManager.getInstance().showAppLaunchAdIfNeeded(this, null);
+            }
+            return;
+        }
+        AppAuthManager.syncEntitlement(this, new AppAuthManager.AuthCallback() {
+            @Override
+            public void onResult(AppAuthManager.AuthResult res) {
+                if (isFinishing()) return;
+                updateSettingsTabValues();
+                updateUi();
+                if (res != null
+                        && res.ok
+                        && !launchAdTriggeredThisSession
+                        && AppAuthManager.isLoggedInAndVerified(MainActivity.this)
+                        && !AppAuthManager.isAccountBanned(MainActivity.this)
+                        && !AppAuthManager.isPremiumActive(MainActivity.this)) {
+                    launchAdTriggeredThisSession = true;
+                    AdManager.getInstance().showAppLaunchAdIfNeeded(MainActivity.this, null);
                 }
-            });
-        }
-        if (!launchAdTriggeredThisSession && AppAuthManager.isLoggedInAndVerified(this) && !AppAuthManager.isAccountBanned(this)) {
-            launchAdTriggeredThisSession = true;
-            AdManager.getInstance().showAppLaunchAdIfNeeded(this, null);
-        }
+            }
+        });
     }
 
     public void onAccountEntitlementRefreshed() {
@@ -2425,8 +2442,12 @@ public class MainActivity extends Activity {
                                 tvPromoStatus.setBackgroundColor(Color.parseColor("#26EF4444"));
                                 tvPromoStatus.setTextColor(Color.parseColor("#FCA5A5"));
                                 tvPromoStatus.setVisibility(View.VISIBLE);
+                                updateSettingsTabValues();
+                                updateUi();
                             } else {
                                 Toast.makeText(MainActivity.this, res.message, Toast.LENGTH_LONG).show();
+                                updateSettingsTabValues();
+                                updateUi();
                             }
                         }
                     });

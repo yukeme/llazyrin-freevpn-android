@@ -78,6 +78,7 @@ import libv2ray.CoreController;
 import libv2ray.Libv2ray;
 import ru.llazyrin.goblinvpn.model.VpnServer;
 import ru.llazyrin.goblinvpn.net.AppUpdateManager;
+import ru.llazyrin.goblinvpn.net.AutoSwitchEngine;
 import ru.llazyrin.goblinvpn.net.CommunityPoolManager;
 import ru.llazyrin.goblinvpn.net.LocalHttpProxyBridge;
 import ru.llazyrin.goblinvpn.net.ServerPinger;
@@ -1784,7 +1785,7 @@ public class AppAuthManager {
     public static void prewarmAuthTransportAsync(final Context ctx) {
         if (ctx == null) return;
         final Context appCtx = ctx.getApplicationContext();
-        if (GoblinVpnService.isTunnelActuallyAlive(appCtx) || hasWarmSession()) {
+        if (GoblinVpnService.isTunnelConnectedAndAlive(appCtx) || hasWarmSession()) {
             return;
         }
         if (!prewarmInFlight.compareAndSet(false, true)) {
@@ -1794,7 +1795,7 @@ public class AppAuthManager {
             @Override
             public void run() {
                 try {
-                    if (GoblinVpnService.isTunnelActuallyAlive(appCtx) || hasWarmSession()) {
+                    if (GoblinVpnService.isTunnelConnectedAndAlive(appCtx) || hasWarmSession()) {
                         return;
                     }
                     boolean directOk = probeDirectOriginsReachable(appCtx);
@@ -1803,7 +1804,7 @@ public class AppAuthManager {
                         return;
                     }
                     directOriginsBlockedUntilMs = SystemClock.elapsedRealtime() + DIRECT_BLOCKED_TTL_MS;
-                    if (GoblinVpnService.isTunnelActuallyAlive(appCtx) || hasWarmSession()) {
+                    if (GoblinVpnService.isTunnelConnectedAndAlive(appCtx) || hasWarmSession()) {
                         return;
                     }
                     ensureXrayCoreEnvReady(appCtx);
@@ -1878,14 +1879,14 @@ public class AppAuthManager {
     private static void warmEphemeralSessionWithNodes(Context ctx, List<VpnServer> ordered, boolean allowWhileVpnAlive) {
         if (ordered == null || ordered.isEmpty()) return;
         synchronized (AUTH_XRAY_LOCK) {
-            if ((!allowWhileVpnAlive && GoblinVpnService.isTunnelActuallyAlive(ctx)) || hasWarmSession()) {
+            if ((!allowWhileVpnAlive && GoblinVpnService.isTunnelConnectedAndAlive(ctx)) || hasWarmSession()) {
                 return;
             }
             ensureXrayCoreEnvReady(ctx);
             SecureRandom rng = new SecureRandom();
             int maxTries = Math.min(5, ordered.size());
             for (int i = 0; i < maxTries; i++) {
-                if (!allowWhileVpnAlive && GoblinVpnService.isTunnelActuallyAlive(ctx)) {
+                if (!allowWhileVpnAlive && GoblinVpnService.isTunnelConnectedAndAlive(ctx)) {
                     return;
                 }
                 VpnServer node = ordered.get(i);
@@ -1987,7 +1988,7 @@ public class AppAuthManager {
                                           final JSONObject body, final String bearer,
                                           int directConnectTimeoutMs, int directReadTimeoutMs,
                                           boolean shortTimeout) throws Exception {
-        boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(ctx);
+        boolean vpnAlive = GoblinVpnService.isTunnelConnectedAndAlive(ctx);
         Exception lastErr = null;
         JSONObject lastServerErrorJson = null;
 
@@ -2019,6 +2020,8 @@ public class AppAuthManager {
                 }
             }
 
+            boolean anyDirectIoFail = false;
+            boolean anyDirectHttpResponse = false;
             for (int i = 0; i < API_ORIGINS.length; i++) {
                 String origin = API_ORIGINS[i];
                 int connMs = (i == 0) ? directConnectTimeoutMs : (shortTimeout ? 1800 : 2000);
@@ -2026,6 +2029,7 @@ public class AppAuthManager {
                 try {
                     JSONObject res = executeRequestJson(ctx, origin, method, path, body, bearer,
                             null, null, connMs, readMs);
+                    anyDirectHttpResponse = true;
                     int code = res.optInt("_http", 500);
                     if (code < 500) {
                         lastApiCallUsedEphemeral = false;
@@ -2034,8 +2038,12 @@ public class AppAuthManager {
                     }
                     lastServerErrorJson = res;
                 } catch (IOException directErr) {
+                    anyDirectIoFail = true;
                     lastErr = directErr;
                 }
+            }
+            if (anyDirectIoFail && !anyDirectHttpResponse && lastServerErrorJson == null) {
+                directOriginsBlockedUntilMs = SystemClock.elapsedRealtime() + DIRECT_BLOCKED_TTL_MS;
             }
 
             // Active VPN node itself may be tearing down TLS:443 to llazyrin.online: fall back to verified ephemeral Xray
@@ -2227,23 +2235,56 @@ public class AppAuthManager {
         }
     }
 
-    private static void addUsableAuthCandidates(Map<String, VpnServer> dedup, List<VpnServer> src,
-                                                int maxFromSource, int totalCap) {
-        if (src == null || src.isEmpty() || dedup.size() >= totalCap) {
+    private static boolean isLikelyRussianNode(VpnServer s) {
+        if (s == null) return false;
+        String meta = ((s.getCountry() != null ? s.getCountry() : "") + " "
+                + (s.getRemark() != null ? s.getRemark() : "")).toLowerCase(Locale.ROOT);
+        if (meta.contains("🇷🇺")
+                || meta.contains("россия")
+                || meta.contains("russia")
+                || meta.contains("moscow")
+                || meta.contains("москва")
+                || meta.contains("ru #")
+                || meta.contains("ru-")
+                || meta.contains("[ru]")
+                || meta.contains("(ru)")) {
+            return true;
+        }
+        String host = s.getHost() != null ? s.getHost().trim().toLowerCase(Locale.ROOT) : "";
+        String[] ruPrefixes = new String[] {
+                "188.225.", "95.163.", "87.242.", "185.86.", "37.143.", "79.174.",
+                "178.248.", "178.250.", "46.243.", "95.129.", "31.129.", "194.87.", "217.150."
+        };
+        for (int i = 0; i < ruPrefixes.length; i++) {
+            if (host.startsWith(ruPrefixes[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void addPartitionedAuthCandidates(Map<String, VpnServer> foreignMap,
+                                                     Map<String, VpnServer> ruRelayMap,
+                                                     List<VpnServer> src,
+                                                     int totalPoolCap) {
+        if (src == null || src.isEmpty()) {
             return;
         }
-        int added = 0;
         for (VpnServer s : src) {
-            if (dedup.size() >= totalCap || added >= maxFromSource) {
+            if ((foreignMap.size() + ruRelayMap.size()) >= totalPoolCap) {
                 break;
             }
             if (!isAuthProxyCandidateUsable(s)) {
                 continue;
             }
             String key = s.getServerKey();
-            if (key != null && !dedup.containsKey(key)) {
-                dedup.put(key, s);
-                added++;
+            if (key == null || foreignMap.containsKey(key) || ruRelayMap.containsKey(key)) {
+                continue;
+            }
+            if (isLikelyRussianNode(s)) {
+                ruRelayMap.put(key, s);
+            } else {
+                foreignMap.put(key, s);
             }
         }
     }
@@ -2258,8 +2299,10 @@ public class AppAuthManager {
     }
 
     private static List<VpnServer> collectAuthProxyCandidatesInternal(Context ctx) {
-        final int totalCap = 32;
-        Map<String, VpnServer> dedup = new LinkedHashMap<String, VpnServer>();
+        final int totalCap = 40;
+        final int collectPoolCap = 96;
+        Map<String, VpnServer> foreignMap = new LinkedHashMap<String, VpnServer>();
+        Map<String, VpnServer> ruRelayMap = new LinkedHashMap<String, VpnServer>();
         boolean cellular = false;
         try {
             cellular = WhitelistPoolManager.isRunningOnCellular(ctx);
@@ -2268,26 +2311,39 @@ public class AppAuthManager {
         try {
             MobileProvenConfigStorage proven = MobileProvenConfigStorage.getInstance(ctx);
             List<VpnServer> provenList = cellular ? proven.getProvenMobileServers(false) : proven.getProvenWifiServers();
-            addUsableAuthCandidates(dedup, provenList, 8, totalCap);
+            addPartitionedAuthCandidates(foreignMap, ruRelayMap, provenList, collectPoolCap);
         } catch (Throwable ignored) {}
 
-        if (!cellular) {
-            try {
-                addUsableAuthCandidates(dedup, CommunityPoolManager.getInstance(ctx).getTopCommunityServers(), 10, totalCap);
-            } catch (Throwable ignored) {}
-            try {
-                addUsableAuthCandidates(dedup, WhitelistPoolManager.getInstance(ctx).getMobileBypassServerPool(ctx), 10, totalCap);
-            } catch (Throwable ignored) {}
-        } else {
-            try {
-                addUsableAuthCandidates(dedup, WhitelistPoolManager.getInstance(ctx).getMobileBypassServerPool(ctx), 10, totalCap);
-            } catch (Throwable ignored) {}
-            try {
-                addUsableAuthCandidates(dedup, CommunityPoolManager.getInstance(ctx).getTopCommunityServers(), 10, totalCap);
-            } catch (Throwable ignored) {}
-        }
+        try {
+            addPartitionedAuthCandidates(foreignMap, ruRelayMap,
+                    AutoSwitchEngine.getInstance(ctx).getCandidateServersSnapshot(), collectPoolCap);
+        } catch (Throwable ignored) {}
 
-        if (dedup.size() < 8) {
+        try {
+            List<String> vaultSeeds = GoblinSecurityVault.getBuiltinEmergencySeeds();
+            if (vaultSeeds != null && !vaultSeeds.isEmpty()) {
+                List<VpnServer> seedServers = new ArrayList<VpnServer>(vaultSeeds.size());
+                for (String uri : vaultSeeds) {
+                    VpnServer vs = VpnSubscriptionClient.parseVlessLine(uri);
+                    if (vs != null) {
+                        seedServers.add(vs);
+                    }
+                }
+                addPartitionedAuthCandidates(foreignMap, ruRelayMap, seedServers, collectPoolCap);
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            addPartitionedAuthCandidates(foreignMap, ruRelayMap,
+                    CommunityPoolManager.getInstance(ctx).getTopCommunityServers(), collectPoolCap);
+        } catch (Throwable ignored) {}
+
+        try {
+            addPartitionedAuthCandidates(foreignMap, ruRelayMap,
+                    WhitelistPoolManager.getInstance(ctx).getMobileBypassServerPool(ctx), collectPoolCap);
+        } catch (Throwable ignored) {}
+
+        if ((foreignMap.size() + ruRelayMap.size()) < 10) {
             try (InputStream is = ctx.getApplicationContext().getAssets().open(WhitelistPoolManager.MOBILE_CONFIGS_CACHE_FILE)) {
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
                 byte[] buf = new byte[4096];
@@ -2296,19 +2352,53 @@ public class AppAuthManager {
                     bos.write(buf, 0, n);
                 }
                 List<VpnServer> bundled = VpnSubscriptionClient.parseSubscriptionContent(bos.toString("UTF-8"));
-                addUsableAuthCandidates(dedup, bundled, totalCap, totalCap);
+                addPartitionedAuthCandidates(foreignMap, ruRelayMap, bundled, collectPoolCap);
             } catch (Throwable ignored) {}
         }
 
-        if (dedup.size() < 4) {
+        if ((foreignMap.size() + ruRelayMap.size()) < 6) {
             try {
                 String rawSub = VpnSubscriptionClient.downloadSubscription(VpnSubscriptionClient.PRIMARY_SUB_URL, 2500);
                 List<VpnServer> subServers = VpnSubscriptionClient.parseSubscriptionContent(rawSub);
-                addUsableAuthCandidates(dedup, subServers, totalCap, totalCap);
+                addPartitionedAuthCandidates(foreignMap, ruRelayMap, subServers, collectPoolCap);
             } catch (Throwable ignored) {}
         }
 
-        return new ArrayList<VpnServer>(dedup.values());
+        List<VpnServer> out = new ArrayList<VpnServer>(totalCap);
+        List<VpnServer> foreignList = new ArrayList<VpnServer>(foreignMap.values());
+        List<VpnServer> ruList = new ArrayList<VpnServer>(ruRelayMap.values());
+
+        if (!cellular) {
+            for (int i = 0; i < foreignList.size() && i < 32 && out.size() < totalCap; i++) {
+                out.add(foreignList.get(i));
+            }
+            for (int i = 0; i < ruList.size() && out.size() < totalCap; i++) {
+                out.add(ruList.get(i));
+            }
+            for (int i = 32; i < foreignList.size() && out.size() < totalCap; i++) {
+                out.add(foreignList.get(i));
+            }
+        } else {
+            int ruHead = Math.min(8, ruList.size());
+            int fgHead = Math.min(8, foreignList.size());
+            int maxHead = Math.max(ruHead, fgHead);
+            for (int i = 0; i < maxHead && out.size() < totalCap; i++) {
+                if (i < ruHead && out.size() < totalCap) {
+                    out.add(ruList.get(i));
+                }
+                if (i < fgHead && out.size() < totalCap) {
+                    out.add(foreignList.get(i));
+                }
+            }
+            for (int i = ruHead; i < ruList.size() && out.size() < totalCap; i++) {
+                out.add(ruList.get(i));
+            }
+            for (int i = fgHead; i < foreignList.size() && out.size() < totalCap; i++) {
+                out.add(foreignList.get(i));
+            }
+        }
+
+        return out;
     }
 
     private static final class ProbeNodeResult {
@@ -2321,39 +2411,25 @@ public class AppAuthManager {
         }
     }
 
-    private static List<VpnServer> pickFastAuthProxyNodes(List<VpnServer> pool) {
-        List<VpnServer> workPool = new ArrayList<VpnServer>();
-        Set<String> seenKeys = new HashSet<String>();
-        VpnServer preferred = lastWorkingAuthNode;
-        if (isAuthProxyCandidateUsable(preferred) && seenKeys.add(preferred.getServerKey())) {
-            workPool.add(preferred);
-        }
-        if (pool != null) {
-            for (VpnServer s : pool) {
-                if (isAuthProxyCandidateUsable(s) && seenKeys.add(s.getServerKey())) {
-                    workPool.add(s);
-                }
-            }
-        }
-        if (workPool.isEmpty()) return Collections.emptyList();
-
-        final int probeCount = Math.min(12, workPool.size());
-        final List<ProbeNodeResult> readyNodes = Collections.synchronizedList(new ArrayList<ProbeNodeResult>());
-        final List<VpnServer> tcpAliveNodes = Collections.synchronizedList(new ArrayList<VpnServer>());
+    private static void runCloudflareProbeBatch(List<VpnServer> batch,
+                                              final List<ProbeNodeResult> readyNodes,
+                                              final List<VpnServer> tcpAliveNodes) {
+        if (batch == null || batch.isEmpty()) return;
+        final int probeCount = batch.size();
         final AtomicBoolean stopSignal = new AtomicBoolean(false);
         final CountDownLatch firstLatch = new CountDownLatch(1);
         final AtomicInteger remaining = new AtomicInteger(probeCount);
         final Object waitLock = new Object();
-        ExecutorService probeExec = Executors.newFixedThreadPool(Math.min(probeCount, 12));
+        ExecutorService probeExec = Executors.newFixedThreadPool(Math.min(probeCount, 16));
 
         for (int i = 0; i < probeCount; i++) {
-            final VpnServer cand = workPool.get(i);
+            final VpnServer cand = batch.get(i);
             probeExec.execute(new Runnable() {
                 @Override
                 public void run() {
                     try {
                         if (stopSignal.get()) return;
-                        int rtt = ServerPinger.measureRealProxyDelay(cand, 2400, stopSignal);
+                        int rtt = ServerPinger.measureCloudflareProxyDelay(cand, 2600, stopSignal);
                         if (rtt > 0) {
                             readyNodes.add(new ProbeNodeResult(cand, rtt));
                             firstLatch.countDown();
@@ -2385,7 +2461,7 @@ public class AppAuthManager {
         }
 
         final long startMs = SystemClock.elapsedRealtime();
-        final long totalCapMs = 2800L;
+        final long totalCapMs = 3000L;
         try {
             if (firstLatch.await(totalCapMs, TimeUnit.MILLISECONDS) && !readyNodes.isEmpty()) {
                 long graceDeadlineMs = Math.min(startMs + totalCapMs, SystemClock.elapsedRealtime() + 250L);
@@ -2402,6 +2478,33 @@ public class AppAuthManager {
         } finally {
             stopSignal.set(true);
             probeExec.shutdownNow();
+        }
+    }
+
+    private static List<VpnServer> pickFastAuthProxyNodes(List<VpnServer> pool) {
+        List<VpnServer> workPool = new ArrayList<VpnServer>();
+        Set<String> seenKeys = new HashSet<String>();
+        VpnServer preferred = lastWorkingAuthNode;
+        if (isAuthProxyCandidateUsable(preferred) && seenKeys.add(preferred.getServerKey())) {
+            workPool.add(preferred);
+        }
+        if (pool != null) {
+            for (VpnServer s : pool) {
+                if (isAuthProxyCandidateUsable(s) && seenKeys.add(s.getServerKey())) {
+                    workPool.add(s);
+                }
+            }
+        }
+        if (workPool.isEmpty()) return Collections.emptyList();
+
+        final List<ProbeNodeResult> readyNodes = Collections.synchronizedList(new ArrayList<ProbeNodeResult>());
+        final List<VpnServer> tcpAliveNodes = Collections.synchronizedList(new ArrayList<VpnServer>());
+
+        int batch1End = Math.min(16, workPool.size());
+        runCloudflareProbeBatch(workPool.subList(0, batch1End), readyNodes, tcpAliveNodes);
+        if (readyNodes.isEmpty() && workPool.size() > batch1End) {
+            int batch2End = Math.min(32, workPool.size());
+            runCloudflareProbeBatch(workPool.subList(batch1End, batch2End), readyNodes, tcpAliveNodes);
         }
 
         List<ProbeNodeResult> sortedReady;
@@ -2422,10 +2525,17 @@ public class AppAuthManager {
                 out.add(r.node);
             }
         }
-        synchronized (tcpAliveNodes) {
-            for (VpnServer s : tcpAliveNodes) {
-                if (s != null && outKeys.add(s.getServerKey())) {
-                    out.add(s);
+        if (out.isEmpty()) {
+            synchronized (tcpAliveNodes) {
+                for (VpnServer s : tcpAliveNodes) {
+                    if (s != null && !isLikelyRussianNode(s) && outKeys.add(s.getServerKey())) {
+                        out.add(s);
+                    }
+                }
+                for (VpnServer s : tcpAliveNodes) {
+                    if (s != null && isLikelyRussianNode(s) && outKeys.add(s.getServerKey())) {
+                        out.add(s);
+                    }
                 }
             }
         }
@@ -2479,7 +2589,7 @@ public class AppAuthManager {
                                                             Future<List<VpnServer>> prePickedFuture,
                                                             boolean forceBypassActiveVpn) throws Exception {
         synchronized (AUTH_XRAY_LOCK) {
-            if (!forceBypassActiveVpn && GoblinVpnService.isTunnelActuallyAlive(ctx)) {
+            if (!forceBypassActiveVpn && GoblinVpnService.isTunnelConnectedAndAlive(ctx)) {
                 GoblinVpnService.installLocalProxyAuthenticator();
                 java.net.Proxy activeProxy = new java.net.Proxy(
                         java.net.Proxy.Type.HTTP,
@@ -2526,7 +2636,7 @@ public class AppAuthManager {
             List<VpnServer> ordered = null;
             if (prePickedFuture != null) {
                 try {
-                    ordered = prePickedFuture.get(2900L, TimeUnit.MILLISECONDS);
+                    ordered = prePickedFuture.get(3400L, TimeUnit.MILLISECONDS);
                 } catch (Throwable ignored) {}
             }
             if (ordered == null || ordered.isEmpty()) {

@@ -38,6 +38,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import ru.llazyrin.goblinvpn.MainActivity;
 import ru.llazyrin.goblinvpn.model.NetworkPreferences;
@@ -50,6 +51,7 @@ import ru.llazyrin.goblinvpn.nodes.routing.OnlineCalibrationLayer;
 import ru.llazyrin.goblinvpn.nodes.routing.PredictiveRoutingNode;
 import ru.llazyrin.goblinvpn.nodes.routing.QualitySnapshot;
 import ru.llazyrin.goblinvpn.nodes.routing.SwitchExecutor;
+import ru.llazyrin.goblinvpn.security.AppAuthManager;
 import ru.llazyrin.goblinvpn.security.EmergencyConfigStorage;
 import ru.llazyrin.goblinvpn.security.GoblinSecurityVault;
 import ru.llazyrin.goblinvpn.security.MobileProvenConfigStorage;
@@ -99,6 +101,10 @@ public class AutoSwitchEngine {
     public static final int CELLULAR_PRIMARY_WAVE_LIMIT = 32; // 4 waves of 8 servers = 32 candidates
     private static final int MAX_WAVE_SWEEPS_PER_CYCLE = 1;
     private static final int MAX_EMERGENCY_SWEEP_RETRIES = 2;
+    private static final int MAX_PERSISTENT_RETRY_ROUNDS = 10;
+    private static final long[] PERSISTENT_RETRY_BACKOFF_MS = new long[] {
+            5_000L, 15_000L, 30_000L, 60_000L, 120_000L
+    };
     private static final long COMMUNITY_REPORT_COOLDOWN_MS = 1_800_000L; // 30 minutes per server
 
     public enum NetworkProfile {
@@ -126,7 +132,10 @@ public class AutoSwitchEngine {
     private final Object retryScheduleLock = new Object();
     private volatile Runnable pendingRetryRunnable = null;
     private final java.util.concurrent.atomic.AtomicInteger connectRetryRound = new java.util.concurrent.atomic.AtomicInteger(0);
-    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, new ThreadFactory() {
+    private final AtomicInteger cellularWaveCursor = new AtomicInteger(0);
+    private volatile boolean pausedRetryWaitingForConditions = false;
+    private volatile boolean pausedRetryIsCellular = false;
+    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(4, new ThreadFactory() {
         private int count = 0;
         @Override
         public Thread newThread(Runnable r) {
@@ -158,6 +167,10 @@ public class AutoSwitchEngine {
     private final AtomicBoolean isWifiHandoverPending = new AtomicBoolean(false);
 
     private final List<VpnServer> candidateServers = new CopyOnWriteArrayList<>();
+
+    public List<VpnServer> getCandidateServersSnapshot() {
+        return new ArrayList<VpnServer>(candidateServers);
+    }
     private final List<VpnServer> standbyPool = new CopyOnWriteArrayList<>();
     private final List<VpnServer> verifiedCellularQueue = new CopyOnWriteArrayList<>();
     private final ConcurrentLinkedQueue<VpnServer> verifiedWifiQueue = new ConcurrentLinkedQueue<>();
@@ -214,6 +227,7 @@ public class AutoSwitchEngine {
     private final AtomicBoolean isBenchmarking = new AtomicBoolean(false);
     private final AtomicBoolean isEmergencySweeping = new AtomicBoolean(false);
     private final AtomicBoolean isWakeChecking = new AtomicBoolean(false);
+    private final AtomicBoolean isKeepAliveInFlight = new AtomicBoolean(false);
     private volatile long lastWakeCheckMs = 0L;
 
     private long lastSwitchTimestampMs = 0;
@@ -473,6 +487,7 @@ public class AutoSwitchEngine {
     public synchronized void notifyHandshakeSucceeded(VpnServer server) {
         cancelPendingConnectRetry();
         connectRetryRound.set(0);
+        cellularWaveCursor.set(0);
         initialFailoverAttempts.set(0);
         waveSweepsInConnectCycle.set(0);
         emergencySweepRetries.set(0);
@@ -502,6 +517,7 @@ public class AutoSwitchEngine {
     }
 
     private void cancelPendingConnectRetry() {
+        pausedRetryWaitingForConditions = false;
         synchronized (retryScheduleLock) {
             if (pendingRetryRunnable != null) {
                 retryHandler.removeCallbacks(pendingRetryRunnable);
@@ -516,9 +532,65 @@ public class AutoSwitchEngine {
         }
     }
 
+    public boolean hasActivePersistentRetry() {
+        return hasPendingConnectRetry() || pausedRetryWaitingForConditions;
+    }
+
+    public void onScreenOn() {
+        resumePausedPersistentRetryIfReady();
+    }
+
+    private boolean hasPhysicalInternetCapability(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                Network[] networks = cm.getAllNetworks();
+                if (networks != null) {
+                    for (Network net : networks) {
+                        if (net == null) continue;
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                        if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
+                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            NetworkInfo activeInfo = cm.getActiveNetworkInfo();
+            return activeInfo != null && activeInfo.isConnected();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void resumePausedPersistentRetryIfReady() {
+        if (GoblinVpnService.isExplicitUserDisconnect) {
+            cancelPendingConnectRetry();
+            connectRetryRound.set(0);
+            return;
+        }
+        if (!pausedRetryWaitingForConditions) {
+            return;
+        }
+        if (!isScreenOn() || !hasPhysicalInternetCapability(appContext)) {
+            return;
+        }
+        pausedRetryWaitingForConditions = false;
+        final int round = Math.max(1, connectRetryRound.get());
+        if (round > MAX_PERSISTENT_RETRY_ROUNDS) {
+            return;
+        }
+        final boolean cellularNow = WhitelistPoolManager.isRunningOnCellular(appContext);
+        AppLogger.i(TAG, "⚡ Conditions restored (screenOn & internet available); resuming persistent retry round #" + round + " immediately.");
+        GoblinVpnService.setConnectionStageHint("Поиск рабочего узла (раунд " + round + "/" + MAX_PERSISTENT_RETRY_ROUNDS + ")…");
+        scheduleNextConnectRoundWithDelay(round, cellularNow, 150L);
+    }
+
     private void clearTransientRetryState(int round) {
-        sessionHandshakeFailedKeys.clear();
-        sessionWaveFailedKeys.clear();
         synchronized (recentSwitchedServerKeys) {
             recentSwitchedServerKeys.clear();
         }
@@ -567,12 +639,21 @@ public class AutoSwitchEngine {
                     "Сервер " + (failedServer != null ? failedServer.getDisplayName() : "") + " не отвечает (автопереключение выключено)");
             return;
         }
-        if (hasPendingConnectRetry()) {
+        if (hasActivePersistentRetry()) {
             AppLogger.d(TAG, "Persistent retry round already scheduled; skipping duplicate trigger.");
             return;
         }
 
         final int round = connectRetryRound.incrementAndGet();
+        if (round > MAX_PERSISTENT_RETRY_ROUNDS) {
+            AppLogger.w(TAG, "🛑 Persistent retry reached cap of " + MAX_PERSISTENT_RETRY_ROUNDS + " rounds; stopping.");
+            cancelPendingConnectRetry();
+            connectRetryRound.set(0);
+            GoblinVpnService.onPinnedConnectionFailed(failedServer,
+                    "Не удалось найти рабочий узел после " + MAX_PERSISTENT_RETRY_ROUNDS + " попыток");
+            return;
+        }
+
         initialFailoverAttempts.set(0);
         waveSweepsInConnectCycle.set(0);
         emergencySweepRetries.set(0);
@@ -590,7 +671,7 @@ public class AutoSwitchEngine {
         }
         ensureEmergencyReserveInCandidateMix();
 
-        GoblinVpnService.setConnectionStageHint("Поиск рабочего узла (раунд " + round + ")…");
+        GoblinVpnService.setConnectionStageHint("Поиск рабочего узла (раунд " + round + "/" + MAX_PERSISTENT_RETRY_ROUNDS + ")…");
         scheduleNextConnectRound(round, isCellular);
     }
 
@@ -600,10 +681,26 @@ public class AutoSwitchEngine {
             connectRetryRound.set(0);
             return;
         }
-        long baseMs = (round <= 1) ? 3000L : ((round == 2) ? 5000L : 8000L);
-        long maxJitterMs = (round <= 1) ? 750L : ((round == 2) ? 1000L : 2000L);
-        long jitterMs = ThreadLocalRandom.current().nextLong(maxJitterMs + 1L);
-        final long delayMs = Math.min(10_000L, baseMs + jitterMs);
+        if (!isScreenOn() || !hasPhysicalInternetCapability(appContext)) {
+            pausedRetryWaitingForConditions = true;
+            pausedRetryIsCellular = isCellular;
+            GoblinVpnService.setConnectionStageHint(!hasPhysicalInternetCapability(appContext)
+                    ? "Ожидание подключения к сети…"
+                    : "Поиск рабочего узла…");
+            AppLogger.i(TAG, "⏸️ [Persistent Retry #" + round + "] Paused waiting for screen-on & NET_CAPABILITY_INTERNET.");
+            return;
+        }
+        long baseMs = PERSISTENT_RETRY_BACKOFF_MS[Math.min(Math.max(0, round - 1), PERSISTENT_RETRY_BACKOFF_MS.length - 1)];
+        long jitterMs = ThreadLocalRandom.current().nextLong(500L);
+        scheduleNextConnectRoundWithDelay(round, isCellular, baseMs + jitterMs);
+    }
+
+    private void scheduleNextConnectRoundWithDelay(final int round, final boolean isCellular, final long delayMs) {
+        if (GoblinVpnService.isExplicitUserDisconnect) {
+            cancelPendingConnectRetry();
+            connectRetryRound.set(0);
+            return;
+        }
 
         final Runnable retryTask = new Runnable() {
             @Override
@@ -618,13 +715,22 @@ public class AutoSwitchEngine {
                     connectRetryRound.set(0);
                     return;
                 }
+                if (!isScreenOn() || !hasPhysicalInternetCapability(appContext)) {
+                    pausedRetryWaitingForConditions = true;
+                    pausedRetryIsCellular = isCellular;
+                    GoblinVpnService.setConnectionStageHint(!hasPhysicalInternetCapability(appContext)
+                            ? "Ожидание подключения к сети…"
+                            : "Поиск рабочего узла…");
+                    AppLogger.i(TAG, "⏸️ [Persistent Retry #" + round + "] Paused on wake because screen is off or no internet capability.");
+                    return;
+                }
                 final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
                 if (!prefs.isAutoServerMode() && !prefs.isAutoSwitchServerEnabled()) {
                     return;
                 }
                 boolean cellularNow = WhitelistPoolManager.isRunningOnCellular(appContext);
-                AppLogger.i(TAG, "🔄 [Persistent Retry #" + round + "] Launching fresh "
-                        + (cellularNow ? "cellular wave" : "Wi-Fi fast-race") + " reconnect round...");
+                AppLogger.i(TAG, "🔄 [Persistent Retry #" + round + "/" + MAX_PERSISTENT_RETRY_ROUNDS + "] Launching fresh "
+                        + (cellularNow ? "cellular wave" : "Wi-Fi fast-race") + " reconnect round (cursor=" + cellularWaveCursor.get() + ")...");
                 if (cellularNow) {
                     seamlessConnectToWaveSearch("Поиск рабочего узла (раунд " + round + ")");
                 } else {
@@ -653,7 +759,7 @@ public class AutoSwitchEngine {
             pendingRetryRunnable = retryTask;
             retryHandler.postDelayed(retryTask, delayMs);
         }
-        AppLogger.i(TAG, "⏳ [Persistent Retry #" + round + "] Scheduled next "
+        AppLogger.i(TAG, "⏳ [Persistent Retry #" + round + "/" + MAX_PERSISTENT_RETRY_ROUNDS + "] Scheduled next "
                 + (isCellular ? "cellular" : "Wi-Fi") + " reconnect round in " + delayMs + "ms.");
     }
 
@@ -672,6 +778,7 @@ public class AutoSwitchEngine {
     public synchronized void notifyUserInitiatedConnect() {
         cancelPendingConnectRetry();
         connectRetryRound.set(0);
+        cellularWaveCursor.set(0);
         initialFailoverAttempts.set(0);
         waveSweepsInConnectCycle.set(0);
         emergencySweepRetries.set(0);
@@ -1500,9 +1607,9 @@ public class AutoSwitchEngine {
             }
         } catch (Throwable ignored) {}
 
-        // Build preflightSlice in exact orderedCandidates order up to 90 nodes:
+        // Build preflightSlice in exact orderedCandidates order up to 160 nodes so sliding cursor can scan full pool:
         // Sticky/proven first, then Tier 1 raw/tcp+reality, then Tier 2, then Tier 3 non-Cloudflare
-        final int preflightLimit = 90;
+        final int preflightLimit = Math.max(160, orderedCandidates.size());
         List<VpnServer> preflightSlice = new ArrayList<>();
         Set<String> preflightKeys = new HashSet<>();
         if (sticky != null && preflightKeys.add(cfgId(sticky))) {
@@ -1538,7 +1645,7 @@ public class AutoSwitchEngine {
 
         // 1-Stage parallel TCP preflight (850ms on 40-thread preflightPool)
         long tcpStartMs = SystemClock.elapsedRealtime();
-        List<VpnServer> tcpAlive = ServerPinger.preflightTcpBatch(preflightSlice, 850);
+        List<VpnServer> tcpAlive = ServerPinger.preflightTcpBatch(preflightSlice, 850, cancelFlag);
         long tcpElapsedMs = SystemClock.elapsedRealtime() - tcpStartMs;
         if ((cancelFlag != null && cancelFlag.get()) || GoblinVpnService.isExplicitUserDisconnect) {
             return null;
@@ -1580,10 +1687,13 @@ public class AutoSwitchEngine {
         List<VpnServer> prio4 = new ArrayList<>();
 
         for (VpnServer s : orderedCandidates) {
-            if (s == null || isCloudflareTrap(s) || isSessionWaveOrHandshakeFailed(s)) continue;
+            if (s == null || isCloudflareTrap(s)) continue;
             String id = cfgId(s);
             if (assignedKeys.contains(id)) continue;
             String skLower = s.getServerKey() != null ? s.getServerKey().toLowerCase(Locale.ROOT) : "";
+            if (sessionHandshakeFailedKeys.contains(id) || (!skLower.isEmpty() && sessionHandshakeFailedKeys.contains(skLower))) {
+                continue;
+            }
             boolean isTcpAlive = tcpAliveKeys.contains(id) || (!skLower.isEmpty() && tcpAliveKeys.contains(skLower));
             if (!isTcpAlive) continue;
 
@@ -1619,17 +1729,25 @@ public class AutoSwitchEngine {
             }
         }
 
-        int maxScan = Math.min(effectiveCandidates.size(), CELLULAR_PRIMARY_WAVE_LIMIT);
-        int displayTotal = Math.max(1, (maxScan + CELLULAR_WAVE_BATCH_SIZE - 1) / CELLULAR_WAVE_BATCH_SIZE);
-        for (int offset = 0; offset < maxScan; offset += CELLULAR_WAVE_BATCH_SIZE) {
+        int totalEffective = effectiveCandidates.size();
+        int startOffset = cellularWaveCursor.get();
+        if (startOffset < 0 || startOffset >= totalEffective) {
+            startOffset = 0;
+            cellularWaveCursor.set(0);
+            sessionWaveFailedKeys.clear();
+        }
+        int endOffset = Math.min(startOffset + CELLULAR_PRIMARY_WAVE_LIMIT, totalEffective);
+        int windowLen = Math.max(0, endOffset - startOffset);
+        int displayTotal = Math.max(1, (windowLen + CELLULAR_WAVE_BATCH_SIZE - 1) / CELLULAR_WAVE_BATCH_SIZE);
+        for (int offset = startOffset; offset < endOffset; offset += CELLULAR_WAVE_BATCH_SIZE) {
             if ((cancelFlag != null && cancelFlag.get()) || GoblinVpnService.isExplicitUserDisconnect) {
                 AppLogger.i(TAG, "⚡ Wave selection aborted (user disconnected or superseded).");
                 return null;
             }
 
-            int end = Math.min(offset + CELLULAR_WAVE_BATCH_SIZE, maxScan);
+            int end = Math.min(offset + CELLULAR_WAVE_BATCH_SIZE, endOffset);
             List<VpnServer> wave = new ArrayList<>(effectiveCandidates.subList(offset, end));
-            int waveIdx = (offset / CELLULAR_WAVE_BATCH_SIZE) + 1;
+            int waveIdx = ((offset - startOffset) / CELLULAR_WAVE_BATCH_SIZE) + 1;
 
             if (listener != null) {
                 try {
@@ -1643,16 +1761,18 @@ public class AutoSwitchEngine {
                 if (i > 0) targetsDesc.append(", ");
                 targetsDesc.append(w.getHost()).append(":").append(w.getPort()).append("(").append(w.getSni()).append(")");
             }
-            AppLogger.i(TAG, "📡 [Wave " + waveIdx + "/" + displayTotal + "] Pinging batch of " + wave.size()
+            AppLogger.i(TAG, "📡 [Wave " + waveIdx + "/" + displayTotal + ", slice=" + startOffset + ".." + endOffset
+                    + "/" + totalEffective + "] Pinging batch of " + wave.size()
                     + " cellular nodes (HTTP 204): [" + targetsDesc.toString() + "]");
 
-            List<VpnServer> waveAlive = ServerPinger.benchmarkBatchSync(wave, CELLULAR_WAVE_TIMEOUT_MS, true);
+            List<VpnServer> waveAlive = ServerPinger.benchmarkBatchSync(wave, CELLULAR_WAVE_TIMEOUT_MS, true, cancelFlag);
 
             if ((cancelFlag != null && cancelFlag.get()) || GoblinVpnService.isExplicitUserDisconnect) {
                 return null;
             }
 
             if (!waveAlive.isEmpty()) {
+                cellularWaveCursor.set(0);
                 VpnServer winner = waveAlive.get(0);
                 // Enqueue #2, #3... in ascending speed order for instant 0ms failover
                 verifiedCellularQueue.clear();
@@ -1678,18 +1798,32 @@ public class AutoSwitchEngine {
                 return winner;
             }
 
-            // Cool down dead wave nodes for 60s and exclude them by config identity from this session
+            // Cool down dead wave nodes for 60s and advance persistent sliding cursor
             for (VpnServer dead : wave) {
                 if (dead != null) {
                     failedServerCooldowns.put(dead.getServerKey(), SystemClock.elapsedRealtime() + 60_000L);
                     sessionWaveFailedKeys.add(cfgId(dead));
                 }
             }
+            if (end >= totalEffective) {
+                cellularWaveCursor.set(0);
+                sessionWaveFailedKeys.clear();
+            } else {
+                cellularWaveCursor.set(end);
+            }
             AppLogger.w(TAG, "⚠️ [Wave " + waveIdx + "/" + displayTotal + "] 0/" + wave.size()
-                    + " responded; advancing immediately to next batch of " + CELLULAR_WAVE_BATCH_SIZE + "...");
+                    + " responded; advancing sliding cursor to " + cellularWaveCursor.get() + "/" + totalEffective + "...");
         }
 
         verifiedCellularQueue.clear();
+        if (totalEffective > 0) {
+            if (endOffset >= totalEffective) {
+                cellularWaveCursor.set(0);
+                sessionWaveFailedKeys.clear();
+            } else {
+                cellularWaveCursor.set(endOffset);
+            }
+        }
 
         // Only try at most 1 emergency backup when TCP preflight yielded 0 alive nodes;
         // never queue blind 9.5s traps after waves already scanned TCP-alive nodes via Xray.
@@ -1729,7 +1863,8 @@ public class AutoSwitchEngine {
             }
         }
 
-        AppLogger.w(TAG, "⚠️ Cellular waves scanned " + maxScan + " TCP-alive nodes with 0 HTTP-204 hits; triggering persistent retry round.");
+        AppLogger.w(TAG, "⚠️ Cellular waves scanned slice " + startOffset + ".." + endOffset + "/" + totalEffective
+                + " with 0 HTTP-204 hits; triggering persistent retry round (next cursor=" + cellularWaveCursor.get() + ").");
         if (!GoblinVpnService.isExplicitUserDisconnect && (cancelFlag == null || !cancelFlag.get())) {
             final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
             if (prefs.isAutoServerMode() || prefs.isAutoSwitchServerEnabled()) {
@@ -1927,13 +2062,14 @@ public class AutoSwitchEngine {
                         .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                         .build();
 
-                networkCallback = new ConnectivityManager.NetworkCallback() {
+                    networkCallback = new ConnectivityManager.NetworkCallback() {
                     @Override
                     public void onAvailable(Network network) {
                         handoverExecutor.schedule(new Runnable() {
                             @Override
                             public void run() {
                                 checkUnderlyingTransportChange();
+                                resumePausedPersistentRetryIfReady();
                             }
                         }, 200, TimeUnit.MILLISECONDS);
                     }
@@ -1958,6 +2094,7 @@ public class AutoSwitchEngine {
                             @Override
                             public void run() {
                                 checkUnderlyingTransportChange();
+                                resumePausedPersistentRetryIfReady();
                             }
                         }, 200, TimeUnit.MILLISECONDS);
                     }
@@ -1987,6 +2124,8 @@ public class AutoSwitchEngine {
             boolean hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
 
             if (!hasInternet) return;
+
+            resumePausedPersistentRetryIfReady();
 
             long now = SystemClock.elapsedRealtime();
 
@@ -2072,6 +2211,7 @@ public class AutoSwitchEngine {
     public synchronized void onNetworkSwitchedToCellular() {
         AppLogger.i(TAG, "⚡ onNetworkSwitchedToCellular() invoked! Checking active VPN connection state...");
         WhitelistPoolManager.setLastKnownCellular(true);
+        cellularWaveCursor.set(0);
 
         // 1. Очищаем резервный пул и очередь предыдущей сети
         standbyPool.clear();
@@ -2080,6 +2220,11 @@ public class AutoSwitchEngine {
 
         // 2. Привязываем underlying network к активному cellular Network (fallback null, если недоступно)
         GoblinVpnService.updateUnderlyingNetwork(findActiveCellularNetwork());
+
+        if (AppAuthManager.isGuestMode(appContext)) {
+            AppLogger.i(TAG, "Guest mode active: skipping runtime cellular auto-switch.");
+            return;
+        }
 
         // 3. Если VPN активен — переподключаем туннель на сотовую сеть
         VpnState state = GoblinVpnService.getCurrentState();
@@ -2202,6 +2347,7 @@ public class AutoSwitchEngine {
         handoverExecutor.schedule(new Runnable() {
             @Override
             public void run() {
+                boolean asyncHandoverDispatched = false;
                 try {
                     VpnState st = GoblinVpnService.getCurrentState();
                     if (st != VpnState.CONNECTED && st != VpnState.CONNECTING) {
@@ -2269,72 +2415,48 @@ public class AutoSwitchEngine {
                         }
                     }
 
-                    // 3. On Wi-Fi / Non-Cellular: assemble verified alive candidates with pre-flight ping
-                    if (target == null) {
-                        List<VpnServer> candidates = new ArrayList<>();
-
-                        // Priority A: Verified Community Top Nodes (Sweden, Germany, etc.)
-                        try {
-                            List<VpnServer> commTop = CommunityPoolManager.getInstance(appContext).getTopCommunityServers();
-                            if (commTop != null && !commTop.isEmpty()) {
-                                for (VpnServer s : commTop) {
-                                    if (s != null && !MainActivity.isKnownDeadHost(s.getHost())
-                                            && !isServerInCooldown(s.getServerKey())
-                                            && !ServerPenaltyManager.getInstance(appContext).isPenalized(s.getServerKey())) {
-                                        candidates.add(s);
-                                    }
-                                }
-                            }
-                        } catch (Throwable ignored) {}
-
-                        // Priority B: Primary candidate servers (subscription / bundled)
-                        if (candidateServers != null && !candidateServers.isEmpty()) {
-                            for (VpnServer s : candidateServers) {
-                                if (s != null && !MainActivity.isKnownDeadHost(s.getHost())
-                                        && !isServerInCooldown(s.getServerKey())
-                                        && !ServerPenaltyManager.getInstance(appContext).isPenalized(s.getServerKey())
-                                        && !candidates.contains(s)) {
-                                    candidates.add(s);
-                                }
-                            }
-                        }
-
-                        // Priority C: Mobile bypass pool fallback (works great on Wi-Fi too)
-                        if (candidates.isEmpty()) {
-                            List<VpnServer> bypass = WhitelistPoolManager.getInstance(appContext).getMobileBypassServerPool(appContext);
-                            if (bypass != null && !bypass.isEmpty()) {
-                                for (VpnServer s : bypass) {
-                                    if (s != null && !MainActivity.isKnownDeadHost(s.getHost())
-                                            && !isServerInCooldown(s.getServerKey())
-                                            && !ServerPenaltyManager.getInstance(appContext).isPenalized(s.getServerKey())) {
-                                        candidates.add(s);
-                                    }
-                                }
-                            }
-                        }
-
-                        // Fast-path: Rapid parallel preflight ping (750ms) to select the living responsive node
-                        if (!candidates.isEmpty()) {
-                            target = ServerPinger.preflightPingSync(candidates, 750);
-                        }
-
-                        if (target == null && !candidates.isEmpty()) {
-                            target = candidates.get(0);
-                        }
+                    // 4. On Wi-Fi / Non-Cellular: popVerifiedWifiServer() -> selectWifiServerFast()
+                    if (target == null && !isCellular) {
+                        target = popVerifiedWifiServer();
                     }
 
                     if (target != null) {
                         AppLogger.i(TAG, "⚡ Reconnecting to verified node " + target.getDisplayName() + " [" + target.getHost() + "] on Wi-Fi interface...");
                         seamlessConnectToServer(target, "Переключение Сотовая связь -> Wi-Fi (Fast-Path)");
                         triggerImmediateBenchmark();
+                    } else if (!isCellular) {
+                        asyncHandoverDispatched = true;
+                        AppLogger.i(TAG, "⚡ Verified Wi-Fi queue empty; running selectWifiServerFast()...");
+                        selectWifiServerFast(new ServerSelectCallback() {
+                            @Override
+                            public void onServerSelected(VpnServer selected) {
+                                try {
+                                    if (GoblinVpnService.isExplicitUserDisconnect) return;
+                                    VpnState nowSt = GoblinVpnService.getCurrentState();
+                                    if (nowSt != VpnState.CONNECTED && nowSt != VpnState.CONNECTING) {
+                                        return;
+                                    }
+                                    if (selected != null) {
+                                        AppLogger.i(TAG, "⚡ [Wi-Fi Handover] Fast-race selected " + selected.getDisplayName() + " [" + selected.getHost() + "]");
+                                        seamlessConnectToServer(selected, "Переключение Сотовая связь -> Wi-Fi (Fast-Race)");
+                                    } else {
+                                        triggerPersistentRetryRound(null, false);
+                                    }
+                                } finally {
+                                    isWifiHandoverPending.set(false);
+                                }
+                            }
+                        });
                     } else {
-                        AppLogger.i(TAG, "⚡ No cached server, launching sweep for Wi-Fi reconnection...");
-                        performEmergencyFullPoolSearchAndSwitch("Переключение Сотовая связь -> Wi-Fi (автовосстановление)");
+                        AppLogger.i(TAG, "⚡ No cached server, launching cellular wave search...");
+                        seamlessConnectToWaveSearch("Переключение сети (волновой подбор)");
                     }
                 } catch (Throwable t) {
                     Log.e(TAG, "Error in Wi-Fi handover: " + t.getMessage(), t);
                 } finally {
-                    isWifiHandoverPending.set(false);
+                    if (!asyncHandoverDispatched) {
+                        isWifiHandoverPending.set(false);
+                    }
                 }
             }
         }, 300, TimeUnit.MILLISECONDS);
@@ -2373,6 +2495,21 @@ public class AutoSwitchEngine {
         if (server != null) {
             ServerPenaltyManager.getInstance(appContext).recordSuccess(server.getServerKey());
         }
+
+        // Refill local mobile whitelist & bypass pool through the live 10810 tunnel after 2.5s
+        scheduler.schedule(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (GoblinVpnService.getCurrentState() != VpnState.CONNECTED) {
+                        return;
+                    }
+                    WhitelistPoolManager wpm = WhitelistPoolManager.getInstance(appContext);
+                    wpm.refreshMobileBypassConfigsAsync(false);
+                    wpm.refreshWhitelistAsync(null);
+                } catch (Throwable ignored) {}
+            }
+        }, 2500L, TimeUnit.MILLISECONDS);
 
         startMonitoring();
     }
@@ -2423,7 +2560,6 @@ public class AutoSwitchEngine {
         if (failedServer != null) {
             recordServerFailure(failedServer.getServerKey());
             recordSwitchedServer(failedServer.getServerKey());
-            ServerPenaltyManager.getInstance(appContext).recordFailure(failedServer.getServerKey());
             if (connectedSessionStartMs > 0L) {
                 long durMs = Math.max(0L, SystemClock.elapsedRealtime() - connectedSessionStartMs);
                 CellularConfigScorer.recordSessionStability(appContext, cfgId(failedServer), isCellular, durMs);
@@ -2603,7 +2739,16 @@ public class AutoSwitchEngine {
                     if (deltaBytes > 1024L) {
                         return; // Recent traffic already kept NAT alive
                     }
-                    GoblinVpnService.measureActiveTunnelDelay(ServerPinger.HTTP_204_GSTATIC);
+                    if (isKeepAliveInFlight.compareAndSet(false, true)) {
+                        try {
+                            int kaDelay = GoblinVpnService.measureActiveTunnelDelay(ServerPinger.HTTPS_204_CLOUDFLARE, 3500);
+                            if (kaDelay <= 0) {
+                                GoblinVpnService.measureActiveTunnelDelay(ServerPinger.HTTPS_204_GSTATIC, 3500);
+                            }
+                        } finally {
+                            isKeepAliveInFlight.set(false);
+                        }
+                    }
                 } catch (Exception ignored) {}
             }
         }, 15L, 15L, TimeUnit.SECONDS);
@@ -2635,7 +2780,7 @@ public class AutoSwitchEngine {
 
                     if (!GoblinVpnService.isTunnelActuallyAlive(appContext)) {
                         AppLogger.w(TAG, "⚠️ [WakeCheck] OS/Xray tunnel dead on screen wake!");
-                        if (prefs.isAutoSwitchServerEnabled() || prefs.isAutoServerMode()) {
+                        if (!AppAuthManager.isGuestMode(appContext) && (prefs.isAutoSwitchServerEnabled() || prefs.isAutoServerMode())) {
                             recoverAfterWakeDrop(active, "Туннель остановлен системой в режиме сна");
                         } else {
                             GoblinVpnService.syncDisconnectedFromSystem(appContext);
@@ -2643,7 +2788,7 @@ public class AutoSwitchEngine {
                         return;
                     }
 
-                    int delay = GoblinVpnService.measureActiveTunnelDelay(ServerPinger.HTTP_204_GSTATIC, 2000);
+                    int delay = GoblinVpnService.measureActiveTunnelDelay(ServerPinger.HTTPS_204_CLOUDFLARE, 2000);
                     if (delay > 0) {
                         GoblinVpnService.updateLivePing(delay);
                         AppLogger.d(TAG, "✅ [WakeCheck] Tunnel alive on screen wake (" + delay + "ms)");
@@ -2655,8 +2800,8 @@ public class AutoSwitchEngine {
                         return;
                     }
 
-                    // Stalled behind Doze NAT? Fast retry once (1000ms)
-                    delay = GoblinVpnService.measureActiveTunnelDelay(ServerPinger.HTTP_204_CLOUDFLARE, 1000);
+                    // Stalled behind Doze NAT? Fast retry once on secondary HTTPS target
+                    delay = GoblinVpnService.measureActiveTunnelDelay(ServerPinger.HTTPS_204_GSTATIC, 1500);
                     if (delay > 0) {
                         GoblinVpnService.updateLivePing(delay);
                         AppLogger.d(TAG, "✅ [WakeCheck] Tunnel alive on wake retry (" + delay + "ms)");
@@ -2669,7 +2814,7 @@ public class AutoSwitchEngine {
                     }
 
                     AppLogger.w(TAG, "⚠️ [WakeCheck] Tunnel stalled after standby (Doze NAT). Initiating recovery/sync...");
-                    if (prefs.isAutoSwitchServerEnabled() || prefs.isAutoServerMode()) {
+                    if (!AppAuthManager.isGuestMode(appContext) && (prefs.isAutoSwitchServerEnabled() || prefs.isAutoServerMode())) {
                         recoverAfterWakeDrop(active, "Зависание туннеля после сна (Doze NAT)");
                     } else {
                         GoblinVpnService.syncDisconnectedFromSystem(appContext);
@@ -2683,8 +2828,61 @@ public class AutoSwitchEngine {
         });
     }
 
+    private final AtomicBoolean brokenHttpsCheckInFlight = new AtomicBoolean(false);
+
+    public void reportBrokenHttpsOnCurrentNode(final String reason) {
+        if (AppAuthManager.isGuestMode(appContext)) {
+            return;
+        }
+        if (GoblinVpnService.isExplicitUserDisconnect
+                || GoblinVpnService.getCurrentState() != VpnState.CONNECTED) {
+            return;
+        }
+        if (!brokenHttpsCheckInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        scheduler.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (GoblinVpnService.isExplicitUserDisconnect
+                            || GoblinVpnService.getCurrentState() != VpnState.CONNECTED) {
+                        return;
+                    }
+                    int cfHttps = GoblinVpnService.measureActiveTunnelDelay(ServerPinger.HTTPS_204_CLOUDFLARE, 2500);
+                    int gsHttps = cfHttps > 0 ? cfHttps : GoblinVpnService.measureActiveTunnelDelay(ServerPinger.HTTPS_204_GSTATIC, 2500);
+                    if (gsHttps > 0) {
+                        return;
+                    }
+                    final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+                    VpnServer active = currentConnectedServer;
+                    if (active != null) {
+                        recordServerFailure(active.getServerKey());
+                        boolean isCell = WhitelistPoolManager.isRunningOnCellular(appContext);
+                        if (isCell) {
+                            MobileProvenConfigStorage.getInstance(appContext).recordFailure(active.getServerKey());
+                        } else {
+                            MobileProvenConfigStorage.getInstance(appContext).recordWifiFailure(active.getServerKey());
+                        }
+                    }
+                    if (prefs.isAutoSwitchServerEnabled() || prefs.isAutoServerMode()) {
+                        AppLogger.w(TAG, "⚡ Broken HTTPS egress detected on active node (" + reason + "); switching node...");
+                        recoverAfterWakeDrop(active, reason != null ? reason : "Разрыв HTTPS на текущем узле");
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    brokenHttpsCheckInFlight.set(false);
+                }
+            }
+        });
+    }
+
     private void recoverAfterWakeDrop(final VpnServer stalledServer, final String reason) {
         if (GoblinVpnService.isExplicitUserDisconnect) return;
+        if (AppAuthManager.isGuestMode(appContext)) {
+            GoblinVpnService.syncDisconnectedFromSystem(appContext);
+            return;
+        }
         final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
         if (prefs.isAutoSwitchServerEnabled()) {
             onTunnelDroppedUnexpectedly(stalledServer, reason);
@@ -3180,6 +3378,24 @@ public class AutoSwitchEngine {
                     consecutiveSwitchCount = 0;
                     currentSwitchCooldownMs = BASE_SWITCH_COOLDOWN_MS;
                 }
+                if (NodeRegistry.isNodeEnabled(NodeId.PREDICTIVE_ROUTING)) {
+                    PredictiveRoutingNode prNode = PredictiveRoutingNode.getInstance();
+                    if (prNode.isInitialized()) {
+                        NetworkProfile immunityProfile = detectNetworkProfile(appContext);
+                        int rttHint = GoblinVpnService.getLastKnownPing() > 0 ? GoblinVpnService.getLastKnownPing() : 50;
+                        prNode.setEnabled(true);
+                        prNode.onTick(
+                                isCellular ? "cellular" : "wifi",
+                                immunityProfile.name,
+                                rttHint,
+                                true,
+                                txDeltaBytes,
+                                deltaBytes,
+                                isCellular ? 2 : 3,
+                                (now - lastNetworkHandoverMs) < 15000L
+                        );
+                    }
+                }
             }
             return;
         }
@@ -3370,12 +3586,19 @@ public class AutoSwitchEngine {
 
         AppLogger.i(TAG, "⚡ WAVE AUTO-SWITCH ACTIVATED (" + reason + ")! Launching 5-server wave selection...");
 
+        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+        boolean restrictedTg = prefs.isRestrictedTelegramOnly();
+
+        GoblinVpnService activeSvc = GoblinVpnService.getActiveInstance();
+        if (activeSvc != null) {
+            activeSvc.connect(null, restrictedTg, true, false);
+            return;
+        }
+
         Intent intent = new Intent(appContext, GoblinVpnService.class);
         intent.setAction(GoblinVpnService.ACTION_CONNECT);
         intent.putExtra(GoblinVpnService.EXTRA_AUTO_WAVE_SELECT, true);
-
-        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
-        if (prefs.isRestrictedTelegramOnly()) {
+        if (restrictedTg) {
             intent.putExtra(GoblinVpnService.EXTRA_RESTRICTED_TELEGRAM_ONLY, true);
         }
 
@@ -3403,15 +3626,22 @@ public class AutoSwitchEngine {
 
         AppLogger.i(TAG, "⚡ AUTO-SWITCH ACTIVATED (" + reason + ")! Switching to " + target.getDisplayName() + " [" + target.getHost() + "]");
 
+        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
+        boolean restrictedTg = prefs.isRestrictedTelegramOnly();
+
+        GoblinVpnService activeSvc = GoblinVpnService.getActiveInstance();
+        if (activeSvc != null) {
+            activeSvc.connect(target, restrictedTg, false, speculativeWarmStart);
+            return;
+        }
+
         Intent intent = new Intent(appContext, GoblinVpnService.class);
         intent.setAction(GoblinVpnService.ACTION_CONNECT);
         intent.putExtra(GoblinVpnService.EXTRA_SERVER, target);
         if (speculativeWarmStart) {
             intent.putExtra(GoblinVpnService.EXTRA_SPECULATIVE_WARM_START, true);
         }
-
-        final NetworkPreferences prefs = NetworkPreferences.getInstance(appContext);
-        if (prefs.isRestrictedTelegramOnly()) {
+        if (restrictedTg) {
             intent.putExtra(GoblinVpnService.EXTRA_RESTRICTED_TELEGRAM_ONLY, true);
         }
 

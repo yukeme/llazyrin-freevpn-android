@@ -8,11 +8,15 @@ import android.content.pm.Signature;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
+import android.net.Uri;
 import android.util.Base64;
 import android.util.Log;
+import android.webkit.CookieManager;
+import android.webkit.WebStorage;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -24,7 +28,9 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.PasswordAuthentication;
 import java.net.Proxy;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -38,6 +44,7 @@ import java.security.SecureRandom;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -45,11 +52,18 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -59,13 +73,13 @@ import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLHandshakeException;
 
-import go.Seq;
 import libv2ray.CoreCallbackHandler;
 import libv2ray.CoreController;
 import libv2ray.Libv2ray;
 import ru.llazyrin.goblinvpn.model.VpnServer;
 import ru.llazyrin.goblinvpn.net.AppUpdateManager;
 import ru.llazyrin.goblinvpn.net.CommunityPoolManager;
+import ru.llazyrin.goblinvpn.net.LocalHttpProxyBridge;
 import ru.llazyrin.goblinvpn.net.ServerPinger;
 import ru.llazyrin.goblinvpn.net.VpnSubscriptionClient;
 import ru.llazyrin.goblinvpn.net.WhitelistPoolManager;
@@ -92,10 +106,45 @@ public class AppAuthManager {
     private static final int DEFAULT_DIRECT_READ_MS = 3500;
     private static final int HANDOFF_DIRECT_CONNECT_MS = 2500;
     private static final int HANDOFF_DIRECT_READ_MS = 3500;
+    private static final int DIRECT_RACE_CONNECT_MS = 1500;
+    private static final int DIRECT_RACE_READ_MS = 2000;
+    private static final long DIRECT_PREPICK_DELAY_MS = 900L;
+    private static final long DIRECT_BLOCKED_TTL_MS = 180_000L;
+    private static final long EPHEMERAL_IDLE_TTL_MS = 90_000L;
+    private static final long OFFLINE_LEASE_MAX_MS = 24L * 3600_000L;
     private static final int PROXY_CONNECT_MS = 5000;
     private static final int PROXY_READ_MS = 8000;
+    private static final String EPHEMERAL_CRED_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     private static final Object AUTH_XRAY_LOCK = new Object();
     private static volatile boolean coreEnvReady = false;
+    private static volatile long directOriginsBlockedUntilMs = 0L;
+    private static volatile VpnServer lastWorkingAuthNode = null;
+    private static final long FAILED_AUTH_NODE_TTL_MS = 180_000L;
+    private static final ConcurrentHashMap<String, Long> FAILED_AUTH_NODES = new ConcurrentHashMap<String, Long>();
+    private static volatile CoreController ephemeralController = null;
+    private static volatile LocalHttpProxyBridge ephemeralBridge = null;
+    private static volatile int ephemeralPort = 0;
+    private static volatile String ephemeralUser = null;
+    private static volatile String ephemeralPass = null;
+    private static volatile String ephemeralAuthHeader = null;
+    private static volatile String ephemeralNodeKey = null;
+    private static volatile long ephemeralExpiryElapsedMs = 0L;
+    private static ScheduledFuture<?> ephemeralShutdownFuture = null;
+    private static final ScheduledExecutorService EPHEMERAL_REAPER = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "AuthXrayReaper");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+    private static final AtomicBoolean prewarmInFlight = new AtomicBoolean(false);
+    private static volatile boolean guestSessionActive = false;
+    private static volatile String cachedJwt = null;
+    private static volatile Boolean cachedApkSigValid = null;
+    private static volatile JSONObject cachedEntitlement = null;
+    private static volatile PublicKey cachedEntitlementPublicKey = null;
+    private static volatile long lastSuccessfulBundleSyncMs = 0L;
     private static final String PREF_NAME = "goblin_account_vault";
     private static final String PREF_OWN_REFS = "goblin_own_refs";
     private static final String KEY_KNOWN_OWN_REFS = "known_own_ref_codes";
@@ -119,6 +168,9 @@ public class AppAuthManager {
     private static final String KEY_DEVICE_ID = "stable_device_id";
     private static final String KEY_PENDING_EMAIL = "pending_verify_email";
     private static final String KEY_BONUS_DAYS = "days_per_paid_referral";
+    private static final String KEY_ENT_SYNC_ELAPSED_MS = "ent_sync_elapsed_ms";
+    private static final String KEY_ENT_SYNC_WALL_SEC = "ent_sync_wall_sec";
+    private static final String KEY_ENT_SYNC_BOOT_COUNT = "ent_sync_boot_count";
 
     public static final String OFFICIAL_CERT_SHA256 =
             "04f156e07d3e025be7f6ee0993646b18f85bb6c6736cbbe424af6ba223f968cb";
@@ -151,6 +203,8 @@ public class AppAuthManager {
         public boolean adsEnabled = true;
         public long maxSessionSec = 10800L;
         public String swapToken = "";
+        public String authUrl = "";
+        public String oauthState = "";
         public JSONArray devices;
     }
 
@@ -221,9 +275,11 @@ public class AppAuthManager {
         if (ctx == null) return;
         SharedPreferences.Editor ed = prefs(ctx).edit();
         if (token == null || token.isEmpty()) {
+            cachedJwt = null;
             ed.remove(KEY_TOKEN).remove(KEY_TOKEN_ENC).apply();
             return;
         }
+        cachedJwt = token;
         String encrypted = encryptJwtToken(ctx, token);
         if (encrypted != null && !encrypted.isEmpty()) {
             ed.putString(KEY_TOKEN_ENC, encrypted).remove(KEY_TOKEN).apply();
@@ -240,11 +296,16 @@ public class AppAuthManager {
 
     public static synchronized String getAuthToken(Context ctx) {
         if (ctx == null) return "";
+        String mem = cachedJwt;
+        if (mem != null && !mem.isEmpty()) {
+            return mem;
+        }
         SharedPreferences sp = prefs(ctx);
         String enc = sp.getString(KEY_TOKEN_ENC, "");
         if (enc != null && !enc.isEmpty()) {
             String decrypted = decryptJwtToken(ctx, enc);
             if (decrypted != null && !decrypted.isEmpty()) {
+                cachedJwt = decrypted;
                 return decrypted;
             }
             // Corrupted/invalidated keystore entry: clear stale ciphertext
@@ -390,6 +451,11 @@ public class AppAuthManager {
 
     public static boolean isApkSignatureValid(Context ctx) {
         if (ctx == null) return false;
+        Boolean cached = cachedApkSigValid;
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        boolean valid = false;
         try {
             PackageManager pm = ctx.getPackageManager();
             String pkg = ctx.getPackageName();
@@ -410,46 +476,123 @@ public class AppAuthManager {
                     certBytes = pi.signatures[0].toByteArray();
                 }
             }
-            if (certBytes == null) return false;
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest(certBytes);
-            StringBuilder sb = new StringBuilder();
-            for (byte b : digest) sb.append(String.format("%02x", b));
-            return OFFICIAL_CERT_SHA256.equalsIgnoreCase(sb.toString());
+            if (certBytes != null) {
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                byte[] digest = md.digest(certBytes);
+                StringBuilder sb = new StringBuilder();
+                for (byte b : digest) sb.append(String.format(Locale.ROOT, "%02x", b));
+                valid = OFFICIAL_CERT_SHA256.equalsIgnoreCase(sb.toString());
+            }
         } catch (Throwable t) {
             AppLogger.w(TAG, "Signature verification error: " + t.getMessage());
+            valid = false;
+        }
+        cachedApkSigValid = Boolean.valueOf(valid);
+        return valid;
+    }
+
+    private static PublicKey getEntitlementPublicKey() throws Exception {
+        PublicKey cached = cachedEntitlementPublicKey;
+        if (cached != null) {
+            return cached;
+        }
+        String pem = ENTITLEMENT_PUBLIC_KEY_PEM
+                .replace("-----BEGIN PUBLIC KEY-----", "")
+                .replace("-----END PUBLIC KEY-----", "")
+                .replaceAll("\\s+", "");
+        byte[] keyBytes = Base64.decode(pem, Base64.DEFAULT);
+        PublicKey pub = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(keyBytes));
+        cachedEntitlementPublicKey = pub;
+        return pub;
+    }
+
+    private static boolean verifyRsaSha256WithEntitlementKey(String payload, String sigB64) {
+        if (payload == null || payload.isEmpty() || sigB64 == null || sigB64.isEmpty()) {
+            return false;
+        }
+        try {
+            PublicKey pub = getEntitlementPublicKey();
+            java.security.Signature sig = java.security.Signature.getInstance("SHA256withRSA");
+            sig.initVerify(pub);
+            sig.update(payload.getBytes(StandardCharsets.UTF_8));
+            return sig.verify(Base64.decode(sigB64, Base64.DEFAULT));
+        } catch (Throwable t) {
+            AppLogger.e(TAG, "RSA signature check failed: " + t.getMessage());
             return false;
         }
     }
 
     public static boolean verifyEntitlementSignature(String payloadJson, String sigB64) {
-        if (payloadJson == null || payloadJson.isEmpty() || sigB64 == null || sigB64.isEmpty()) {
+        return verifyRsaSha256WithEntitlementKey(payloadJson, sigB64);
+    }
+
+    public static boolean verifyPolicySignature(int minSupportedVersionCode, boolean isBlocked, String sigB64) {
+        if (sigB64 == null || sigB64.trim().isEmpty()) {
             return false;
+        }
+        String payload = "llazyrinVPN-Policy:" + minSupportedVersionCode + ":" + (isBlocked ? 1 : 0);
+        return verifyRsaSha256WithEntitlementKey(payload, sigB64.trim());
+    }
+
+    private static int getBootCount(Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            return -1;
         }
         try {
-            String pem = ENTITLEMENT_PUBLIC_KEY_PEM
-                    .replace("-----BEGIN PUBLIC KEY-----", "")
-                    .replace("-----END PUBLIC KEY-----", "")
-                    .replaceAll("\\s+", "");
-            byte[] keyBytes = Base64.decode(pem, Base64.DEFAULT);
-            PublicKey pub = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(keyBytes));
-            java.security.Signature sig = java.security.Signature.getInstance("SHA256withRSA");
-            sig.initVerify(pub);
-            sig.update(payloadJson.getBytes(StandardCharsets.UTF_8));
-            return sig.verify(Base64.decode(sigB64, Base64.DEFAULT));
+            return Settings.Global.getInt(ctx.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
         } catch (Throwable t) {
-            AppLogger.e(TAG, "RSA entitlement check failed: " + t.getMessage());
+            return -1;
+        }
+    }
+
+    private static boolean validateEntitlementLeaseAndClock(Context ctx, JSONObject obj, SharedPreferences sp) {
+        long nowWallSec = System.currentTimeMillis() / 1000L;
+        long iatSec = obj.optLong("iat", 0L);
+        long expSec = obj.optLong("exp", 0L);
+        if (expSec > 0L && nowWallSec > expSec) {
             return false;
         }
+        if (iatSec > 0L && (nowWallSec + 120L) < iatSec) {
+            AppLogger.w(TAG, "Entitlement rejected: clock rollback detected against iat");
+            return false;
+        }
+        long syncWallSec = sp.getLong(KEY_ENT_SYNC_WALL_SEC, 0L);
+        if (syncWallSec > 0L && (nowWallSec + 120L) < syncWallSec) {
+            AppLogger.w(TAG, "Entitlement rejected: clock rollback detected against syncWallSec");
+            return false;
+        }
+        int syncBootCount = sp.getInt(KEY_ENT_SYNC_BOOT_COUNT, -1);
+        long syncElapsedMs = sp.getLong(KEY_ENT_SYNC_ELAPSED_MS, 0L);
+        if (syncBootCount >= 0 && syncElapsedMs > 0L) {
+            int curBootCount = getBootCount(ctx);
+            if (curBootCount == syncBootCount
+                    && (SystemClock.elapsedRealtime() - syncElapsedMs) > OFFLINE_LEASE_MAX_MS) {
+                AppLogger.w(TAG, "Entitlement offline lease (>24h) expired, server refresh required");
+                return false;
+            }
+        }
+        return true;
     }
 
     public static JSONObject getVerifiedEntitlement(Context ctx) {
         if (ctx == null) return null;
         if (!isApkSignatureValid(ctx)) {
             AppLogger.e(TAG, "APK tamper detected: invalid signing certificate!");
+            cachedEntitlement = null;
+            return null;
+        }
+        if (isGuestMode(ctx)) {
             return null;
         }
         SharedPreferences sp = prefs(ctx);
+        JSONObject mem = cachedEntitlement;
+        if (mem != null) {
+            if (validateEntitlementLeaseAndClock(ctx, mem, sp)) {
+                return mem;
+            }
+            cachedEntitlement = null;
+            return null;
+        }
         String jsonStr = sp.getString(KEY_ENT_JSON, "");
         String sigStr = sp.getString(KEY_ENT_SIG, "");
         if (!verifyEntitlementSignature(jsonStr, sigStr)) {
@@ -461,10 +604,10 @@ public class AppAuthManager {
             String expectedDid = getDeviceId(ctx);
             if (obj.optInt("uid", -1) != expectedUid) return null;
             if (!expectedDid.equals(obj.optString("did", ""))) return null;
-            long expSec = obj.optLong("exp", 0L);
-            if (expSec > 0 && (System.currentTimeMillis() / 1000L) > expSec) {
+            if (!validateEntitlementLeaseAndClock(ctx, obj, sp)) {
                 return null;
             }
+            cachedEntitlement = obj;
             return obj;
         } catch (Exception e) {
             return null;
@@ -479,9 +622,40 @@ public class AppAuthManager {
         return tok != null && !tok.isEmpty() && verified;
     }
 
+    public static synchronized boolean enterGuestMode(Context ctx) {
+        if (ctx == null) return false;
+        if (!isApkSignatureValid(ctx)) {
+            return false;
+        }
+        if (prefs(ctx).getBoolean(KEY_IS_BANNED, false) || isAccountBanned(ctx)) {
+            return false;
+        }
+        if (isLoggedInAndVerified(ctx)) {
+            return false;
+        }
+        guestSessionActive = true;
+        cachedEntitlement = null;
+        return true;
+    }
+
+    public static synchronized void exitGuestMode() {
+        guestSessionActive = false;
+    }
+
+    public static boolean isGuestMode(Context ctx) {
+        if (!guestSessionActive || ctx == null) {
+            return false;
+        }
+        if (prefs(ctx).getBoolean(KEY_IS_BANNED, false)) {
+            return false;
+        }
+        return !isLoggedInAndVerified(ctx);
+    }
+
     public static boolean isAccountBanned(Context ctx) {
         if (ctx == null) return false;
         if (prefs(ctx).getBoolean(KEY_IS_BANNED, false)) return true;
+        if (isGuestMode(ctx)) return false;
         JSONObject ent = getVerifiedEntitlement(ctx);
         return ent != null && ent.optInt("ban", 0) == 1;
     }
@@ -539,9 +713,14 @@ public class AppAuthManager {
     }
 
     public static void logout(Context ctx) {
+        exitGuestMode();
         if (ctx == null) return;
-        final String tok = getAuthToken(ctx);
-        prefs(ctx).edit()
+        final Context appCtx = ctx.getApplicationContext();
+        final String tok = getAuthToken(appCtx);
+        cachedJwt = null;
+        cachedEntitlement = null;
+        lastSuccessfulBundleSyncMs = 0L;
+        prefs(appCtx).edit()
                 .remove(KEY_TOKEN)
                 .remove(KEY_TOKEN_ENC)
                 .remove(KEY_CURRENT_DEVICE_BOUND)
@@ -552,6 +731,9 @@ public class AppAuthManager {
                 .remove(KEY_REF_URL)
                 .remove(KEY_ENT_JSON)
                 .remove(KEY_ENT_SIG)
+                .remove(KEY_ENT_SYNC_ELAPSED_MS)
+                .remove(KEY_ENT_SYNC_WALL_SEC)
+                .remove(KEY_ENT_SYNC_BOOT_COUNT)
                 .remove(KEY_IS_BANNED)
                 .remove(KEY_BAN_REASON)
                 .remove(KEY_PREM_HUMAN)
@@ -559,16 +741,36 @@ public class AppAuthManager {
                 .remove(KEY_REF_STATS_JSON)
                 .remove(KEY_PENDING_EMAIL)
                 .apply();
+        MAIN.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    CookieManager cm = CookieManager.getInstance();
+                    if (cm != null) {
+                        cm.removeAllCookies(null);
+                        cm.flush();
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    WebStorage ws = WebStorage.getInstance();
+                    if (ws != null) {
+                        ws.deleteAllData();
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
         if (tok != null && !tok.isEmpty()) {
             EXEC.execute(new Runnable() {
                 @Override public void run() {
-                    try { postJson(ctx, "/auth/logout", new JSONObject(), tok); } catch (Exception ignored) {}
+                    try { postJson(appCtx, "/auth/logout", new JSONObject(), tok); } catch (Exception ignored) {}
                 }
             });
         }
     }
 
     public static void markBannedLocally(Context ctx, String reason) {
+        exitGuestMode();
+        cachedEntitlement = null;
         prefs(ctx).edit()
                 .putBoolean(KEY_IS_BANNED, true)
                 .putString(KEY_BAN_REASON, reason != null && !reason.isEmpty() ? reason : "Доступ закрыт администратором")
@@ -577,10 +779,16 @@ public class AppAuthManager {
                 .apply();
     }
 
+    public static long getLastSuccessfulBundleSyncMs() {
+        return lastSuccessfulBundleSyncMs;
+    }
+
     private static void saveAccountBundle(Context ctx, JSONObject d, String newToken) {
+        exitGuestMode();
         if (newToken != null && !newToken.isEmpty()) {
             saveAuthToken(ctx, newToken);
         }
+        cachedEntitlement = null;
         SharedPreferences.Editor ed = prefs(ctx).edit();
         if (d.has("account_id")) ed.putInt(KEY_ACCOUNT_ID, d.optInt("account_id", 0));
         if (d.has("email")) ed.putString(KEY_EMAIL, d.optString("email", ""));
@@ -593,6 +801,9 @@ public class AppAuthManager {
         if (d.has("referral_url")) ed.putString(KEY_REF_URL, d.optString("referral_url", ""));
         if (d.has("entitlement_json")) ed.putString(KEY_ENT_JSON, d.optString("entitlement_json", ""));
         if (d.has("entitlement_signature")) ed.putString(KEY_ENT_SIG, d.optString("entitlement_signature", ""));
+        ed.putLong(KEY_ENT_SYNC_ELAPSED_MS, SystemClock.elapsedRealtime());
+        ed.putLong(KEY_ENT_SYNC_WALL_SEC, System.currentTimeMillis() / 1000L);
+        ed.putInt(KEY_ENT_SYNC_BOOT_COUNT, getBootCount(ctx));
         ed.putBoolean(KEY_IS_BANNED, d.optBoolean("is_banned", false));
         ed.putString(KEY_BAN_REASON, d.optString("ban_reason", ""));
         ed.putString(KEY_PREM_HUMAN, d.optString("premium_until_human", ""));
@@ -618,6 +829,23 @@ public class AppAuthManager {
         if (d.optJSONObject("referral_stats") != null) ed.putString(KEY_REF_STATS_JSON, d.optJSONObject("referral_stats").toString());
         if (d.optBoolean("email_verified", false)) ed.remove(KEY_PENDING_EMAIL);
         ed.apply();
+        lastSuccessfulBundleSyncMs = System.currentTimeMillis();
+    }
+
+    public static String formatUserFriendlyNetworkError(Throwable e, String context) {
+        String ctxName = (context != null && !context.trim().isEmpty()) ? context.trim() : "auth";
+        String detail = (e != null) ? (e.getClass().getSimpleName() + ": " + e.getMessage()) : "unknown";
+        try {
+            AppLogger.w(TAG, "Network error [" + ctxName + "]: " + detail);
+        } catch (Throwable ignored) {}
+
+        if ("login".equals(ctxName) || "google".equals(ctxName)) {
+            return "Проблема со входом — не удалось связаться с сервером. Повторите попытку немного позднее.";
+        }
+        if ("register".equals(ctxName)) {
+            return "Не удалось завершить регистрацию из-за сбоя связи. Повторите попытку немного позднее.";
+        }
+        return "Проблема с подключением к серверу. Проверьте интернет и повторите попытку немного позднее.";
     }
 
     public static void register(final Context ctx, final String email, final String password, final String confirmPassword,
@@ -649,10 +877,12 @@ public class AppAuthManager {
                     res.requiresVerification = d.optBoolean("requires_verification", res.ok);
                     if (res.ok) {
                         setPendingVerifyEmail(ctx, email);
+                    } else if (res.httpCode >= 500 && res.message.trim().isEmpty()) {
+                        res.message = formatUserFriendlyNetworkError(new IOException("HTTP " + res.httpCode), "register");
                     }
                 } catch (Exception e) {
                     res.ok = false;
-                    res.message = "Ошибка сети: " + e.getMessage();
+                    res.message = formatUserFriendlyNetworkError(e, "register");
                 }
                 dispatch(cb, res);
             }
@@ -679,10 +909,287 @@ public class AppAuthManager {
                     if ("ERR_EMAIL_NOT_VERIFIED".equals(res.errorCode)) {
                         res.requiresVerification = true;
                         setPendingVerifyEmail(ctx, email);
+                    } else if (!res.ok && res.httpCode >= 500 && (res.message == null || res.message.trim().isEmpty())) {
+                        res.message = formatUserFriendlyNetworkError(new IOException("HTTP " + res.httpCode), "login");
                     }
                 } catch (Exception e) {
                     res.ok = false;
-                    res.message = "Ошибка сети: " + e.getMessage();
+                    res.message = formatUserFriendlyNetworkError(e, "login");
+                }
+                dispatch(cb, res);
+            }
+        });
+    }
+
+    public interface GoogleLoopbackCallback {
+        void onResult(String state, String code, String error);
+    }
+
+    public static String generatePkceVerifier() {
+        byte[] buf = new byte[32];
+        new SecureRandom().nextBytes(buf);
+        return Base64.encodeToString(buf, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+    }
+
+    public static String computePkceChallengeS256(String verifier) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] digest = md.digest(verifier.getBytes(StandardCharsets.US_ASCII));
+        return Base64.encodeToString(digest, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+    }
+
+    public static final class GoogleLoopbackServer {
+        private final ServerSocket serverSocket;
+        private final String redirectUri;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+
+        public GoogleLoopbackServer(final GoogleLoopbackCallback callback) throws IOException {
+            this.serverSocket = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+            this.serverSocket.setSoTimeout(180_000);
+            this.redirectUri = "http://127.0.0.1:" + this.serverSocket.getLocalPort() + "/callback";
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    runAcceptLoop(callback);
+                }
+            }, "GoogleOAuthLoopback");
+            t.setDaemon(true);
+            t.start();
+        }
+
+        public String getRedirectUri() {
+            return redirectUri;
+        }
+
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                try { serverSocket.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        private void runAcceptLoop(GoogleLoopbackCallback callback) {
+            try {
+                while (!closed.get()) {
+                    Socket sock = null;
+                    try {
+                        sock = serverSocket.accept();
+                        sock.setSoTimeout(5000);
+                        BufferedReader reader = new BufferedReader(
+                                new InputStreamReader(sock.getInputStream(), StandardCharsets.US_ASCII));
+                        String reqLine = reader.readLine();
+                        String line;
+                        while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                            // drain headers
+                        }
+                        String path = "/";
+                        if (reqLine != null) {
+                            String[] parts = reqLine.split(" ");
+                            if (parts.length >= 2) {
+                                path = parts[1];
+                            }
+                        }
+                        if (!path.startsWith("/callback")) {
+                            writeHttp(sock, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                            try { sock.close(); } catch (Throwable ignored) {}
+                            continue;
+                        }
+                        Uri parsed = Uri.parse("http://127.0.0.1" + path);
+                        final String state = parsed.getQueryParameter("state");
+                        final String code = parsed.getQueryParameter("code");
+                        final String error = parsed.getQueryParameter("error");
+
+                        String html = "<!doctype html><html><head><meta charset='utf-8'>"
+                                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                                + "<title>llazyrinVPN</title>"
+                                + "<style>body{background:#090F0C;color:#F8FAFC;font-family:sans-serif;text-align:center;padding:48px 20px;}"
+                                + "a{display:inline-block;margin-top:18px;padding:12px 24px;border-radius:12px;background:#10B981;color:#052A15;font-weight:700;text-decoration:none;}</style>"
+                                + "</head><body><h2>Вход через Google выполнен</h2>"
+                                + "<p>Возвращаем вас в приложение llazyrinVPN...</p>"
+                                + "<a href='llazyrinvpn://auth-google?local=1'>Вернуться в llazyrinVPN</a>"
+                                + "<script>setTimeout(function(){window.location.replace('llazyrinvpn://auth-google?local=1');},50);</script>"
+                                + "</body></html>";
+                        byte[] htmlBytes = html.getBytes(StandardCharsets.UTF_8);
+                        String resp = "HTTP/1.1 302 Found\r\n"
+                                + "Location: llazyrinvpn://auth-google?local=1\r\n"
+                                + "Cache-Control: no-store, private\r\n"
+                                + "Content-Type: text/html; charset=utf-8\r\n"
+                                + "Content-Length: " + htmlBytes.length + "\r\n"
+                                + "Connection: close\r\n\r\n";
+                        OutputStream os = sock.getOutputStream();
+                        os.write(resp.getBytes(StandardCharsets.US_ASCII));
+                        os.write(htmlBytes);
+                        os.flush();
+                        try { sock.close(); } catch (Throwable ignored) {}
+                        close();
+                        dispatchCallback(callback, state, code, error);
+                        return;
+                    } catch (java.net.SocketTimeoutException ste) {
+                        close();
+                        dispatchCallback(callback, "", "", "timeout");
+                        return;
+                    } catch (Throwable inner) {
+                        if (sock != null) {
+                            try { sock.close(); } catch (Throwable ignored) {}
+                        }
+                        if (closed.get()) {
+                            return;
+                        }
+                    }
+                }
+            } finally {
+                close();
+            }
+        }
+
+        private void writeHttp(Socket s, String raw) {
+            try {
+                OutputStream os = s.getOutputStream();
+                os.write(raw.getBytes(StandardCharsets.US_ASCII));
+                os.flush();
+            } catch (Throwable ignored) {}
+        }
+
+        private void dispatchCallback(final GoogleLoopbackCallback cb, final String state, final String code, final String error) {
+            if (cb == null) return;
+            MAIN.post(new Runnable() {
+                @Override
+                public void run() {
+                    cb.onResult(state, code, error);
+                }
+            });
+        }
+    }
+
+    public static void startGoogleAuth(final Context ctx, final String deviceModel, final String referralCode, final AuthCallback cb) {
+        startGoogleAuth(ctx, deviceModel, referralCode, null, null, cb);
+    }
+
+    public static void startGoogleAuth(final Context ctx, final String deviceModel, final String referralCode,
+                                       final String loopbackRedirectUri, final String codeChallenge, final AuthCallback cb) {
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                AuthResult res = new AuthResult();
+                try {
+                    String model = (deviceModel != null && !deviceModel.trim().isEmpty())
+                            ? deviceModel.trim() : (Build.MANUFACTURER + " " + Build.MODEL);
+                    JSONObject body = new JSONObject();
+                    body.put("device_id", getDeviceId(ctx));
+                    body.put("device_fingerprint", getDeviceFingerprint(ctx));
+                    body.put("device_model", model);
+                    body.put("referral_code", referralCode != null ? referralCode.trim() : "");
+                    body.put("app_version", AppUpdateManager.getAppVersionName(ctx));
+                    body.put("version_code", AppUpdateManager.getAppVersionCode(ctx));
+                    if (loopbackRedirectUri != null && !loopbackRedirectUri.trim().isEmpty()
+                            && codeChallenge != null && !codeChallenge.trim().isEmpty()) {
+                        body.put("flow", "loopback");
+                        body.put("redirect_uri", loopbackRedirectUri.trim());
+                        body.put("code_challenge", codeChallenge.trim());
+                        body.put("code_challenge_method", "S256");
+                    }
+
+                    JSONObject d = postJson(ctx, "/auth/google/start", body, null);
+                    res.httpCode = d.optInt("_http", 500);
+                    res.ok = d.optBoolean("ok", false);
+                    res.errorCode = d.optString("error", "");
+                    res.message = d.optString("message", "");
+                    res.authUrl = d.optString("auth_url", "");
+                    res.oauthState = d.optString("state", "");
+                    res.isBanned = d.optBoolean("is_banned", false) || "ERR_ACCOUNT_BANNED".equals(res.errorCode);
+                    res.banReason = d.optString("ban_reason", "");
+                    if (res.isBanned) {
+                        markBannedLocally(ctx, res.banReason);
+                    } else if ("ERR_GOOGLE_NOT_CONFIGURED".equals(res.errorCode) && res.message.trim().isEmpty()) {
+                        res.message = "Вход через Google временно недоступен";
+                    } else if (res.ok && res.authUrl.trim().isEmpty()) {
+                        res.ok = false;
+                        if (res.message.trim().isEmpty()) {
+                            res.message = formatUserFriendlyNetworkError(new IOException("Empty auth_url"), "google");
+                        }
+                    } else if (!res.ok && res.message.trim().isEmpty()) {
+                        res.message = formatUserFriendlyNetworkError(new IOException("HTTP " + res.httpCode), "google");
+                    }
+                } catch (Exception e) {
+                    res.ok = false;
+                    res.message = formatUserFriendlyNetworkError(e, "google");
+                }
+                dispatch(cb, res);
+            }
+        });
+    }
+
+    public static void exchangeGoogleCode(final Context ctx, final String state, final String code,
+                                          final String codeVerifier, final String deviceModel,
+                                          final String referralCode, final AuthCallback cb) {
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                AuthResult res = new AuthResult();
+                try {
+                    if (code == null || code.trim().isEmpty() || state == null || state.trim().isEmpty()) {
+                        res.ok = false;
+                        res.errorCode = "ERR_INVALID_CODE";
+                        res.message = "Не удалось завершить вход через Google. Повторите попытку.";
+                        dispatch(cb, res);
+                        return;
+                    }
+                    String model = (deviceModel != null && !deviceModel.trim().isEmpty())
+                            ? deviceModel.trim() : (Build.MANUFACTURER + " " + Build.MODEL);
+                    JSONObject body = new JSONObject();
+                    body.put("state", state.trim());
+                    body.put("code", code.trim());
+                    body.put("code_verifier", codeVerifier != null ? codeVerifier.trim() : "");
+                    body.put("device_id", getDeviceId(ctx));
+                    body.put("device_fingerprint", getDeviceFingerprint(ctx));
+                    body.put("device_model", model);
+                    body.put("referral_code", referralCode != null ? referralCode.trim() : "");
+                    body.put("app_version", AppUpdateManager.getAppVersionName(ctx));
+                    body.put("version_code", AppUpdateManager.getAppVersionCode(ctx));
+
+                    JSONObject d = postJson(ctx, "/auth/google/exchange-code", body, null);
+                    parseResponseIntoResult(ctx, d, res);
+                    if (!res.ok && res.httpCode >= 500 && (res.message == null || res.message.trim().isEmpty())) {
+                        res.message = formatUserFriendlyNetworkError(new IOException("HTTP " + res.httpCode), "google");
+                    }
+                } catch (Exception e) {
+                    res.ok = false;
+                    res.message = formatUserFriendlyNetworkError(e, "google");
+                }
+                dispatch(cb, res);
+            }
+        });
+    }
+
+    public static void exchangeGoogleHandoff(final Context ctx, final String handoff, final String deviceModel, final AuthCallback cb) {
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                AuthResult res = new AuthResult();
+                try {
+                    if (handoff == null || handoff.trim().isEmpty()) {
+                        res.ok = false;
+                        res.errorCode = "ERR_INVALID_HANDOFF";
+                        res.message = "Не удалось завершить вход через Google. Повторите попытку.";
+                        dispatch(cb, res);
+                        return;
+                    }
+                    String model = (deviceModel != null && !deviceModel.trim().isEmpty())
+                            ? deviceModel.trim() : (Build.MANUFACTURER + " " + Build.MODEL);
+                    JSONObject body = new JSONObject();
+                    body.put("handoff", handoff.trim());
+                    body.put("device_id", getDeviceId(ctx));
+                    body.put("device_fingerprint", getDeviceFingerprint(ctx));
+                    body.put("device_model", model);
+                    body.put("app_version", AppUpdateManager.getAppVersionName(ctx));
+                    body.put("version_code", AppUpdateManager.getAppVersionCode(ctx));
+
+                    JSONObject d = postJson(ctx, "/auth/google/exchange", body, null);
+                    parseResponseIntoResult(ctx, d, res);
+                    if (!res.ok && res.httpCode >= 500 && (res.message == null || res.message.trim().isEmpty())) {
+                        res.message = formatUserFriendlyNetworkError(new IOException("HTTP " + res.httpCode), "google");
+                    }
+                } catch (Exception e) {
+                    res.ok = false;
+                    res.message = formatUserFriendlyNetworkError(e, "google");
                 }
                 dispatch(cb, res);
             }
@@ -708,7 +1215,7 @@ public class AppAuthManager {
                     parseResponseIntoResult(ctx, d, res);
                 } catch (Exception e) {
                     res.ok = false;
-                    res.message = "Ошибка сети: " + e.getMessage();
+                    res.message = formatUserFriendlyNetworkError(e, "swap");
                 }
                 dispatch(cb, res);
             }
@@ -736,7 +1243,7 @@ public class AppAuthManager {
                     }
                 } catch (Exception e) {
                     res.ok = false;
-                    res.message = "Ошибка сети: " + e.getMessage();
+                    res.message = formatUserFriendlyNetworkError(e, "verify");
                 }
                 dispatch(cb, res);
             }
@@ -749,10 +1256,18 @@ public class AppAuthManager {
             public void run() {
                 AuthResult res = new AuthResult();
                 try {
+                    if (isGuestMode(ctx)) {
+                        res.ok = false;
+                        res.errorCode = "ERR_AUTH_REQUIRED";
+                        res.message = "Необходимо авторизоваться";
+                        dispatch(cb, res);
+                        return;
+                    }
                     String tok = getAuthToken(ctx);
                     if (tok == null || tok.isEmpty()) {
                         res.ok = false;
                         res.errorCode = "ERR_SESSION_INVALID";
+                        res.message = "Необходимо авторизоваться";
                         dispatch(cb, res);
                         return;
                     }
@@ -769,7 +1284,7 @@ public class AppAuthManager {
                     }
                 } catch (Exception e) {
                     res.ok = false;
-                    res.message = "Ошибка сети: " + e.getMessage();
+                    res.message = formatUserFriendlyNetworkError(e, "bind");
                 }
                 dispatch(cb, res);
             }
@@ -788,9 +1303,12 @@ public class AppAuthManager {
                     res.httpCode = d.optInt("_http", 500);
                     res.ok = d.optBoolean("ok", false);
                     res.message = d.optString("message", "");
+                    if (!res.ok && res.httpCode >= 500 && res.message.trim().isEmpty()) {
+                        res.message = formatUserFriendlyNetworkError(new IOException("HTTP " + res.httpCode), "verify");
+                    }
                 } catch (Exception e) {
                     res.ok = false;
-                    res.message = "Ошибка сети: " + e.getMessage();
+                    res.message = formatUserFriendlyNetworkError(e, "verify");
                 }
                 dispatch(cb, res);
             }
@@ -809,13 +1327,20 @@ public class AppAuthManager {
                     res.httpCode = d.optInt("_http", 500);
                     res.ok = d.optBoolean("ok", false);
                     res.message = d.optString("message", "");
+                    if (!res.ok && res.httpCode >= 500 && res.message.trim().isEmpty()) {
+                        res.message = formatUserFriendlyNetworkError(new IOException("HTTP " + res.httpCode), "forgot");
+                    }
                 } catch (Exception e) {
                     res.ok = false;
-                    res.message = "Ошибка сети: " + e.getMessage();
+                    res.message = formatUserFriendlyNetworkError(e, "forgot");
                 }
                 dispatch(cb, res);
             }
         });
+    }
+
+    public static void syncEntitlement(final Context ctx) {
+        syncEntitlement(ctx, null);
     }
 
     public static void syncEntitlement(final Context ctx, final AuthCallback cb) {
@@ -824,10 +1349,18 @@ public class AppAuthManager {
             public void run() {
                 AuthResult res = new AuthResult();
                 try {
+                    if (isGuestMode(ctx)) {
+                        res.ok = false;
+                        res.errorCode = "ERR_AUTH_REQUIRED";
+                        res.message = "Необходимо авторизоваться";
+                        dispatch(cb, res);
+                        return;
+                    }
                     String tok = getAuthToken(ctx);
                     if (tok == null || tok.isEmpty()) {
                         res.ok = false;
                         res.errorCode = "ERR_SESSION_INVALID";
+                        res.message = "Необходимо авторизоваться";
                         dispatch(cb, res);
                         return;
                     }
@@ -835,7 +1368,7 @@ public class AppAuthManager {
                     parseResponseIntoResult(ctx, d, res);
                 } catch (Exception e) {
                     res.ok = false;
-                    res.message = e.getMessage();
+                    res.message = formatUserFriendlyNetworkError(e, "sync");
                 }
                 dispatch(cb, res);
             }
@@ -848,14 +1381,29 @@ public class AppAuthManager {
             public void run() {
                 AuthResult res = new AuthResult();
                 try {
+                    if (isGuestMode(ctx)) {
+                        res.ok = false;
+                        res.errorCode = "ERR_AUTH_REQUIRED";
+                        res.message = "Необходимо авторизоваться";
+                        dispatch(cb, res);
+                        return;
+                    }
+                    String tok = getAuthToken(ctx);
+                    if (tok == null || tok.isEmpty()) {
+                        res.ok = false;
+                        res.errorCode = "ERR_SESSION_INVALID";
+                        res.message = "Необходимо авторизоваться";
+                        dispatch(cb, res);
+                        return;
+                    }
                     JSONObject body = new JSONObject();
                     body.put("code", code);
                     body.put("device_id", getDeviceId(ctx));
-                    JSONObject d = postJson(ctx, "/promo/redeem", body, getAuthToken(ctx));
+                    JSONObject d = postJson(ctx, "/promo/redeem", body, tok);
                     parseResponseIntoResult(ctx, d, res);
                 } catch (Exception e) {
                     res.ok = false;
-                    res.message = "Ошибка сети: " + e.getMessage();
+                    res.message = formatUserFriendlyNetworkError(e, "promo");
                 }
                 dispatch(cb, res);
             }
@@ -868,15 +1416,30 @@ public class AppAuthManager {
             public void run() {
                 AuthResult res = new AuthResult();
                 try {
+                    if (isGuestMode(ctx)) {
+                        res.ok = false;
+                        res.errorCode = "ERR_AUTH_REQUIRED";
+                        res.message = "Необходимо авторизоваться";
+                        dispatch(cb, res);
+                        return;
+                    }
+                    String tok = getAuthToken(ctx);
+                    if (tok == null || tok.isEmpty()) {
+                        res.ok = false;
+                        res.errorCode = "ERR_SESSION_INVALID";
+                        res.message = "Необходимо авторизоваться";
+                        dispatch(cb, res);
+                        return;
+                    }
                     JSONObject body = new JSONObject();
                     body.put("device_id", deviceIdToRemove);
-                    JSONObject d = postJson(ctx, "/account/devices/remove", body, getAuthToken(ctx));
+                    JSONObject d = postJson(ctx, "/account/devices/remove", body, tok);
                     res.httpCode = d.optInt("_http", 500);
                     res.ok = d.optBoolean("ok", false);
                     res.message = d.optString("message", d.optString("error", ""));
                 } catch (Exception e) {
                     res.ok = false;
-                    res.message = "Ошибка сети: " + e.getMessage();
+                    res.message = formatUserFriendlyNetworkError(e, "remove_device");
                 }
                 dispatch(cb, res);
             }
@@ -889,11 +1452,19 @@ public class AppAuthManager {
             public void run() {
                 final String fallbackUrl = "https://llazyrin.online/cabinet";
                 try {
+                    if (isGuestMode(ctx)) {
+                        MAIN.post(new Runnable() {
+                            @Override public void run() {
+                                if (cb != null) cb.onResult(false, "https://llazyrin.online/login", "Необходимо авторизоваться");
+                            }
+                        });
+                        return;
+                    }
                     String tok = getAuthToken(ctx);
                     if (tok == null || tok.isEmpty()) {
                         MAIN.post(new Runnable() {
                             @Override public void run() {
-                                if (cb != null) cb.onResult(false, "https://llazyrin.online/login", "Требуется вход");
+                                if (cb != null) cb.onResult(false, "https://llazyrin.online/login", "Необходимо авторизоваться");
                             }
                         });
                         return;
@@ -911,9 +1482,10 @@ public class AppAuthManager {
                         }
                     });
                 } catch (final Exception e) {
+                    final String friendly = formatUserFriendlyNetworkError(e, "handoff");
                     MAIN.post(new Runnable() {
                         @Override public void run() {
-                            if (cb != null) cb.onResult(false, fallbackUrl, e.getMessage());
+                            if (cb != null) cb.onResult(false, fallbackUrl, friendly);
                         }
                     });
                 }
@@ -926,6 +1498,9 @@ public class AppAuthManager {
         res.ok = d.optBoolean("ok", false);
         res.errorCode = d.optString("error", "");
         res.message = d.optString("message", res.errorCode);
+        if (!res.ok && res.httpCode >= 500 && (res.message == null || res.message.trim().isEmpty())) {
+            res.message = formatUserFriendlyNetworkError(new IOException("HTTP " + res.httpCode), "auth");
+        }
         res.isBanned = d.optBoolean("is_banned", false) || "ERR_ACCOUNT_BANNED".equals(res.errorCode);
         res.banReason = d.optString("ban_reason", "");
         res.swapToken = d.optString("swap_token", "");
@@ -948,16 +1523,16 @@ public class AppAuthManager {
     }
 
     private static JSONObject postJson(Context ctx, String path, JSONObject body, String bearer) throws Exception {
-        return requestJson(ctx, "POST", path, body, bearer, DEFAULT_DIRECT_CONNECT_MS, DEFAULT_DIRECT_READ_MS);
+        return requestJson(ctx, "POST", path, body, bearer, DEFAULT_DIRECT_CONNECT_MS, DEFAULT_DIRECT_READ_MS, false);
     }
 
     private static JSONObject postJsonWithTimeouts(Context ctx, String path, JSONObject body, String bearer,
                                                    int directConnectTimeoutMs, int directReadTimeoutMs) throws Exception {
-        return requestJson(ctx, "POST", path, body, bearer, directConnectTimeoutMs, directReadTimeoutMs);
+        return requestJson(ctx, "POST", path, body, bearer, directConnectTimeoutMs, directReadTimeoutMs, true);
     }
 
     private static JSONObject getJson(Context ctx, String path, String bearer) throws Exception {
-        return requestJson(ctx, "GET", path, null, bearer, DEFAULT_DIRECT_CONNECT_MS, DEFAULT_DIRECT_READ_MS);
+        return requestJson(ctx, "GET", path, null, bearer, DEFAULT_DIRECT_CONNECT_MS, DEFAULT_DIRECT_READ_MS, false);
     }
 
     private static boolean isAllowedApiHost(String host) {
@@ -968,8 +1543,412 @@ public class AppAuthManager {
                 || "cdn.llazyrin.online".equals(lower);
     }
 
-    private static JSONObject requestJson(Context ctx, String method, String path, JSONObject body, String bearer,
-                                          int directConnectTimeoutMs, int directReadTimeoutMs) throws Exception {
+    private static boolean hasWarmSession() {
+        synchronized (AUTH_XRAY_LOCK) {
+            return ephemeralController != null
+                    && ephemeralBridge != null
+                    && ephemeralBridge.isAlive()
+                    && ephemeralPort > 0
+                    && SystemClock.elapsedRealtime() < ephemeralExpiryElapsedMs;
+        }
+    }
+
+    private static String generateRandomAlphaNum(SecureRandom rng, int length) {
+        StringBuilder sb = new StringBuilder(length);
+        for (int i = 0; i < length; i++) {
+            sb.append(EPHEMERAL_CRED_ALPHABET.charAt(rng.nextInt(EPHEMERAL_CRED_ALPHABET.length())));
+        }
+        return sb.toString();
+    }
+
+    private static String buildBasicAuthHeader(String user, String pass) {
+        if (user == null || pass == null || user.isEmpty() || pass.isEmpty()) {
+            return "";
+        }
+        return "Basic " + Base64.encodeToString(
+                (user + ":" + pass).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+    }
+
+    private static void scheduleEphemeralShutdownLocked() {
+        if (ephemeralShutdownFuture != null) {
+            try { ephemeralShutdownFuture.cancel(false); } catch (Throwable ignored) {}
+            ephemeralShutdownFuture = null;
+        }
+        ephemeralExpiryElapsedMs = SystemClock.elapsedRealtime() + EPHEMERAL_IDLE_TTL_MS;
+        ephemeralShutdownFuture = EPHEMERAL_REAPER.schedule(new Runnable() {
+            @Override
+            public void run() {
+                synchronized (AUTH_XRAY_LOCK) {
+                    if (ephemeralController != null
+                            && SystemClock.elapsedRealtime() >= ephemeralExpiryElapsedMs) {
+                        AppLogger.i(TAG, "Shutting down idle ephemeral Xray auth proxy (90s TTL expired)");
+                        stopEphemeralSessionLocked();
+                    }
+                }
+            }
+        }, EPHEMERAL_IDLE_TTL_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private static void stopEphemeralSessionLocked() {
+        if (ephemeralShutdownFuture != null) {
+            try { ephemeralShutdownFuture.cancel(false); } catch (Throwable ignored) {}
+            ephemeralShutdownFuture = null;
+        }
+        if (ephemeralBridge != null) {
+            try { ephemeralBridge.stop(); } catch (Throwable ignored) {}
+            ephemeralBridge = null;
+        }
+        if (ephemeralController != null) {
+            try { ephemeralController.stopLoop(); } catch (Throwable ignored) {}
+            ephemeralController = null;
+        }
+        ephemeralPort = 0;
+        ephemeralUser = null;
+        ephemeralPass = null;
+        ephemeralAuthHeader = null;
+        ephemeralNodeKey = null;
+        ephemeralExpiryElapsedMs = 0L;
+    }
+
+    public static int getEphemeralProxyPort() {
+        synchronized (AUTH_XRAY_LOCK) {
+            return (ephemeralController != null && ephemeralBridge != null && ephemeralBridge.isAlive() && ephemeralPort > 0)
+                    ? ephemeralPort : -1;
+        }
+    }
+
+    public static String getEphemeralProxyUser() {
+        return ephemeralUser;
+    }
+
+    public static String getEphemeralProxyPass() {
+        return ephemeralPass;
+    }
+
+    public static int ensureWarmEphemeralProxyForCabinet(Context ctx) {
+        if (ctx == null) return -1;
+        final Context appCtx = ctx.getApplicationContext();
+        synchronized (AUTH_XRAY_LOCK) {
+            if (hasWarmSession() && waitForLoopbackPort(ephemeralPort, 150L)) {
+                try {
+                    GoblinVpnService.installLocalProxyAuthenticator();
+                    java.net.Proxy warmProxy = new java.net.Proxy(
+                            java.net.Proxy.Type.HTTP,
+                            new InetSocketAddress("127.0.0.1", ephemeralPort)
+                    );
+                    JSONObject probe = executeRequestJson(appCtx, "https://llazyrin.online", "GET", "/version/latest",
+                            null, null, warmProxy, ephemeralAuthHeader, 3000, 4000);
+                    if (probe.optInt("_http", 500) < 500) {
+                        scheduleEphemeralShutdownLocked();
+                        return ephemeralPort;
+                    }
+                } catch (Throwable ignored) {}
+                stopEphemeralSessionLocked();
+            }
+
+            ensureXrayCoreEnvReady(appCtx);
+            List<VpnServer> candidates = collectAuthProxyCandidates(appCtx);
+            VpnServer activeVpn = GoblinVpnService.getCurrentServer();
+            String excludeKey = activeVpn != null ? activeVpn.getServerKey() : null;
+            if (excludeKey != null && candidates.size() > 1) {
+                List<VpnServer> filtered = new ArrayList<VpnServer>(candidates.size());
+                for (VpnServer s : candidates) {
+                    if (s != null && !excludeKey.equalsIgnoreCase(s.getServerKey())) {
+                        filtered.add(s);
+                    }
+                }
+                if (!filtered.isEmpty()) {
+                    candidates = filtered;
+                }
+            }
+            List<VpnServer> ordered = pickFastAuthProxyNodes(candidates);
+            if (!ordered.isEmpty()) {
+                warmEphemeralSessionWithNodes(appCtx, ordered, true);
+                if (hasWarmSession()) {
+                    return ephemeralPort;
+                }
+            }
+            return -1;
+        }
+    }
+
+    public static PasswordAuthentication getEphemeralPasswordAuthentication(int port) {
+        if (port <= 0) return null;
+        String u = ephemeralUser;
+        String p = ephemeralPass;
+        int ep = ephemeralPort;
+        if (ep > 0 && port == ep && u != null && p != null && !u.isEmpty() && !p.isEmpty()) {
+            return new PasswordAuthentication(u, p.toCharArray());
+        }
+        return null;
+    }
+
+    private static LocalHttpProxyBridge.CredentialSupplier createEphemeralCredSupplier(
+            final String user, final String pass, final String authHeader) {
+        final LocalHttpProxyBridge.CredentialSnapshot snap =
+                new LocalHttpProxyBridge.CredentialSnapshot(user, pass, authHeader);
+        return new LocalHttpProxyBridge.CredentialSupplier() {
+            @Override public String getUser() { return user; }
+            @Override public String getPass() { return pass; }
+            @Override public String getAuthHeader() { return authHeader; }
+            @Override public LocalHttpProxyBridge.CredentialSnapshot getSnapshot() { return snap; }
+        };
+    }
+
+    public static void stopEphemeralAuthProxy() {
+        synchronized (AUTH_XRAY_LOCK) {
+            stopEphemeralSessionLocked();
+        }
+    }
+
+    public static void onNetworkStateChanged() {
+        directOriginsBlockedUntilMs = 0L;
+        lastWorkingAuthNode = null;
+        FAILED_AUTH_NODES.clear();
+        stopEphemeralAuthProxy();
+    }
+
+    private static boolean isAuthProxyCandidateUsable(VpnServer s) {
+        if (s == null || s.getHost() == null) {
+            return false;
+        }
+        String host = s.getHost().trim().toLowerCase(Locale.ROOT);
+        if (host.isEmpty() || host.endsWith(".trycloudflare.com")) {
+            return false;
+        }
+        String key = s.getServerKey();
+        if (key != null) {
+            Long blockedUntil = FAILED_AUTH_NODES.get(key);
+            if (blockedUntil != null) {
+                if (blockedUntil > SystemClock.elapsedRealtime()) {
+                    return false;
+                }
+                FAILED_AUTH_NODES.remove(key, blockedUntil);
+            }
+        }
+        return true;
+    }
+
+    private static void markAuthProxyNodeFailed(VpnServer node) {
+        if (node == null) {
+            return;
+        }
+        String key = node.getServerKey();
+        if (key != null && !key.isEmpty()) {
+            FAILED_AUTH_NODES.put(key, SystemClock.elapsedRealtime() + FAILED_AUTH_NODE_TTL_MS);
+            VpnServer lw = lastWorkingAuthNode;
+            if (lw != null && key.equals(lw.getServerKey())) {
+                lastWorkingAuthNode = null;
+            }
+        }
+    }
+
+    public static void prewarmAuthTransportAsync(final Context ctx) {
+        if (ctx == null) return;
+        final Context appCtx = ctx.getApplicationContext();
+        if (GoblinVpnService.isTunnelActuallyAlive(appCtx) || hasWarmSession()) {
+            return;
+        }
+        if (!prewarmInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (GoblinVpnService.isTunnelActuallyAlive(appCtx) || hasWarmSession()) {
+                        return;
+                    }
+                    boolean directOk = probeDirectOriginsReachable(appCtx);
+                    if (directOk) {
+                        directOriginsBlockedUntilMs = 0L;
+                        return;
+                    }
+                    directOriginsBlockedUntilMs = SystemClock.elapsedRealtime() + DIRECT_BLOCKED_TTL_MS;
+                    if (GoblinVpnService.isTunnelActuallyAlive(appCtx) || hasWarmSession()) {
+                        return;
+                    }
+                    ensureXrayCoreEnvReady(appCtx);
+                    List<VpnServer> candidates = collectAuthProxyCandidates(appCtx);
+                    List<VpnServer> ordered = pickFastAuthProxyNodes(candidates);
+                    if (ordered.isEmpty()) {
+                        return;
+                    }
+                    warmEphemeralSessionWithNodes(appCtx, ordered);
+                } catch (Throwable t) {
+                    AppLogger.d(TAG, "Auth transport prewarm skipped: " + t.getMessage());
+                } finally {
+                    prewarmInFlight.set(false);
+                }
+            }
+        });
+    }
+
+    private static boolean probeDirectOriginsReachable(final Context ctx) {
+        final CountDownLatch done = new CountDownLatch(API_ORIGINS.length);
+        final AtomicBoolean reachable = new AtomicBoolean(false);
+        for (int i = 0; i < API_ORIGINS.length; i++) {
+            final String origin = API_ORIGINS[i];
+            EXEC.execute(new Runnable() {
+                @Override
+                public void run() {
+                    HttpURLConnection conn = null;
+                    try {
+                        URL url = new URL(origin + "/api/app/version/latest");
+                        conn = (HttpURLConnection) url.openConnection();
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setConnectTimeout(DIRECT_RACE_CONNECT_MS);
+                        conn.setReadTimeout(DIRECT_RACE_CONNECT_MS);
+                        conn.setRequestMethod("GET");
+                        if (conn instanceof HttpsURLConnection) {
+                            HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+                            String host = url.getHost() != null ? url.getHost().toLowerCase(Locale.ROOT) : "";
+                            httpsConn.setSSLSocketFactory("llazyrin.online".equals(host)
+                                    ? AppUpdateManager.getPinnedSSLSocketFactory()
+                                    : AppUpdateManager.getProtectedSystemSSLSocketFactory());
+                            httpsConn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
+                        }
+                        int code = conn.getResponseCode();
+                        if (code > 0 && code < 500) {
+                            reachable.set(true);
+                            while (done.getCount() > 0) {
+                                done.countDown();
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (conn != null) {
+                            try { conn.disconnect(); } catch (Throwable ignored) {}
+                        }
+                        done.countDown();
+                    }
+                }
+            });
+        }
+        try {
+            done.await(DIRECT_RACE_CONNECT_MS + 100L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        return reachable.get();
+    }
+
+    private static void warmEphemeralSessionWithNodes(Context ctx, List<VpnServer> ordered) {
+        warmEphemeralSessionWithNodes(ctx, ordered, false);
+    }
+
+    private static void warmEphemeralSessionWithNodes(Context ctx, List<VpnServer> ordered, boolean allowWhileVpnAlive) {
+        if (ordered == null || ordered.isEmpty()) return;
+        synchronized (AUTH_XRAY_LOCK) {
+            if ((!allowWhileVpnAlive && GoblinVpnService.isTunnelActuallyAlive(ctx)) || hasWarmSession()) {
+                return;
+            }
+            ensureXrayCoreEnvReady(ctx);
+            SecureRandom rng = new SecureRandom();
+            int maxTries = Math.min(5, ordered.size());
+            for (int i = 0; i < maxTries; i++) {
+                if (!allowWhileVpnAlive && GoblinVpnService.isTunnelActuallyAlive(ctx)) {
+                    return;
+                }
+                VpnServer node = ordered.get(i);
+                CoreController cc = null;
+                LocalHttpProxyBridge bridge = null;
+                boolean kept = false;
+                boolean attemptFailed = false;
+                try {
+                    int socksPort = allocateFreeLoopbackPort();
+                    int localPort = allocateFreeLoopbackPort();
+                    if (localPort == socksPort) {
+                        localPort = allocateFreeLoopbackPort();
+                    }
+                    String localUser = generateRandomAlphaNum(rng, 16);
+                    String localPass = generateRandomAlphaNum(rng, 24);
+                    String cfg = XrayConfigGenerator.generateLocalProxyConfig(node, 0, socksPort, localUser, localPass);
+                    if (cfg == null || cfg.isEmpty()) {
+                        attemptFailed = true;
+                        continue;
+                    }
+
+                    cc = Libv2ray.newCoreController(new CoreCallbackHandler() {
+                        @Override public long startup() { return 0; }
+                        @Override public long shutdown() { return 0; }
+                        @Override public long onEmitStatus(long code, String msg) { return 0; }
+                    });
+                    cc.startLoop(cfg, 0);
+
+                    if (!waitForLoopbackPort(socksPort, 900L)) {
+                        attemptFailed = true;
+                        continue;
+                    }
+
+                    String authHeader = buildBasicAuthHeader(localUser, localPass);
+                    bridge = new LocalHttpProxyBridge(
+                            localPort,
+                            socksPort,
+                            createEphemeralCredSupplier(localUser, localPass, authHeader)
+                    );
+                    if (!bridge.start()) {
+                        attemptFailed = true;
+                        continue;
+                    }
+                    ephemeralPort = localPort;
+                    ephemeralUser = localUser;
+                    ephemeralPass = localPass;
+                    ephemeralAuthHeader = authHeader;
+                    GoblinVpnService.installLocalProxyAuthenticator();
+
+                    java.net.Proxy epProxy = new java.net.Proxy(
+                            java.net.Proxy.Type.HTTP,
+                            new InetSocketAddress("127.0.0.1", localPort)
+                    );
+                    JSONObject probe = executeRequestJson(ctx, "https://llazyrin.online", "GET", "/version/latest",
+                            null, null, epProxy, authHeader, 2500, 3500);
+                    int code = probe.optInt("_http", 500);
+                    if (code < 500) {
+                        ephemeralController = cc;
+                        ephemeralBridge = bridge;
+                        ephemeralNodeKey = node.getServerKey();
+                        lastWorkingAuthNode = node;
+                        if (ephemeralNodeKey != null) {
+                            FAILED_AUTH_NODES.remove(ephemeralNodeKey);
+                        }
+                        scheduleEphemeralShutdownLocked();
+                        kept = true;
+                        AppLogger.i(TAG, "⚡ Auth ephemeral Xray prewarmed via " + node.getHost() + ":" + node.getPort()
+                                + " on :" + localPort);
+                        return;
+                    }
+                    attemptFailed = true;
+                } catch (Throwable t) {
+                    attemptFailed = true;
+                    AppLogger.d(TAG, "Prewarm ephemeral node " + node.getHost() + " failed: " + t.getMessage());
+                } finally {
+                    if (!kept) {
+                        if (attemptFailed) {
+                            markAuthProxyNodeFailed(node);
+                        }
+                        if (ephemeralController == null) {
+                            ephemeralPort = 0;
+                            ephemeralUser = null;
+                            ephemeralPass = null;
+                            ephemeralAuthHeader = null;
+                        }
+                        if (bridge != null) {
+                            try { bridge.stop(); } catch (Throwable ignored) {}
+                        }
+                        if (cc != null) {
+                            try { cc.stopLoop(); } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static JSONObject requestJson(final Context ctx, final String method, final String path,
+                                          final JSONObject body, final String bearer,
+                                          int directConnectTimeoutMs, int directReadTimeoutMs,
+                                          boolean shortTimeout) throws Exception {
         boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(ctx);
         Exception lastErr = null;
         JSONObject lastServerErrorJson = null;
@@ -980,12 +1959,14 @@ public class AppAuthManager {
                     java.net.Proxy.Type.HTTP,
                     new java.net.InetSocketAddress("127.0.0.1", GoblinVpnService.getLocalHttpProxyPort())
             );
-            int pConn = (directConnectTimeoutMs <= HANDOFF_DIRECT_CONNECT_MS) ? directConnectTimeoutMs : PROXY_CONNECT_MS;
-            int pRead = (directConnectTimeoutMs <= HANDOFF_DIRECT_CONNECT_MS) ? directReadTimeoutMs : PROXY_READ_MS;
+            String vpnProxyAuth = GoblinVpnService.getLocalProxyAuthHeader();
+            int pConn = shortTimeout ? directConnectTimeoutMs : PROXY_CONNECT_MS;
+            int pRead = shortTimeout ? directReadTimeoutMs : PROXY_READ_MS;
             for (int i = 0; i < PROXY_API_ORIGINS.length; i++) {
                 String origin = PROXY_API_ORIGINS[i];
                 try {
-                    JSONObject res = executeRequestJson(ctx, origin, method, path, body, bearer, localHttpProxy, pConn, pRead);
+                    JSONObject res = executeRequestJson(ctx, origin, method, path, body, bearer,
+                            localHttpProxy, vpnProxyAuth, pConn, pRead);
                     int code = res.optInt("_http", 500);
                     if (code < 500) {
                         return res;
@@ -997,40 +1978,175 @@ public class AppAuthManager {
                     AppLogger.w(TAG, "API proxy request failed on " + origin + ": " + proxyErr.getMessage());
                 }
             }
+
+            for (int i = 0; i < API_ORIGINS.length; i++) {
+                String origin = API_ORIGINS[i];
+                int connMs = (i == 0) ? directConnectTimeoutMs : (shortTimeout ? 1800 : 2000);
+                int readMs = (i == 0) ? directReadTimeoutMs : (shortTimeout ? 2800 : 3000);
+                try {
+                    JSONObject res = executeRequestJson(ctx, origin, method, path, body, bearer,
+                            null, null, connMs, readMs);
+                    int code = res.optInt("_http", 500);
+                    if (code < 500) {
+                        return res;
+                    }
+                    lastServerErrorJson = res;
+                } catch (IOException directErr) {
+                    lastErr = directErr;
+                }
+            }
+
+            // Active VPN node itself may be tearing down TLS:443 to llazyrin.online: fall back to verified ephemeral Xray
+            if (lastServerErrorJson == null) {
+                try {
+                    JSONObject bypassRes = executeViaEphemeralXrayProxy(ctx, method, path, body, bearer, null, true);
+                    if (bypassRes != null) {
+                        return bypassRes;
+                    }
+                } catch (Exception bypassErr) {
+                    lastErr = bypassErr;
+                    AppLogger.w(TAG, "API ephemeral bypass while VPN active failed: " + bypassErr.getMessage());
+                }
+            }
+
+            if (lastServerErrorJson != null) {
+                return lastServerErrorJson;
+            }
+            if (lastErr != null) {
+                throw lastErr;
+            }
+            throw new IOException("All API origins failed");
         }
+
+        // VPN OFF: check negative cache before hitting blocked direct origins
+        if (SystemClock.elapsedRealtime() < directOriginsBlockedUntilMs
+                && (hasWarmSession() || lastWorkingAuthNode != null)) {
+            try {
+                JSONObject fastProxyRes = executeViaEphemeralXrayProxy(ctx, method, path, body, bearer, null);
+                if (fastProxyRes != null) {
+                    return fastProxyRes;
+                }
+            } catch (Exception xrayErr) {
+                lastErr = xrayErr;
+                AppLogger.w(TAG, "Cached-block ephemeral Xray request failed: " + xrayErr.getMessage());
+            }
+        }
+
+        // Parallel hedged direct race across llazyrin.online and cdn.llazyrin.online
+        final int raceConnMs = Math.min(directConnectTimeoutMs, DIRECT_RACE_CONNECT_MS);
+        final int raceReadMs = Math.min(directReadTimeoutMs, DIRECT_RACE_READ_MS);
+        final AtomicReference<JSONObject> directWinner = new AtomicReference<JSONObject>(null);
+        final AtomicReference<JSONObject> directServerErr = new AtomicReference<JSONObject>(null);
+        final AtomicReference<Exception> directErrRef = new AtomicReference<Exception>(null);
+        final AtomicBoolean hadDirectIoError = new AtomicBoolean(false);
+        final Object raceLock = new Object();
+        final int[] remainingDirect = new int[] { API_ORIGINS.length };
 
         for (int i = 0; i < API_ORIGINS.length; i++) {
-            String origin = API_ORIGINS[i];
-            int connMs;
-            int readMs;
-            if (i == 0) {
-                connMs = directConnectTimeoutMs;
-                readMs = directReadTimeoutMs;
-            } else if (i == 1) {
-                connMs = (directConnectTimeoutMs <= HANDOFF_DIRECT_CONNECT_MS) ? 1800 : 2000;
-                readMs = (directReadTimeoutMs <= HANDOFF_DIRECT_READ_MS) ? 2800 : 3000;
-            } else {
-                connMs = (directConnectTimeoutMs <= HANDOFF_DIRECT_CONNECT_MS) ? 2000 : 2500;
-                readMs = (directReadTimeoutMs <= HANDOFF_DIRECT_READ_MS) ? 3000 : 3500;
-            }
-            try {
-                JSONObject res = executeRequestJson(ctx, origin, method, path, body, bearer, null, connMs, readMs);
-                int code = res.optInt("_http", 500);
-                if (code < 500) {
-                    return res;
+            final String origin = API_ORIGINS[i];
+            EXEC.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        JSONObject res = executeRequestJson(ctx, origin, method, path, body, bearer,
+                                null, null, raceConnMs, raceReadMs);
+                        int code = res.optInt("_http", 500);
+                        if (code < 500) {
+                            directWinner.compareAndSet(null, res);
+                        } else {
+                            if (res.has("ok") || res.has("error") || res.has("message")) {
+                                directServerErr.compareAndSet(null, res);
+                            } else {
+                                hadDirectIoError.set(true);
+                                directErrRef.compareAndSet(null, new IOException("HTTP " + code + " from " + origin));
+                            }
+                            AppLogger.w(TAG, "API direct origin " + origin + " returned HTTP " + code);
+                        }
+                    } catch (IOException ioEx) {
+                        hadDirectIoError.set(true);
+                        directErrRef.compareAndSet(null, ioEx);
+                        AppLogger.w(TAG, "API direct request failed on " + origin + ": " + ioEx.getMessage());
+                    } catch (Exception ex) {
+                        directErrRef.compareAndSet(null, ex);
+                        AppLogger.w(TAG, "API direct request error on " + origin + ": " + ex.getMessage());
+                    } finally {
+                        synchronized (raceLock) {
+                            remainingDirect[0]--;
+                            raceLock.notifyAll();
+                        }
+                    }
                 }
-                lastServerErrorJson = res;
-                AppLogger.w(TAG, "API direct origin " + origin + " returned HTTP " + code + ", trying fallback...");
-            } catch (IOException directErr) {
-                lastErr = directErr;
-                AppLogger.w(TAG, "API direct request failed on " + origin + ": " + directErr.getMessage());
+            });
+        }
+
+        final long startWaitMs = SystemClock.elapsedRealtime();
+        final long prepickAtMs = startWaitMs + DIRECT_PREPICK_DELAY_MS;
+        final long hardDeadlineMs = startWaitMs + raceReadMs + 200L;
+        Future<List<VpnServer>> prePickedFuture = null;
+        final AtomicBoolean directSucceededFlag = new AtomicBoolean(false);
+
+        synchronized (raceLock) {
+            while (directWinner.get() == null && remainingDirect[0] > 0) {
+                long nowMs = SystemClock.elapsedRealtime();
+                if (nowMs >= hardDeadlineMs) {
+                    break;
+                }
+                if (prePickedFuture == null && nowMs >= prepickAtMs) {
+                    if (!hasWarmSession()) {
+                        prePickedFuture = EXEC.submit(new java.util.concurrent.Callable<List<VpnServer>>() {
+                            @Override
+                            public List<VpnServer> call() {
+                                if (directSucceededFlag.get()) {
+                                    return Collections.emptyList();
+                                }
+                                ensureXrayCoreEnvReady(ctx);
+                                List<VpnServer> candidates = collectAuthProxyCandidates(ctx);
+                                if (directSucceededFlag.get()) {
+                                    return Collections.emptyList();
+                                }
+                                return pickFastAuthProxyNodes(candidates);
+                            }
+                        });
+                    }
+                }
+                long nextWakeMs = (prePickedFuture == null) ? Math.min(prepickAtMs, hardDeadlineMs) : hardDeadlineMs;
+                long waitMs = nextWakeMs - nowMs;
+                if (waitMs > 0L) {
+                    try {
+                        raceLock.wait(waitMs);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
             }
         }
 
-        if (!vpnAlive && lastServerErrorJson == null) {
+        JSONObject winner = directWinner.get();
+        if (winner != null) {
+            directSucceededFlag.set(true);
+            directOriginsBlockedUntilMs = 0L;
+            return winner;
+        }
+
+        lastServerErrorJson = directServerErr.get();
+        if (directErrRef.get() != null) {
+            lastErr = directErrRef.get();
+        }
+        if (remainingDirect[0] > 0) {
+            hadDirectIoError.set(true);
+            if (lastErr == null) {
+                lastErr = new IOException("Direct API origins timed out");
+            }
+        }
+
+        if (lastServerErrorJson == null) {
             try {
-                JSONObject proxyRes = executeViaEphemeralXrayProxy(ctx, method, path, body, bearer);
+                JSONObject proxyRes = executeViaEphemeralXrayProxy(ctx, method, path, body, bearer, prePickedFuture);
                 if (proxyRes != null) {
+                    if (hadDirectIoError.get()) {
+                        directOriginsBlockedUntilMs = SystemClock.elapsedRealtime() + DIRECT_BLOCKED_TTL_MS;
+                    }
                     return proxyRes;
                 }
             } catch (Exception xrayErr) {
@@ -1051,16 +2167,45 @@ public class AppAuthManager {
     private static void ensureXrayCoreEnvReady(Context ctx) {
         if (coreEnvReady || ctx == null) return;
         try {
-            Context appCtx = ctx.getApplicationContext();
-            Seq.setContext(appCtx);
-            Libv2ray.initCoreEnv(appCtx.getFilesDir().getAbsolutePath(), "");
+            GoblinVpnService.ensureCoreEnvInitialized(ctx.getApplicationContext());
             coreEnvReady = true;
         } catch (Throwable t) {
             AppLogger.w(TAG, "initCoreEnv for auth fallback: " + t.getMessage());
         }
     }
 
+    private static void addUsableAuthCandidates(Map<String, VpnServer> dedup, List<VpnServer> src,
+                                                int maxFromSource, int totalCap) {
+        if (src == null || src.isEmpty() || dedup.size() >= totalCap) {
+            return;
+        }
+        int added = 0;
+        for (VpnServer s : src) {
+            if (dedup.size() >= totalCap || added >= maxFromSource) {
+                break;
+            }
+            if (!isAuthProxyCandidateUsable(s)) {
+                continue;
+            }
+            String key = s.getServerKey();
+            if (key != null && !dedup.containsKey(key)) {
+                dedup.put(key, s);
+                added++;
+            }
+        }
+    }
+
     private static List<VpnServer> collectAuthProxyCandidates(Context ctx) {
+        List<VpnServer> out = collectAuthProxyCandidatesInternal(ctx);
+        if (out.size() < 3 && !FAILED_AUTH_NODES.isEmpty()) {
+            FAILED_AUTH_NODES.clear();
+            out = collectAuthProxyCandidatesInternal(ctx);
+        }
+        return out;
+    }
+
+    private static List<VpnServer> collectAuthProxyCandidatesInternal(Context ctx) {
+        final int totalCap = 32;
         Map<String, VpnServer> dedup = new LinkedHashMap<String, VpnServer>();
         boolean cellular = false;
         try {
@@ -1070,38 +2215,26 @@ public class AppAuthManager {
         try {
             MobileProvenConfigStorage proven = MobileProvenConfigStorage.getInstance(ctx);
             List<VpnServer> provenList = cellular ? proven.getProvenMobileServers(false) : proven.getProvenWifiServers();
-            if (provenList != null) {
-                for (VpnServer s : provenList) {
-                    if (s != null && s.getHost() != null && dedup.size() < 16) {
-                        dedup.put(s.getServerKey(), s);
-                    }
-                }
-            }
+            addUsableAuthCandidates(dedup, provenList, 8, totalCap);
         } catch (Throwable ignored) {}
 
-        try {
-            List<VpnServer> wl = WhitelistPoolManager.getInstance(ctx).getMobileBypassServerPool(ctx);
-            if (wl != null) {
-                for (VpnServer s : wl) {
-                    if (s != null && s.getHost() != null && dedup.size() < 16 && !dedup.containsKey(s.getServerKey())) {
-                        dedup.put(s.getServerKey(), s);
-                    }
-                }
-            }
-        } catch (Throwable ignored) {}
+        if (!cellular) {
+            try {
+                addUsableAuthCandidates(dedup, CommunityPoolManager.getInstance(ctx).getTopCommunityServers(), 10, totalCap);
+            } catch (Throwable ignored) {}
+            try {
+                addUsableAuthCandidates(dedup, WhitelistPoolManager.getInstance(ctx).getMobileBypassServerPool(ctx), 10, totalCap);
+            } catch (Throwable ignored) {}
+        } else {
+            try {
+                addUsableAuthCandidates(dedup, WhitelistPoolManager.getInstance(ctx).getMobileBypassServerPool(ctx), 10, totalCap);
+            } catch (Throwable ignored) {}
+            try {
+                addUsableAuthCandidates(dedup, CommunityPoolManager.getInstance(ctx).getTopCommunityServers(), 10, totalCap);
+            } catch (Throwable ignored) {}
+        }
 
-        try {
-            List<VpnServer> top = CommunityPoolManager.getInstance(ctx).getTopCommunityServers();
-            if (top != null) {
-                for (VpnServer s : top) {
-                    if (s != null && s.getHost() != null && dedup.size() < 16 && !dedup.containsKey(s.getServerKey())) {
-                        dedup.put(s.getServerKey(), s);
-                    }
-                }
-            }
-        } catch (Throwable ignored) {}
-
-        if (dedup.size() < 6) {
+        if (dedup.size() < 8) {
             try (InputStream is = ctx.getApplicationContext().getAssets().open(WhitelistPoolManager.MOBILE_CONFIGS_CACHE_FILE)) {
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
                 byte[] buf = new byte[4096];
@@ -1110,13 +2243,7 @@ public class AppAuthManager {
                     bos.write(buf, 0, n);
                 }
                 List<VpnServer> bundled = VpnSubscriptionClient.parseSubscriptionContent(bos.toString("UTF-8"));
-                if (bundled != null) {
-                    for (VpnServer s : bundled) {
-                        if (s != null && s.getHost() != null && dedup.size() < 16 && !dedup.containsKey(s.getServerKey())) {
-                            dedup.put(s.getServerKey(), s);
-                        }
-                    }
-                }
+                addUsableAuthCandidates(dedup, bundled, totalCap, totalCap);
             } catch (Throwable ignored) {}
         }
 
@@ -1124,46 +2251,68 @@ public class AppAuthManager {
             try {
                 String rawSub = VpnSubscriptionClient.downloadSubscription(VpnSubscriptionClient.PRIMARY_SUB_URL, 2500);
                 List<VpnServer> subServers = VpnSubscriptionClient.parseSubscriptionContent(rawSub);
-                if (subServers != null) {
-                    for (VpnServer s : subServers) {
-                        if (s != null && s.getHost() != null && dedup.size() < 16 && !dedup.containsKey(s.getServerKey())) {
-                            dedup.put(s.getServerKey(), s);
-                        }
-                    }
-                }
+                addUsableAuthCandidates(dedup, subServers, totalCap, totalCap);
             } catch (Throwable ignored) {}
         }
 
         return new ArrayList<VpnServer>(dedup.values());
     }
 
+    private static final class ProbeNodeResult {
+        final VpnServer node;
+        final int rtt;
+
+        ProbeNodeResult(VpnServer node, int rtt) {
+            this.node = node;
+            this.rtt = rtt;
+        }
+    }
+
     private static List<VpnServer> pickFastAuthProxyNodes(List<VpnServer> pool) {
-        if (pool == null || pool.isEmpty()) return Collections.emptyList();
-        final int probeCount = Math.min(8, pool.size());
-        final List<VpnServer> readyNodes = Collections.synchronizedList(new ArrayList<VpnServer>());
+        List<VpnServer> workPool = new ArrayList<VpnServer>();
+        Set<String> seenKeys = new HashSet<String>();
+        VpnServer preferred = lastWorkingAuthNode;
+        if (isAuthProxyCandidateUsable(preferred) && seenKeys.add(preferred.getServerKey())) {
+            workPool.add(preferred);
+        }
+        if (pool != null) {
+            for (VpnServer s : pool) {
+                if (isAuthProxyCandidateUsable(s) && seenKeys.add(s.getServerKey())) {
+                    workPool.add(s);
+                }
+            }
+        }
+        if (workPool.isEmpty()) return Collections.emptyList();
+
+        final int probeCount = Math.min(12, workPool.size());
+        final List<ProbeNodeResult> readyNodes = Collections.synchronizedList(new ArrayList<ProbeNodeResult>());
         final List<VpnServer> tcpAliveNodes = Collections.synchronizedList(new ArrayList<VpnServer>());
         final AtomicBoolean stopSignal = new AtomicBoolean(false);
-        final CountDownLatch enoughLatch = new CountDownLatch(3);
-        final CountDownLatch allLatch = new CountDownLatch(probeCount);
-        ExecutorService probeExec = Executors.newFixedThreadPool(Math.min(probeCount, 8));
+        final CountDownLatch firstLatch = new CountDownLatch(1);
+        final AtomicInteger remaining = new AtomicInteger(probeCount);
+        final Object waitLock = new Object();
+        ExecutorService probeExec = Executors.newFixedThreadPool(Math.min(probeCount, 12));
 
         for (int i = 0; i < probeCount; i++) {
-            final VpnServer cand = pool.get(i);
+            final VpnServer cand = workPool.get(i);
             probeExec.execute(new Runnable() {
                 @Override
                 public void run() {
                     try {
                         if (stopSignal.get()) return;
-                        int rtt = ServerPinger.measureRealProxyDelay(cand, 2200, stopSignal);
+                        int rtt = ServerPinger.measureRealProxyDelay(cand, 2400, stopSignal);
                         if (rtt > 0) {
-                            readyNodes.add(cand);
-                            enoughLatch.countDown();
+                            readyNodes.add(new ProbeNodeResult(cand, rtt));
+                            firstLatch.countDown();
+                            synchronized (waitLock) {
+                                waitLock.notifyAll();
+                            }
                             return;
                         }
                         if (!stopSignal.get()) {
                             Socket tcp = new Socket();
                             try {
-                                tcp.connect(new InetSocketAddress(cand.getHost(), cand.getPort()), 1100);
+                                tcp.connect(new InetSocketAddress(cand.getHost(), cand.getPort()), 900);
                                 tcpAliveNodes.add(cand);
                             } finally {
                                 try { tcp.close(); } catch (Throwable ignored) {}
@@ -1171,15 +2320,29 @@ public class AppAuthManager {
                         }
                     } catch (Throwable ignored) {
                     } finally {
-                        allLatch.countDown();
+                        if (remaining.decrementAndGet() == 0) {
+                            firstLatch.countDown();
+                        }
+                        synchronized (waitLock) {
+                            waitLock.notifyAll();
+                        }
                     }
                 }
             });
         }
 
+        final long startMs = SystemClock.elapsedRealtime();
+        final long totalCapMs = 2800L;
         try {
-            if (!enoughLatch.await(2400L, TimeUnit.MILLISECONDS)) {
-                allLatch.await(300L, TimeUnit.MILLISECONDS);
+            if (firstLatch.await(totalCapMs, TimeUnit.MILLISECONDS) && !readyNodes.isEmpty()) {
+                long graceDeadlineMs = Math.min(startMs + totalCapMs, SystemClock.elapsedRealtime() + 250L);
+                synchronized (waitLock) {
+                    while (remaining.get() > 0) {
+                        long remMs = graceDeadlineMs - SystemClock.elapsedRealtime();
+                        if (remMs <= 0L) break;
+                        waitLock.wait(remMs);
+                    }
+                }
             }
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
@@ -1188,9 +2351,30 @@ public class AppAuthManager {
             probeExec.shutdownNow();
         }
 
-        List<VpnServer> out = new ArrayList<VpnServer>(readyNodes);
-        if (out.isEmpty()) {
-            out.addAll(tcpAliveNodes);
+        List<ProbeNodeResult> sortedReady;
+        synchronized (readyNodes) {
+            sortedReady = new ArrayList<ProbeNodeResult>(readyNodes);
+        }
+        Collections.sort(sortedReady, new Comparator<ProbeNodeResult>() {
+            @Override
+            public int compare(ProbeNodeResult a, ProbeNodeResult b) {
+                return Integer.compare(a.rtt, b.rtt);
+            }
+        });
+
+        List<VpnServer> out = new ArrayList<VpnServer>(sortedReady.size() + tcpAliveNodes.size());
+        Set<String> outKeys = new HashSet<String>();
+        for (ProbeNodeResult r : sortedReady) {
+            if (r.node != null && outKeys.add(r.node.getServerKey())) {
+                out.add(r.node);
+            }
+        }
+        synchronized (tcpAliveNodes) {
+            for (VpnServer s : tcpAliveNodes) {
+                if (s != null && outKeys.add(s.getServerKey())) {
+                    out.add(s);
+                }
+            }
         }
         return out;
     }
@@ -1203,15 +2387,23 @@ public class AppAuthManager {
     }
 
     private static boolean waitForLoopbackPort(int port, long maxWaitMs) {
-        long deadline = System.currentTimeMillis() + maxWaitMs;
-        while (System.currentTimeMillis() < deadline) {
+        final long[] backoffMs = new long[] { 15L, 25L, 40L, 60L };
+        long deadline = SystemClock.elapsedRealtime() + maxWaitMs;
+        int attempt = 0;
+        while (SystemClock.elapsedRealtime() < deadline) {
             Socket s = new Socket();
             try {
-                s.connect(new InetSocketAddress("127.0.0.1", port), 120);
+                s.connect(new InetSocketAddress("127.0.0.1", port), 100);
                 return true;
             } catch (IOException ignored) {
+                long remaining = deadline - SystemClock.elapsedRealtime();
+                if (remaining <= 0L) {
+                    break;
+                }
+                long sleepMs = Math.min(remaining, backoffMs[Math.min(attempt, backoffMs.length - 1)]);
+                attempt++;
                 try {
-                    Thread.sleep(75L);
+                    Thread.sleep(sleepMs);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     return false;
@@ -1224,35 +2416,108 @@ public class AppAuthManager {
     }
 
     private static JSONObject executeViaEphemeralXrayProxy(Context ctx, String method, String path,
-                                                            JSONObject body, String bearer) throws Exception {
+                                                            JSONObject body, String bearer,
+                                                            Future<List<VpnServer>> prePickedFuture) throws Exception {
+        return executeViaEphemeralXrayProxy(ctx, method, path, body, bearer, prePickedFuture, false);
+    }
+
+    private static JSONObject executeViaEphemeralXrayProxy(Context ctx, String method, String path,
+                                                            JSONObject body, String bearer,
+                                                            Future<List<VpnServer>> prePickedFuture,
+                                                            boolean forceBypassActiveVpn) throws Exception {
         synchronized (AUTH_XRAY_LOCK) {
-            if (GoblinVpnService.isTunnelActuallyAlive(ctx)) {
+            if (!forceBypassActiveVpn && GoblinVpnService.isTunnelActuallyAlive(ctx)) {
                 GoblinVpnService.installLocalProxyAuthenticator();
                 java.net.Proxy activeProxy = new java.net.Proxy(
                         java.net.Proxy.Type.HTTP,
                         new InetSocketAddress("127.0.0.1", GoblinVpnService.getLocalHttpProxyPort())
                 );
-                return executeRequestJson(ctx, "https://llazyrin.online", method, path, body, bearer, activeProxy, PROXY_CONNECT_MS, PROXY_READ_MS);
+                return executeRequestJson(ctx, "https://llazyrin.online", method, path, body, bearer,
+                        activeProxy, GoblinVpnService.getLocalProxyAuthHeader(), PROXY_CONNECT_MS, PROXY_READ_MS);
             }
 
-            AppLogger.i(TAG, "⚡ Direct auth origins timed out with VPN OFF; spinning up ephemeral Xray auth proxy...");
+            if (hasWarmSession() && waitForLoopbackPort(ephemeralPort, 100L)) {
+                String warmNodeKey = ephemeralNodeKey;
+                try {
+                    GoblinVpnService.installLocalProxyAuthenticator();
+                    java.net.Proxy warmProxy = new java.net.Proxy(
+                            java.net.Proxy.Type.HTTP,
+                            new InetSocketAddress("127.0.0.1", ephemeralPort)
+                    );
+                    JSONObject warmRes = executeRequestJson(ctx, "https://llazyrin.online", method, path, body, bearer,
+                            warmProxy, ephemeralAuthHeader, 4500, 7500);
+                    int warmCode = warmRes.optInt("_http", 500);
+                    if (warmCode < 500) {
+                        scheduleEphemeralShutdownLocked();
+                        AppLogger.i(TAG, "⚡ Reused warm ephemeral Xray auth proxy on :" + ephemeralPort + " (HTTP " + warmCode + ")");
+                        return warmRes;
+                    }
+                } catch (Exception warmErr) {
+                    AppLogger.w(TAG, "Warm ephemeral Xray session failed, rotating node: " + warmErr.getMessage());
+                }
+                if (warmNodeKey != null && !warmNodeKey.isEmpty()) {
+                    FAILED_AUTH_NODES.put(warmNodeKey, SystemClock.elapsedRealtime() + FAILED_AUTH_NODE_TTL_MS);
+                    VpnServer lw = lastWorkingAuthNode;
+                    if (lw != null && warmNodeKey.equals(lw.getServerKey())) {
+                        lastWorkingAuthNode = null;
+                    }
+                }
+                stopEphemeralSessionLocked();
+            } else if (ephemeralController != null) {
+                stopEphemeralSessionLocked();
+            }
+
+            AppLogger.i(TAG, "⚡ Direct auth origins failed with VPN OFF; spinning up ephemeral Xray auth proxy...");
             ensureXrayCoreEnvReady(ctx);
 
-            List<VpnServer> candidates = collectAuthProxyCandidates(ctx);
-            List<VpnServer> ordered = pickFastAuthProxyNodes(candidates);
+            List<VpnServer> ordered = null;
+            if (prePickedFuture != null) {
+                try {
+                    ordered = prePickedFuture.get(2900L, TimeUnit.MILLISECONDS);
+                } catch (Throwable ignored) {}
+            }
+            if (ordered == null || ordered.isEmpty()) {
+                List<VpnServer> candidates = collectAuthProxyCandidates(ctx);
+                if (forceBypassActiveVpn) {
+                    VpnServer activeVpn = GoblinVpnService.getCurrentServer();
+                    String exKey = activeVpn != null ? activeVpn.getServerKey() : null;
+                    if (exKey != null && candidates.size() > 1) {
+                        List<VpnServer> filtered = new ArrayList<VpnServer>(candidates.size());
+                        for (VpnServer s : candidates) {
+                            if (s != null && !exKey.equalsIgnoreCase(s.getServerKey())) {
+                                filtered.add(s);
+                            }
+                        }
+                        if (!filtered.isEmpty()) candidates = filtered;
+                    }
+                }
+                ordered = pickFastAuthProxyNodes(candidates);
+            }
             if (ordered.isEmpty()) {
                 throw new IOException("Нет доступных прокси-узлов для входа без VPN");
             }
 
+            SecureRandom rng = new SecureRandom();
             Exception lastProxyErr = null;
-            int maxTries = Math.min(3, ordered.size());
+            int maxTries = Math.min(6, ordered.size());
             for (int i = 0; i < maxTries; i++) {
                 VpnServer node = ordered.get(i);
                 CoreController cc = null;
+                LocalHttpProxyBridge bridge = null;
+                boolean kept = false;
                 try {
+                    int socksPort = allocateFreeLoopbackPort();
                     int localPort = allocateFreeLoopbackPort();
-                    String cfg = XrayConfigGenerator.generateLocalProxyConfig(node, localPort);
-                    if (cfg == null || cfg.isEmpty()) continue;
+                    if (localPort == socksPort) {
+                        localPort = allocateFreeLoopbackPort();
+                    }
+                    String localUser = generateRandomAlphaNum(rng, 16);
+                    String localPass = generateRandomAlphaNum(rng, 24);
+                    String cfg = XrayConfigGenerator.generateLocalProxyConfig(node, 0, socksPort, localUser, localPass);
+                    if (cfg == null || cfg.isEmpty()) {
+                        markAuthProxyNodeFailed(node);
+                        continue;
+                    }
 
                     cc = Libv2ray.newCoreController(new CoreCallbackHandler() {
                         @Override public long startup() { return 0; }
@@ -1261,27 +2526,65 @@ public class AppAuthManager {
                     });
                     cc.startLoop(cfg, 0);
 
-                    if (!waitForLoopbackPort(localPort, 900L)) {
-                        throw new IOException("Ephemeral Xray HTTP inbound failed to bind :" + localPort);
+                    if (!waitForLoopbackPort(socksPort, 900L)) {
+                        throw new IOException("Ephemeral Xray SOCKS5 inbound failed to bind :" + socksPort);
                     }
+
+                    String authHeader = buildBasicAuthHeader(localUser, localPass);
+                    bridge = new LocalHttpProxyBridge(
+                            localPort,
+                            socksPort,
+                            createEphemeralCredSupplier(localUser, localPass, authHeader)
+                    );
+                    if (!bridge.start()) {
+                        throw new IOException("Ephemeral LocalHttpProxyBridge failed to bind :" + localPort);
+                    }
+                    ephemeralPort = localPort;
+                    ephemeralUser = localUser;
+                    ephemeralPass = localPass;
+                    ephemeralAuthHeader = authHeader;
+                    GoblinVpnService.installLocalProxyAuthenticator();
 
                     java.net.Proxy epProxy = new java.net.Proxy(
                             java.net.Proxy.Type.HTTP,
                             new InetSocketAddress("127.0.0.1", localPort)
                     );
-                    JSONObject res = executeRequestJson(ctx, "https://llazyrin.online", method, path, body, bearer, epProxy, 4500, 7500);
+                    JSONObject res = executeRequestJson(ctx, "https://llazyrin.online", method, path, body, bearer,
+                            epProxy, authHeader, 3500, 5500);
                     int code = res.optInt("_http", 500);
                     if (code < 500) {
+                        ephemeralController = cc;
+                        ephemeralBridge = bridge;
+                        ephemeralNodeKey = node.getServerKey();
+                        lastWorkingAuthNode = node;
+                        if (ephemeralNodeKey != null) {
+                            FAILED_AUTH_NODES.remove(ephemeralNodeKey);
+                        }
+                        scheduleEphemeralShutdownLocked();
+                        kept = true;
                         AppLogger.i(TAG, "⚡ Auth ephemeral Xray fallback SUCCEEDED via " + node.getHost() + ":" + node.getPort() + " (HTTP " + code + ")");
                         return res;
                     }
                     lastProxyErr = new IOException("Origin returned HTTP " + code + " via " + node.getHost());
+                    markAuthProxyNodeFailed(node);
                 } catch (Exception ex) {
                     lastProxyErr = ex;
+                    markAuthProxyNodeFailed(node);
                     AppLogger.w(TAG, "Auth ephemeral Xray attempt via " + node.getHost() + " failed: " + ex.getMessage());
                 } finally {
-                    if (cc != null) {
-                        try { cc.stopLoop(); } catch (Throwable ignored) {}
+                    if (!kept) {
+                        if (ephemeralController == null) {
+                            ephemeralPort = 0;
+                            ephemeralUser = null;
+                            ephemeralPass = null;
+                            ephemeralAuthHeader = null;
+                        }
+                        if (bridge != null) {
+                            try { bridge.stop(); } catch (Throwable ignored) {}
+                        }
+                        if (cc != null) {
+                            try { cc.stopLoop(); } catch (Throwable ignored) {}
+                        }
                     }
                 }
             }
@@ -1293,7 +2596,7 @@ public class AppAuthManager {
     }
 
     private static JSONObject executeRequestJson(Context ctx, String originBase, String method, String path, JSONObject body,
-                                                 String bearer, java.net.Proxy proxy,
+                                                 String bearer, java.net.Proxy proxy, String proxyAuthHeader,
                                                  int connectTimeoutMs, int readTimeoutMs) throws Exception {
         String currentUrl = originBase + "/api/app" + path;
         String currentMethod = method;
@@ -1322,11 +2625,8 @@ public class AppAuthManager {
             conn.setRequestProperty("X-App-Version-Code", String.valueOf(AppUpdateManager.getAppVersionCode(ctx)));
             conn.setRequestProperty("X-Device-Id", getDeviceId(ctx));
             conn.setRequestProperty("User-Agent", "llazyrinVPN/" + AppUpdateManager.getAppVersionName(ctx) + " (Android)");
-            if (proxy != null) {
-                String proxyAuth = GoblinVpnService.getLocalProxyAuthHeader();
-                if (proxyAuth != null && !proxyAuth.isEmpty()) {
-                    conn.setRequestProperty("Proxy-Authorization", proxyAuth);
-                }
+            if (proxy != null && proxyAuthHeader != null && !proxyAuthHeader.isEmpty()) {
+                conn.setRequestProperty("Proxy-Authorization", proxyAuthHeader);
             }
             if (bearer != null && !bearer.isEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer " + bearer);

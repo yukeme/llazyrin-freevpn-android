@@ -119,6 +119,7 @@ public class AppAuthManager {
     private static volatile boolean coreEnvReady = false;
     private static volatile long directOriginsBlockedUntilMs = 0L;
     private static volatile boolean lastApiCallUsedEphemeral = false;
+    private static volatile String lastSuccessfulApiOrigin = "https://llazyrin.online";
     private static volatile VpnServer lastWorkingAuthNode = null;
     private static final long FAILED_AUTH_NODE_TTL_MS = 180_000L;
     private static final ConcurrentHashMap<String, Long> FAILED_AUTH_NODES = new ConcurrentHashMap<String, Long>();
@@ -1451,7 +1452,7 @@ public class AppAuthManager {
         EXEC.execute(new Runnable() {
             @Override
             public void run() {
-                final String fallbackUrl = "https://llazyrin.online/cabinet";
+                final String fallbackUrl = getPreferredCabinetOrigin() + "/cabinet";
                 try {
                     if (isGuestMode(ctx)) {
                         MAIN.post(new Runnable() {
@@ -1472,7 +1473,14 @@ public class AppAuthManager {
                     }
                     JSONObject d = postJson(ctx, "/account/cabinet-handoff", new JSONObject(), tok);
                     final boolean ok = d.optBoolean("ok", false);
-                    final String url = d.optString("handoff_url", "");
+                    String rawUrl = d.optString("handoff_url", "");
+                    if (ok && !rawUrl.isEmpty()
+                            && !lastApiCallUsedEphemeral
+                            && "https://cdn.llazyrin.online".equals(lastSuccessfulApiOrigin)
+                            && rawUrl.startsWith("https://llazyrin.online/")) {
+                        rawUrl = "https://cdn.llazyrin.online/" + rawUrl.substring("https://llazyrin.online/".length());
+                    }
+                    final String url = rawUrl;
                     final String msg = d.optString("message", d.optString("error", ""));
                     MAIN.post(new Runnable() {
                         @Override public void run() {
@@ -1639,6 +1647,12 @@ public class AppAuthManager {
 
     public static boolean areDirectOriginsLikelyBlocked() {
         return SystemClock.elapsedRealtime() < directOriginsBlockedUntilMs;
+    }
+
+    public static String getPreferredCabinetOrigin() {
+        return "https://cdn.llazyrin.online".equals(lastSuccessfulApiOrigin)
+                ? "https://cdn.llazyrin.online"
+                : "https://llazyrin.online";
     }
 
     public static void touchEphemeralSession() {
@@ -1994,6 +2008,7 @@ public class AppAuthManager {
                     int code = res.optInt("_http", 500);
                     if (code < 500) {
                         lastApiCallUsedEphemeral = false;
+                        lastSuccessfulApiOrigin = origin;
                         return res;
                     }
                     lastServerErrorJson = res;
@@ -2014,6 +2029,7 @@ public class AppAuthManager {
                     int code = res.optInt("_http", 500);
                     if (code < 500) {
                         lastApiCallUsedEphemeral = false;
+                        lastSuccessfulApiOrigin = origin;
                         return res;
                     }
                     lastServerErrorJson = res;
@@ -2028,6 +2044,7 @@ public class AppAuthManager {
                     JSONObject bypassRes = executeViaEphemeralXrayProxy(ctx, method, path, body, bearer, null, true);
                     if (bypassRes != null) {
                         lastApiCallUsedEphemeral = true;
+                        lastSuccessfulApiOrigin = "https://llazyrin.online";
                         return bypassRes;
                     }
                 } catch (Exception bypassErr) {
@@ -2052,6 +2069,7 @@ public class AppAuthManager {
                 JSONObject fastProxyRes = executeViaEphemeralXrayProxy(ctx, method, path, body, bearer, null);
                 if (fastProxyRes != null) {
                     lastApiCallUsedEphemeral = true;
+                    lastSuccessfulApiOrigin = "https://llazyrin.online";
                     return fastProxyRes;
                 }
             } catch (Exception xrayErr) {
@@ -2064,6 +2082,7 @@ public class AppAuthManager {
         final int raceConnMs = Math.min(directConnectTimeoutMs, DIRECT_RACE_CONNECT_MS);
         final int raceReadMs = Math.min(directReadTimeoutMs, DIRECT_RACE_READ_MS);
         final AtomicReference<JSONObject> directWinner = new AtomicReference<JSONObject>(null);
+        final AtomicReference<String> directWinnerOrigin = new AtomicReference<String>("https://llazyrin.online");
         final AtomicReference<JSONObject> directServerErr = new AtomicReference<JSONObject>(null);
         final AtomicReference<Exception> directErrRef = new AtomicReference<Exception>(null);
         final AtomicBoolean hadDirectIoError = new AtomicBoolean(false);
@@ -2080,7 +2099,9 @@ public class AppAuthManager {
                                 null, null, raceConnMs, raceReadMs);
                         int code = res.optInt("_http", 500);
                         if (code < 500) {
-                            directWinner.compareAndSet(null, res);
+                            if (directWinner.compareAndSet(null, res)) {
+                                directWinnerOrigin.set(origin);
+                            }
                         } else {
                             if (res.has("ok") || res.has("error") || res.has("message")) {
                                 directServerErr.compareAndSet(null, res);
@@ -2155,6 +2176,7 @@ public class AppAuthManager {
             directSucceededFlag.set(true);
             directOriginsBlockedUntilMs = 0L;
             lastApiCallUsedEphemeral = false;
+            lastSuccessfulApiOrigin = directWinnerOrigin.get();
             return winner;
         }
 
@@ -2177,6 +2199,7 @@ public class AppAuthManager {
                         directOriginsBlockedUntilMs = SystemClock.elapsedRealtime() + DIRECT_BLOCKED_TTL_MS;
                     }
                     lastApiCallUsedEphemeral = true;
+                    lastSuccessfulApiOrigin = "https://llazyrin.online";
                     return proxyRes;
                 }
             } catch (Exception xrayErr) {

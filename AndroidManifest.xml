@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="ru.llazyrin.goblinvpn"
-    android:versionCode="95"
-    android:versionName="3.1.13">
+    android:versionCode="96"
+    android:versionName="3.1.14">
 
     <uses-sdk
         android:minSdkVersion="21"
@@ -52,6 +52,9 @@
                 <data
                     android:scheme="llazyrinvpn"
                     android:host="payment-return" />
+                <data
+                    android:scheme="llazyrinvpn"
+                    android:host="auth-google" />
             </intent-filter>
         </activity>
 

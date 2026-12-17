@@ -76,6 +76,8 @@ public class ServerPinger {
 
     public static final String HTTP_204_CLOUDFLARE = "http://cp.cloudflare.com/generate_204";
     public static final String HTTP_204_GSTATIC = "http://connectivitycheck.gstatic.com/generate_204";
+    public static final String HTTPS_204_CLOUDFLARE = "https://cp.cloudflare.com/generate_204";
+    public static final String HTTPS_204_GSTATIC = "https://www.gstatic.com/generate_204";
 
     private static final int WORKER_THREADS = 16;
     private static final int MAX_WORKER_THREADS = 40;
@@ -153,6 +155,7 @@ public class ServerPinger {
     }
 
     private static volatile SSLSocketFactory trustAllSocketFactory = null;
+    private static final AtomicBoolean liveHealthProbeInFlight = new AtomicBoolean(false);
 
     public interface SinglePingCallback {
         void onResult(int pingMs);
@@ -541,25 +544,33 @@ public class ServerPinger {
      * which invokes coreController.measureDelay() directly inside the active Xray outbound handler.
      */
     public static int checkLiveTunnelHealth(boolean isCellular) {
-        // 1. Primary endpoint: fast Google connectivitycheck 204 through active Xray tunnel
-        int rtt = GoblinVpnService.measureActiveTunnelDelay(HTTP_204_GSTATIC);
-        if (rtt > 0) {
-            return clampRealisticPing(rtt, "gstatic_active_tunnel");
+        if (!liveHealthProbeInFlight.compareAndSet(false, true)) {
+            return -1;
         }
+        try {
+            // 1. Primary endpoint: HTTPS:443 Cloudflare 204 through active Xray tunnel (bounded 3500ms)
+            // Using HTTPS rejects DPI/HTTP-80-only nodes that tear down TLS:443 traffic.
+            int rtt = GoblinVpnService.measureActiveTunnelDelay(HTTPS_204_CLOUDFLARE, 3500);
+            if (rtt > 0) {
+                return clampRealisticPing(rtt, "cloudflare_https_tunnel");
+            }
 
-        // 2. Secondary endpoint: Cloudflare generate_204 through active Xray tunnel
-        rtt = GoblinVpnService.measureActiveTunnelDelay(HTTP_204_CLOUDFLARE);
-        if (rtt > 0) {
-            return clampRealisticPing(rtt, "cloudflare_active_tunnel");
+            // 2. Secondary endpoint: HTTPS:443 Google gstatic 204 through active Xray tunnel (bounded 3500ms)
+            rtt = GoblinVpnService.measureActiveTunnelDelay(HTTPS_204_GSTATIC, 3500);
+            if (rtt > 0) {
+                return clampRealisticPing(rtt, "gstatic_https_tunnel");
+            }
+
+            // 3. Tertiary endpoint: Telegram API through active Xray tunnel (bounded 3500ms)
+            rtt = GoblinVpnService.measureActiveTunnelDelay(TELEGRAM_API_URL, 3500);
+            if (rtt > 0) {
+                return clampRealisticPing(rtt, "telegram_active_tunnel");
+            }
+
+            return -1;
+        } finally {
+            liveHealthProbeInFlight.set(false);
         }
-
-        // 3. Tertiary endpoint: Telegram API through active Xray tunnel
-        rtt = GoblinVpnService.measureActiveTunnelDelay(TELEGRAM_API_URL);
-        if (rtt > 0) {
-            return clampRealisticPing(rtt, "telegram_active_tunnel");
-        }
-
-        return -1;
     }
 
     public static void checkLiveTunnelHealthAsync(final boolean isCellular, final SinglePingCallback callback) {
@@ -641,19 +652,106 @@ public class ServerPinger {
         return measureRealProxyDelay(server, timeoutMs, skipTcpPreflight, null);
     }
 
+    public static boolean preflightTlsSingle(VpnServer server, int timeoutMs) {
+        if (server == null) return false;
+        String host = server.getHost();
+        int port = server.getPort();
+        if (host == null || host.trim().isEmpty() || port <= 0 || port > 65535) {
+            return false;
+        }
+        String trimmedHost = host.trim();
+        if (VpnServer.isCloudflareCdnHost(trimmedHost)
+                || trimmedHost.startsWith("172.64.") || trimmedHost.startsWith("172.67.") || trimmedHost.startsWith("104.")
+                || "spacex.com".equalsIgnoreCase(trimmedHost) || "87.228.101.3".equals(trimmedHost)) {
+            return false;
+        }
+        int effTimeout = (timeoutMs > 0 && timeoutMs <= 1200) ? timeoutMs : 1200;
+        SSLSocketFactory sslFactory = getTrustAllSocketFactory();
+        if (sslFactory == null) {
+            return false;
+        }
+        Socket plainSocket = null;
+        SSLSocket sslSocket = null;
+        long startNs = System.nanoTime();
+        try {
+            plainSocket = new Socket();
+            GoblinVpnService.protectSocket(plainSocket);
+            plainSocket.setTcpNoDelay(true);
+            plainSocket.setSoTimeout(effTimeout);
+            plainSocket.connect(new InetSocketAddress(trimmedHost, port), effTimeout);
+
+            long afterConnectMs = (System.nanoTime() - startNs) / 1_000_000L;
+            int remainingMs = (int) (effTimeout - afterConnectMs);
+            if (remainingMs <= 40) {
+                return false;
+            }
+
+            sslSocket = (SSLSocket) sslFactory.createSocket(plainSocket, trimmedHost, port, true);
+            GoblinVpnService.protectSocket(sslSocket);
+            sslSocket.setTcpNoDelay(true);
+            sslSocket.setSoTimeout(remainingMs);
+
+            String rawSni = server.getSni();
+            String effectiveSni = (rawSni != null && !rawSni.trim().isEmpty()) ? rawSni.trim() : trimmedHost;
+            if (!effectiveSni.isEmpty() && !VpnServer.isIpv4Literal(effectiveSni)) {
+                setSniHost(sslSocket, effectiveSni);
+            }
+
+            try {
+                sslSocket.startHandshake();
+            } catch (SSLHandshakeException she) {
+                String msg = she.getMessage() != null ? she.getMessage().toLowerCase() : "";
+                Throwable cause = she.getCause();
+                if (cause instanceof java.net.SocketTimeoutException
+                        || msg.contains("timed out")
+                        || msg.contains("timeout")
+                        || msg.contains("connection reset")
+                        || msg.contains("closed")) {
+                    return false;
+                }
+            }
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            return elapsedMs <= effTimeout + 200L;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (sslSocket != null) {
+                try { sslSocket.close(); } catch (Throwable ignored) {}
+            }
+            if (plainSocket != null) {
+                try { plainSocket.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     public static int measureRealProxyDelay(final VpnServer server, int timeoutMs, boolean skipTcpPreflight, final AtomicBoolean cancelFlag) {
         if (server == null) return -1;
         if (cancelFlag != null && cancelFlag.get()) return -1;
         final long overallBudgetMs = (timeoutMs > 0 && timeoutMs <= 8000) ? timeoutMs : 3200L;
         final long startMs = System.nanoTime() / 1_000_000L;
 
-        // 0. Instant Socket Preflight: if raw TCP socket is blocked/unreachable, fail fast
+        // 0. Fast TLS/TCP preflight:
+        //    - Reality nodes use X25519+uTLS authentication and legitimately drop/reset raw Conscrypt SSLSocket handshakes,
+        //      so never run preflightTlsSingle on Reality nodes (only TCP connect when !skipTcpPreflight).
+        //    - Non-Reality TLS/443 nodes on cellular run fast Java TLS+SNI preflight (<=800ms) when !skipTcpPreflight.
+        boolean isCellular = WhitelistPoolManager.isLastKnownCellular();
+        boolean isNonRealityTls = !server.isReality()
+                && ("tls".equalsIgnoreCase(server.getSecurity()) || server.getPort() == 443);
         if (!skipTcpPreflight) {
-            int preflightCapMs = (int) Math.min(700L, overallBudgetMs);
-            if (!pingSocketDirectFast(server.getHost(), server.getPort(), preflightCapMs)) {
-                server.setAlive(false);
-                server.setPingMs(-1);
-                return -1;
+            if (isCellular && isNonRealityTls) {
+                int tlsCapMs = (int) Math.min(800L, overallBudgetMs);
+                if (!preflightTlsSingle(server, tlsCapMs)) {
+                    server.setAlive(false);
+                    server.setPingMs(-1);
+                    return -1;
+                }
+            } else {
+                int preflightCapMs = (int) Math.min(700L, overallBudgetMs);
+                if (!pingSocketDirectFast(server.getHost(), server.getPort(), preflightCapMs)) {
+                    server.setAlive(false);
+                    server.setPingMs(-1);
+                    return -1;
+                }
             }
         }
 
@@ -674,14 +772,16 @@ public class ServerPinger {
                     return -1;
                 }
                 int res;
-                if (!WhitelistPoolManager.isLastKnownCellular()
-                        && probeWaitMs >= 1400L
-                        && activeSubProbes.get() <= (MAX_CONCURRENT_SUB_PROBES - 6)) {
+                boolean canDualRace = isCellular
+                        ? (probeWaitMs >= 1600L && activeSubProbes.get() <= (MAX_CONCURRENT_SUB_PROBES - 8))
+                        : (probeWaitMs >= 1400L && activeSubProbes.get() <= (MAX_CONCURRENT_SUB_PROBES - 6));
+                if (canDualRace) {
                     res = runDualLibv2rayRace(configJson, server.getHost(), probeWaitMs, cancelFlag);
                 } else {
-                    long primaryWaitMs = Math.max(600L, (probeWaitMs * 70L) / 100L);
+                    long minPrimaryMs = Math.min(probeWaitMs, 1200L);
+                    long primaryWaitMs = Math.max(minPrimaryMs, (probeWaitMs * 75L) / 100L);
                     if (primaryWaitMs > probeWaitMs) primaryWaitMs = probeWaitMs;
-                    int primaryDelay = runSingleLibv2rayProbe(configJson, HTTP_204_GSTATIC, server.getHost(), primaryWaitMs, cancelFlag);
+                    int primaryDelay = runSingleLibv2rayProbe(configJson, HTTPS_204_GSTATIC, server.getHost(), primaryWaitMs, cancelFlag);
                     res = primaryDelay;
                     if (res <= 0 && activeSubProbes.get() < (MAX_CONCURRENT_SUB_PROBES / 2)) {
                         if (cancelFlag != null && cancelFlag.get()) {
@@ -690,7 +790,7 @@ public class ServerPinger {
                         long elapsedNowMs = (System.nanoTime() / 1_000_000L) - startMs;
                         long remainingMs = overallBudgetMs - elapsedNowMs;
                         if (remainingMs >= 650L) {
-                            res = runSingleLibv2rayProbe(configJson, HTTP_204_CLOUDFLARE, server.getHost(), remainingMs, cancelFlag);
+                            res = runSingleLibv2rayProbe(configJson, HTTPS_204_CLOUDFLARE, server.getHost(), remainingMs, cancelFlag);
                         }
                     }
                 }
@@ -738,6 +838,53 @@ public class ServerPinger {
         return directPing;
     }
 
+    /**
+     * Proves that an outbound node can reach Cloudflare (HTTPS_204_CLOUDFLARE) rather than only Google gstatic.
+     * Prevents Russian-egress relays from falsely passing when Cloudflare / llazyrin.online is blocked.
+     */
+    public static int measureCloudflareProxyDelay(final VpnServer server, int timeoutMs, final AtomicBoolean cancelFlag) {
+        if (server == null) return -1;
+        if (cancelFlag != null && cancelFlag.get()) return -1;
+        final long overallBudgetMs = (timeoutMs > 0 && timeoutMs <= 8000) ? timeoutMs : 2600L;
+        final long startMs = System.nanoTime() / 1_000_000L;
+
+        boolean isCellular = WhitelistPoolManager.isLastKnownCellular();
+        boolean isNonRealityTls = !server.isReality()
+                && ("tls".equalsIgnoreCase(server.getSecurity()) || server.getPort() == 443);
+        if (isCellular && isNonRealityTls) {
+            int tlsCapMs = (int) Math.min(800L, overallBudgetMs);
+            if (!preflightTlsSingle(server, tlsCapMs)) {
+                return -1;
+            }
+        } else {
+            int preflightCapMs = (int) Math.min(700L, overallBudgetMs);
+            if (!pingSocketDirectFast(server.getHost(), server.getPort(), preflightCapMs)) {
+                return -1;
+            }
+        }
+
+        if (cancelFlag != null && cancelFlag.get()) {
+            return -1;
+        }
+
+        long elapsedPreflightMs = (System.nanoTime() / 1_000_000L) - startMs;
+        long probeWaitMs = Math.max(800L, overallBudgetMs - elapsedPreflightMs);
+        try {
+            final String configJson = XrayConfigGenerator.generateBenchmarkConfig(server);
+            if (configJson != null && !configJson.trim().isEmpty()) {
+                int res = runSingleLibv2rayProbe(configJson, HTTPS_204_CLOUDFLARE, server.getHost(), probeWaitMs, cancelFlag);
+                if (res > 0) {
+                    AppLogger.i(TAG, "🔬 measureCloudflareProxyDelay OK: " + server.getHost() + ":" + server.getPort()
+                            + " (SNI: " + server.getSni() + ") -> " + res + " ms");
+                    return res;
+                }
+            }
+        } catch (Throwable t) {
+            AppLogger.d(TAG, "measureCloudflareProxyDelay exception for " + server.getHost() + ": " + t.getMessage());
+        }
+        return -1;
+    }
+
     private static int runDualLibv2rayRace(final String configJson, final String host, long waitMs, final AtomicBoolean cancelFlag) {
         if (cancelFlag != null && cancelFlag.get()) {
             return -1;
@@ -745,7 +892,7 @@ public class ServerPinger {
         final AtomicInteger winnerPing = new AtomicInteger(-1);
         final CountDownLatch firstSuccessOrAllDone = new CountDownLatch(1);
         final AtomicInteger remaining = new AtomicInteger(2);
-        final String[] urls = new String[] { HTTP_204_CLOUDFLARE, HTTP_204_GSTATIC };
+        final String[] urls = new String[] { HTTPS_204_CLOUDFLARE, HTTPS_204_GSTATIC };
         int submitted = 0;
 
         for (final String url : urls) {
@@ -843,6 +990,9 @@ public class ServerPinger {
                 @Override
                 public void run() {
                     try {
+                        if (cancelFlag != null && cancelFlag.get()) {
+                            return;
+                        }
                         long delay = Libv2ray.measureOutboundDelay(configJson, targetUrl);
                         if (delay > 0) {
                             resultPing.set(clampRealisticPing(delay, host));

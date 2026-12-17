@@ -111,13 +111,14 @@ public class AppAuthManager {
     private static final long DIRECT_PREPICK_DELAY_MS = 900L;
     private static final long DIRECT_BLOCKED_TTL_MS = 180_000L;
     private static final long EPHEMERAL_IDLE_TTL_MS = 90_000L;
-    private static final long OFFLINE_LEASE_MAX_MS = 24L * 3600_000L;
+    private static final long OFFLINE_LEASE_MAX_MS = 7L * 24L * 3600_000L;
     private static final int PROXY_CONNECT_MS = 5000;
     private static final int PROXY_READ_MS = 8000;
     private static final String EPHEMERAL_CRED_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     private static final Object AUTH_XRAY_LOCK = new Object();
     private static volatile boolean coreEnvReady = false;
     private static volatile long directOriginsBlockedUntilMs = 0L;
+    private static volatile boolean lastApiCallUsedEphemeral = false;
     private static volatile VpnServer lastWorkingAuthNode = null;
     private static final long FAILED_AUTH_NODE_TTL_MS = 180_000L;
     private static final ConcurrentHashMap<String, Long> FAILED_AUTH_NODES = new ConcurrentHashMap<String, Long>();
@@ -1469,8 +1470,7 @@ public class AppAuthManager {
                         });
                         return;
                     }
-                    JSONObject d = postJsonWithTimeouts(ctx, "/account/cabinet-handoff", new JSONObject(), tok,
-                            HANDOFF_DIRECT_CONNECT_MS, HANDOFF_DIRECT_READ_MS);
+                    JSONObject d = postJson(ctx, "/account/cabinet-handoff", new JSONObject(), tok);
                     final boolean ok = d.optBoolean("ok", false);
                     final String url = d.optString("handoff_url", "");
                     final String msg = d.optString("message", d.optString("error", ""));
@@ -1515,6 +1515,14 @@ public class AppAuthManager {
             return;
         }
         if (res.ok) {
+            saveAccountBundle(ctx, d, d.optString("token", ""));
+            res.isPremium = isPremiumActive(ctx);
+            res.adsEnabled = !res.isPremium;
+            res.maxSessionSec = res.isPremium ? 0L : 10800L;
+        } else if (!res.isBanned
+                && d.has("entitlement_json")
+                && d.has("entitlement_signature")
+                && !d.optString("entitlement_json", "").isEmpty()) {
             saveAccountBundle(ctx, d, d.optString("token", ""));
             res.isPremium = isPremiumActive(ctx);
             res.adsEnabled = !res.isPremium;
@@ -1623,6 +1631,22 @@ public class AppAuthManager {
 
     public static String getEphemeralProxyPass() {
         return ephemeralPass;
+    }
+
+    public static boolean wasLastApiCallViaEphemeral() {
+        return lastApiCallUsedEphemeral;
+    }
+
+    public static boolean areDirectOriginsLikelyBlocked() {
+        return SystemClock.elapsedRealtime() < directOriginsBlockedUntilMs;
+    }
+
+    public static void touchEphemeralSession() {
+        synchronized (AUTH_XRAY_LOCK) {
+            if (ephemeralController != null && ephemeralBridge != null && ephemeralBridge.isAlive()) {
+                scheduleEphemeralShutdownLocked();
+            }
+        }
     }
 
     public static int ensureWarmEphemeralProxyForCabinet(Context ctx) {
@@ -1969,6 +1993,7 @@ public class AppAuthManager {
                             localHttpProxy, vpnProxyAuth, pConn, pRead);
                     int code = res.optInt("_http", 500);
                     if (code < 500) {
+                        lastApiCallUsedEphemeral = false;
                         return res;
                     }
                     lastServerErrorJson = res;
@@ -1988,6 +2013,7 @@ public class AppAuthManager {
                             null, null, connMs, readMs);
                     int code = res.optInt("_http", 500);
                     if (code < 500) {
+                        lastApiCallUsedEphemeral = false;
                         return res;
                     }
                     lastServerErrorJson = res;
@@ -2001,6 +2027,7 @@ public class AppAuthManager {
                 try {
                     JSONObject bypassRes = executeViaEphemeralXrayProxy(ctx, method, path, body, bearer, null, true);
                     if (bypassRes != null) {
+                        lastApiCallUsedEphemeral = true;
                         return bypassRes;
                     }
                 } catch (Exception bypassErr) {
@@ -2024,6 +2051,7 @@ public class AppAuthManager {
             try {
                 JSONObject fastProxyRes = executeViaEphemeralXrayProxy(ctx, method, path, body, bearer, null);
                 if (fastProxyRes != null) {
+                    lastApiCallUsedEphemeral = true;
                     return fastProxyRes;
                 }
             } catch (Exception xrayErr) {
@@ -2126,6 +2154,7 @@ public class AppAuthManager {
         if (winner != null) {
             directSucceededFlag.set(true);
             directOriginsBlockedUntilMs = 0L;
+            lastApiCallUsedEphemeral = false;
             return winner;
         }
 
@@ -2147,6 +2176,7 @@ public class AppAuthManager {
                     if (hadDirectIoError.get()) {
                         directOriginsBlockedUntilMs = SystemClock.elapsedRealtime() + DIRECT_BLOCKED_TTL_MS;
                     }
+                    lastApiCallUsedEphemeral = true;
                     return proxyRes;
                 }
             } catch (Exception xrayErr) {

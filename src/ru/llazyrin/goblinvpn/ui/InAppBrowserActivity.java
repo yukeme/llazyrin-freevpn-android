@@ -177,7 +177,7 @@ public class InAppBrowserActivity extends Activity {
         }
 
         final int warmEphPort = AppAuthManager.getEphemeralProxyPort();
-        final boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(this);
+        final boolean vpnAlive = GoblinVpnService.isTunnelConnectedAndAlive(this);
         if (!vpnAlive
                 && warmEphPort <= 0
                 && !rawUrl.contains("/cabinet/sso")
@@ -200,6 +200,7 @@ public class InAppBrowserActivity extends Activity {
                 public void run() {
                     if (loaded.compareAndSet(false, true) && webView != null && !isFinishing()) {
                         showingSyntheticStatePage = false;
+                        lastProgress = 0;
                         armLoadWatchdog(targetLoadUrl);
                         webView.loadUrl(targetLoadUrl);
                     }
@@ -223,6 +224,7 @@ public class InAppBrowserActivity extends Activity {
                 public void run() {
                     if (loaded.compareAndSet(false, true) && webView != null && !isFinishing()) {
                         showingSyntheticStatePage = false;
+                        lastProgress = 0;
                         armLoadWatchdog(targetLoadUrl);
                         webView.loadUrl(targetLoadUrl);
                     }
@@ -246,6 +248,7 @@ public class InAppBrowserActivity extends Activity {
             this.activeProxyPort = -1;
             this.usingEphemeralProxy = false;
             showingSyntheticStatePage = false;
+            lastProgress = 0;
             armLoadWatchdog(targetLoadUrl);
             webView.loadUrl(targetLoadUrl);
         }
@@ -276,6 +279,10 @@ public class InAppBrowserActivity extends Activity {
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
+                if (showingSyntheticStatePage
+                        || (view != null && view.getUrl() != null && view.getUrl().contains("_goblin_state"))) {
+                    return;
+                }
                 lastProgress = newProgress;
                 if (newProgress >= 60) {
                     cancelLoadWatchdog();
@@ -293,6 +300,10 @@ public class InAppBrowserActivity extends Activity {
 
             @Override
             public void onReceivedTitle(WebView view, String pageTitle) {
+                if (showingSyntheticStatePage
+                        || (view != null && view.getUrl() != null && view.getUrl().contains("_goblin_state"))) {
+                    return;
+                }
                 if (tvBrowserTitle != null && pageTitle != null && !pageTitle.trim().isEmpty()) {
                     tvBrowserTitle.setText(pageTitle.trim());
                 }
@@ -450,11 +461,12 @@ public class InAppBrowserActivity extends Activity {
                 + "<div class='t'>Открываем Личный кабинет</div>"
                 + "<div class='d'>" + safeStatus + "</div>"
                 + "</div></body></html>";
-        view.loadDataWithBaseURL("https://llazyrin.online/", html, "text/html", "UTF-8", "https://llazyrin.online/_goblin_state");
+        view.loadDataWithBaseURL("https://llazyrin.online/_goblin_state", html, "text/html", "UTF-8", "https://llazyrin.online/_goblin_state");
     }
 
     private boolean tryFastCdnHostRecovery(final WebView view, final String failedUrl) {
-        if (view == null || usingEphemeralProxy || !retriedOnCdnHost.compareAndSet(false, true)) {
+        if (view == null || usingEphemeralProxy || AppAuthManager.areDirectOriginsLikelyBlocked()
+                || !retriedOnCdnHost.compareAndSet(false, true)) {
             return false;
         }
         final String cdnUrl = rewriteToCdnHost(failedUrl);
@@ -468,25 +480,33 @@ public class InAppBrowserActivity extends Activity {
         if (tvBrowserHost != null) {
             tvBrowserHost.setText("⏳ Переключаем на резервный домен...");
         }
+        cancelLoadWatchdog();
         currentTargetUrl = cdnUrl;
         pageLoadedSuccessfully = false;
         lastProgress = 0;
         renderStyledLoadingPage(view, "Подключаемся через резервный канал...");
-        armLoadWatchdog(cdnUrl, 6500L);
-        view.postDelayed(new Runnable() {
+        clearChromiumProxyOverride(new Runnable() {
             @Override
             public void run() {
-                if (!isFinishing() && webView != null) {
-                    showingSyntheticStatePage = false;
-                    webView.loadUrl(cdnUrl);
-                }
+                if (isFinishing() || webView == null) return;
+                webView.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isFinishing() && webView != null) {
+                            showingSyntheticStatePage = false;
+                            lastProgress = 0;
+                            armLoadWatchdog(cdnUrl, 4000L);
+                            webView.loadUrl(cdnUrl);
+                        }
+                    }
+                }, 60L);
             }
-        }, 60L);
+        });
         return true;
     }
 
     private void armLoadWatchdog(final String url) {
-        armLoadWatchdog(url, 7000L);
+        armLoadWatchdog(url, usingEphemeralProxy ? 9000L : 5000L);
     }
 
     private void armLoadWatchdog(final String url, final long delayMs) {
@@ -506,6 +526,9 @@ public class InAppBrowserActivity extends Activity {
                     }
                     if (retriedViaEphemeral.compareAndSet(false, true)) {
                         startEphemeralRecoveryLoad(webView, target, "LOAD_TIMEOUT");
+                    } else {
+                        showingSyntheticStatePage = true;
+                        renderStyledErrorPage(webView, target, "ERR_TIMED_OUT");
                     }
                 }
             }
@@ -539,7 +562,7 @@ public class InAppBrowserActivity extends Activity {
 
     private void startEphemeralRecoveryLoad(final WebView view, final String failedUrl, final String errDesc) {
         AppLogger.w("InAppBrowser", "Cabinet load failed (" + errDesc + "); switching to verified ephemeral Xray fallback...");
-        if (GoblinVpnService.isTunnelActuallyAlive(this)) {
+        if (GoblinVpnService.isTunnelConnectedAndAlive(this)) {
             try {
                 AutoSwitchEngine.getInstance(this).reportBrokenHttpsOnCurrentNode("Кабинет: " + errDesc);
             } catch (Throwable ignored) {}
@@ -568,6 +591,8 @@ public class InAppBrowserActivity extends Activity {
                                 public void run() {
                                     if (loaded.compareAndSet(false, true) && webView != null && !isFinishing()) {
                                         showingSyntheticStatePage = false;
+                                        lastProgress = 0;
+                                        armLoadWatchdog(failedUrl, 10000L);
                                         webView.loadUrl(failedUrl);
                                     }
                                 }
@@ -782,6 +807,58 @@ public class InAppBrowserActivity extends Activity {
         }
     }
 
+    private void clearChromiumProxyOverride(final Runnable onCleared) {
+        if (!chromiumProxyOverrideApplied || chromiumProxyController == null) {
+            activeProxyPort = -1;
+            usingEphemeralProxy = false;
+            if (onCleared != null) {
+                onCleared.run();
+            }
+            return;
+        }
+        final ProxyControllerBoundaryInterface ctrl = chromiumProxyController;
+        chromiumProxyOverrideApplied = false;
+        chromiumProxyController = null;
+        activeProxyPort = -1;
+        usingEphemeralProxy = false;
+
+        final AtomicBoolean fired = new AtomicBoolean(false);
+        final Runnable fireOnce = (onCleared != null) ? new Runnable() {
+            @Override
+            public void run() {
+                if (fired.compareAndSet(false, true)) {
+                    onCleared.run();
+                }
+            }
+        } : null;
+
+        try {
+            Executor mainExec = new Executor() {
+                @Override
+                public void execute(Runnable command) {
+                    runOnUiThread(command);
+                }
+            };
+            ctrl.clearProxyOverride(new Runnable() {
+                @Override
+                public void run() {
+                    AppLogger.i("InAppBrowser", "Chromium ProxyController clearProxyOverride callback fired");
+                    if (fireOnce != null) {
+                        fireOnce.run();
+                    }
+                }
+            }, mainExec);
+            if (fireOnce != null) {
+                watchdogHandler.postDelayed(fireOnce, 600L);
+            }
+        } catch (Throwable t) {
+            AppLogger.w("InAppBrowser", "clearProxyOverride failed: " + t.getMessage());
+            if (fireOnce != null) {
+                fireOnce.run();
+            }
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -816,17 +893,7 @@ public class InAppBrowserActivity extends Activity {
     @Override
     protected void onDestroy() {
         cancelLoadWatchdog();
-        if (chromiumProxyOverrideApplied && chromiumProxyController != null) {
-            try {
-                chromiumProxyController.clearProxyOverride(new Runnable() {
-                    @Override public void run() {}
-                }, new Executor() {
-                    @Override public void execute(Runnable command) { command.run(); }
-                });
-            } catch (Throwable ignored) {}
-            chromiumProxyOverrideApplied = false;
-            chromiumProxyController = null;
-        }
+        clearChromiumProxyOverride(null);
         if (webView != null) {
             try {
                 ViewGroup parent = (ViewGroup) webView.getParent();

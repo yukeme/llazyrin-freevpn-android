@@ -64,10 +64,12 @@ public class InAppBrowserActivity extends Activity {
     private boolean openedExternalCheckout = false;
     private volatile int activeProxyPort = -1;
     private volatile boolean usingEphemeralProxy = false;
+    private final AtomicBoolean retriedOnCdnHost = new AtomicBoolean(false);
     private final AtomicBoolean retriedViaEphemeral = new AtomicBoolean(false);
     private final Handler watchdogHandler = new Handler(Looper.getMainLooper());
     private Runnable loadWatchdogRunnable = null;
     private volatile boolean pageLoadedSuccessfully = false;
+    private volatile boolean showingSyntheticStatePage = false;
     private volatile int lastProgress = 0;
     private volatile String currentTargetUrl = "https://llazyrin.online/cabinet";
 
@@ -143,7 +145,9 @@ public class InAppBrowserActivity extends Activity {
                 @Override
                 public void onClick(View v) {
                     HapticFeedbackHelper.performTick(v);
+                    retriedOnCdnHost.set(false);
                     retriedViaEphemeral.set(false);
+                    showingSyntheticStatePage = false;
                     if (webView != null) {
                         webView.reload();
                     }
@@ -169,13 +173,22 @@ public class InAppBrowserActivity extends Activity {
 
         String rawUrl = getIntent().getStringExtra(EXTRA_URL);
         if (!isAllowedFirstPartyUri(rawUrl != null ? Uri.parse(rawUrl) : null)) {
-            rawUrl = "https://llazyrin.online/cabinet";
+            rawUrl = AppAuthManager.getPreferredCabinetOrigin() + "/cabinet";
         }
-        final String targetLoadUrl = rawUrl;
-        this.currentTargetUrl = targetLoadUrl;
 
         final int warmEphPort = AppAuthManager.getEphemeralProxyPort();
         final boolean vpnAlive = GoblinVpnService.isTunnelActuallyAlive(this);
+        if (!vpnAlive
+                && warmEphPort <= 0
+                && !rawUrl.contains("/cabinet/sso")
+                && "https://cdn.llazyrin.online".equals(AppAuthManager.getPreferredCabinetOrigin())) {
+            String cdnRewritten = rewriteToCdnHost(rawUrl);
+            if (cdnRewritten != null) {
+                rawUrl = cdnRewritten;
+            }
+        }
+        final String targetLoadUrl = rawUrl;
+        this.currentTargetUrl = targetLoadUrl;
 
         if (warmEphPort > 0 && (!vpnAlive || AppAuthManager.wasLastApiCallViaEphemeral())) {
             this.activeProxyPort = warmEphPort;
@@ -186,6 +199,7 @@ public class InAppBrowserActivity extends Activity {
                 @Override
                 public void run() {
                     if (loaded.compareAndSet(false, true) && webView != null && !isFinishing()) {
+                        showingSyntheticStatePage = false;
                         armLoadWatchdog(targetLoadUrl);
                         webView.loadUrl(targetLoadUrl);
                     }
@@ -208,6 +222,7 @@ public class InAppBrowserActivity extends Activity {
                 @Override
                 public void run() {
                     if (loaded.compareAndSet(false, true) && webView != null && !isFinishing()) {
+                        showingSyntheticStatePage = false;
                         armLoadWatchdog(targetLoadUrl);
                         webView.loadUrl(targetLoadUrl);
                     }
@@ -224,11 +239,13 @@ public class InAppBrowserActivity extends Activity {
         } else if (AppAuthManager.areDirectOriginsLikelyBlocked()) {
             this.activeProxyPort = -1;
             this.usingEphemeralProxy = false;
+            retriedOnCdnHost.set(true);
             retriedViaEphemeral.set(true);
             startEphemeralRecoveryLoad(webView, targetLoadUrl, "DIRECT_BLOCKED");
         } else {
             this.activeProxyPort = -1;
             this.usingEphemeralProxy = false;
+            showingSyntheticStatePage = false;
             armLoadWatchdog(targetLoadUrl);
             webView.loadUrl(targetLoadUrl);
         }
@@ -285,15 +302,16 @@ public class InAppBrowserActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                if (url == null || url.isEmpty() || "about:blank".equals(url) || url.startsWith("data:") || url.contains("_goblin_state")) {
+                    return;
+                }
                 pageLoadedSuccessfully = false;
                 lastProgress = 0;
-                if (url != null && !url.isEmpty() && !"about:blank".equals(url)) {
-                    currentTargetUrl = url;
-                }
+                currentTargetUrl = url;
                 if (usingEphemeralProxy) {
                     AppAuthManager.touchEphemeralSession();
                 }
-                if (tvBrowserHost != null && url != null) {
+                if (tvBrowserHost != null) {
                     Uri u = Uri.parse(url);
                     if (u.getHost() != null) {
                         tvBrowserHost.setText("🔒 " + u.getHost());
@@ -303,6 +321,14 @@ public class InAppBrowserActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                if (showingSyntheticStatePage
+                        || url == null
+                        || url.isEmpty()
+                        || "about:blank".equals(url)
+                        || url.startsWith("data:")
+                        || url.contains("_goblin_state")) {
+                    return;
+                }
                 pageLoadedSuccessfully = true;
                 cancelLoadWatchdog();
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -333,10 +359,16 @@ public class InAppBrowserActivity extends Activity {
                     CharSequence desc = error != null ? error.getDescription() : "";
                     final String errStr = desc != null ? desc.toString() : "";
                     final String failedUrl = request.getUrl() != null ? request.getUrl().toString() : "https://llazyrin.online/cabinet";
-                    if (shouldRetryViaEphemeral(errStr) && retriedViaEphemeral.compareAndSet(false, true)) {
-                        startEphemeralRecoveryLoad(view, failedUrl, errStr);
-                        return;
+                    if (shouldRetryViaEphemeral(errStr)) {
+                        if (tryFastCdnHostRecovery(view, failedUrl)) {
+                            return;
+                        }
+                        if (retriedViaEphemeral.compareAndSet(false, true)) {
+                            startEphemeralRecoveryLoad(view, failedUrl, errStr);
+                            return;
+                        }
                     }
+                    showingSyntheticStatePage = true;
                     renderStyledErrorPage(view, failedUrl, errStr);
                 }
             }
@@ -385,27 +417,100 @@ public class InAppBrowserActivity extends Activity {
                 && ("127.0.0.1".equals(normalized) || "localhost".equals(normalized));
     }
 
+    private static String rewriteToCdnHost(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            Uri u = Uri.parse(rawUrl.trim());
+            String host = u.getHost();
+            if (host != null && "llazyrin.online".equalsIgnoreCase(host)) {
+                return u.buildUpon().authority("cdn.llazyrin.online").build().toString();
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private void renderStyledLoadingPage(WebView view, String statusText) {
+        if (view == null) return;
+        showingSyntheticStatePage = true;
+        String safeStatus = escapeHtml(statusText != null ? statusText : "Подключаемся к личному кабинету...");
+        String html = "<!DOCTYPE html><html lang='ru'><head><meta charset='UTF-8'>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1.0'>"
+                + "<style>body{margin:0;background:#0B0E14;color:#F8FAFC;font-family:-apple-system,Roboto,sans-serif;"
+                + "display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;box-sizing:border-box;}"
+                + ".card{max-width:360px;width:100%;background:#131820;border:1px solid #1E3A30;border-radius:20px;"
+                + "padding:28px 22px;text-align:center;box-shadow:0 18px 40px rgba(0,0,0,0.45);}"
+                + ".sp{width:36px;height:36px;margin:0 auto 16px;border-radius:50%;border:3px solid #1E293B;"
+                + "border-top-color:#10B981;animation:spin 0.9s linear infinite;}"
+                + "@keyframes spin{to{transform:rotate(360deg);}}"
+                + ".t{font-size:17px;font-weight:700;margin-bottom:6px;}"
+                + ".d{font-size:13.5px;line-height:1.5;color:#94A3B8;}</style></head>"
+                + "<body><div class='card'><div class='sp'></div>"
+                + "<div class='t'>Открываем Личный кабинет</div>"
+                + "<div class='d'>" + safeStatus + "</div>"
+                + "</div></body></html>";
+        view.loadDataWithBaseURL("https://llazyrin.online/", html, "text/html", "UTF-8", "https://llazyrin.online/_goblin_state");
+    }
+
+    private boolean tryFastCdnHostRecovery(final WebView view, final String failedUrl) {
+        if (view == null || usingEphemeralProxy || !retriedOnCdnHost.compareAndSet(false, true)) {
+            return false;
+        }
+        final String cdnUrl = rewriteToCdnHost(failedUrl);
+        if (cdnUrl == null) {
+            return false;
+        }
+        AppLogger.i("InAppBrowser", "Host llazyrin.online failed; retrying directly via cdn.llazyrin.online...");
+        if (progressBar != null) {
+            progressBar.setVisibility(View.VISIBLE);
+        }
+        if (tvBrowserHost != null) {
+            tvBrowserHost.setText("⏳ Переключаем на резервный домен...");
+        }
+        currentTargetUrl = cdnUrl;
+        pageLoadedSuccessfully = false;
+        lastProgress = 0;
+        renderStyledLoadingPage(view, "Подключаемся через резервный канал...");
+        armLoadWatchdog(cdnUrl, 6500L);
+        view.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!isFinishing() && webView != null) {
+                    showingSyntheticStatePage = false;
+                    webView.loadUrl(cdnUrl);
+                }
+            }
+        }, 60L);
+        return true;
+    }
+
     private void armLoadWatchdog(final String url) {
+        armLoadWatchdog(url, 7000L);
+    }
+
+    private void armLoadWatchdog(final String url, final long delayMs) {
         cancelLoadWatchdog();
         final String target = (url != null && !url.isEmpty()) ? url : "https://llazyrin.online/cabinet";
         loadWatchdogRunnable = new Runnable() {
             @Override
             public void run() {
                 loadWatchdogRunnable = null;
-                if (!isFinishing()
-                        && webView != null
-                        && !pageLoadedSuccessfully
-                        && lastProgress < 35
-                        && retriedViaEphemeral.compareAndSet(false, true)) {
-                    AppLogger.w("InAppBrowser", "WebView load watchdog triggered at 9s (progress=" + lastProgress + "), recovering via ephemeral proxy");
+                if (!isFinishing() && webView != null && !pageLoadedSuccessfully && lastProgress < 35) {
+                    AppLogger.w("InAppBrowser", "WebView load watchdog triggered at " + delayMs + "ms (progress=" + lastProgress + ")");
                     try {
                         webView.stopLoading();
                     } catch (Throwable ignored) {}
-                    startEphemeralRecoveryLoad(webView, target, "LOAD_TIMEOUT_9S");
+                    if (tryFastCdnHostRecovery(webView, target)) {
+                        return;
+                    }
+                    if (retriedViaEphemeral.compareAndSet(false, true)) {
+                        startEphemeralRecoveryLoad(webView, target, "LOAD_TIMEOUT");
+                    }
                 }
             }
         };
-        watchdogHandler.postDelayed(loadWatchdogRunnable, 9000L);
+        watchdogHandler.postDelayed(loadWatchdogRunnable, delayMs);
     }
 
     private void cancelLoadWatchdog() {
@@ -445,6 +550,7 @@ public class InAppBrowserActivity extends Activity {
         if (tvBrowserHost != null) {
             tvBrowserHost.setText("⏳ Переключаем канал к кабинету...");
         }
+        renderStyledLoadingPage(view, "Подбираем защищённый канал к кабинету...");
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -461,6 +567,7 @@ public class InAppBrowserActivity extends Activity {
                                 @Override
                                 public void run() {
                                     if (loaded.compareAndSet(false, true) && webView != null && !isFinishing()) {
+                                        showingSyntheticStatePage = false;
                                         webView.loadUrl(failedUrl);
                                     }
                                 }
@@ -470,9 +577,11 @@ public class InAppBrowserActivity extends Activity {
                             if (ok) {
                                 webView.postDelayed(loadFallback, 1200L);
                             } else {
+                                showingSyntheticStatePage = true;
                                 renderStyledErrorPage(view, failedUrl, errDesc);
                             }
                         } else {
+                            showingSyntheticStatePage = true;
                             renderStyledErrorPage(view, failedUrl, errDesc);
                         }
                     }
@@ -509,6 +618,7 @@ public class InAppBrowserActivity extends Activity {
         String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
         String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
         if ("https".equals(scheme) && isAllowedFirstPartyUri(uri)) {
+            showingSyntheticStatePage = false;
             return false; // Load cleanly inside WebView
         }
         if ("llazyrinvpn".equals(scheme)) {

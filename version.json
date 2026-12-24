@@ -1,0 +1,20 @@
+{
+  "version": "3.1.26",
+  "version_code": 108,
+  "version_name": "3.1.26",
+  "min_supported_version_code": 81,
+  "apk_url": "https://cdn.llazyrin.online/releases/llazyrinVPN_v3.1.26_b108.apk",
+  "origin_apk_url": "https://llazyrin.online/releases/llazyrinVPN_v3.1.26_b108.apk",
+  "download_url": "https://cdn.llazyrin.online/releases/llazyrinVPN_v3.1.26_b108.apk",
+  "github_url": "https://github.com/yukeme/llazyrin-freevpn-android/releases/download/v3.1.26/llazyrinVPN_v3.1.26_b108.apk",
+  "file_size": 76734715,
+  "sha256": "84d481c03d9fffda96ad510422b6a2e95b1cb7ec32cb8f69a313c2571f204d45",
+  "signature": "lQMrXAfsk7tGG1bltUKY/EMD0mgCwJn4wXgudIK0vyE7u1Coz7XOWaOYWmwOGJ2lxSOGkI3IIq3HlusQAXACQoikrIAhFXPDqOwlYK2Zsg0n4Rup421rT0eWtIjOFgIVT1Iv145gOp+E5jEEFqko7ORFJVuBE+k6nlqh+GuVyOIWVkn4v2xVLrePY1S5z8m7l4RRdZWUAcmnKUofOU1PfBWwh4KSdztXHU5cz5ms8ueXfVUQXjc+ltL5E2AsYLjHuXdQbU/zVaLKhYlMDkul57n+Ga6vcHNm2ja3v6ykIUJZkwVzYTL84cea8nm3BdaZf9zYsCEmno4QZnMMJl9+qA==",
+  "policy_signature": "Omp/sNOYM+t7/DXip2S+mV/ydn94sax4KmyaPrqtmj0rLosS9BESeXamc5fnf/VL5JDDfIkc7d3UnmwYJCQL94WduHGECnyqLrhaqpajRIQLKaEasFcexZF7gq3K2NieQog5mvKVW6q78sO7v6Qv8HiKztG3sXlr2dT7kyHNV7uWQnRFXphMxv63F0b9AZvN0iIuBFl+EO2ON43R0BNd0rEfM2goXVpcM/Gs9NMvFU8c+ehE1gOwrR2cSWPznix+CYqw7TW1oHxkJKMnK+RjBbcmV65wz03vrLu1JDAuu4RoANpGaIBcsCmQp0rdV7BDWiLd9CREvDJDC4QLTaLKkA==",
+  "force_update": false,
+  "release_date": "2026-12-24",
+  "channel": "patch",
+  "title": "Обновление llazyrinVPN v3.1.26 (Build 108)",
+  "changelog": "• 🚀 Мгновенный запуск и pre-warm (v3.1.26): асинхронный preInitCoreEnvAsync() и preWarmOnLaunch() в onCreate и перед рекламой; VerifiedHitListener переносит любой проверенный узел (из AppAuthManager, ConfigDiscoveryEngine, Standby) прямо в начало очереди; тёплое подключение ~2.0 с на Wi-Fi;\n• 🛡️ Устойчивость к ТСПУ и строгое разделение пулов (v3.1.26): обновлённый генератор verified_live_pool.txt (52 узла, приоритет порта 443, 0 CF Anycast, без xhttp/ws), TLS+SNI preflight (до 64 узлов) вместо TCP-only, автоматическая эскалация Wi-Fi Stage 2 на RU-Bridge при блокировке зарубежных IP, одиночный HTTPS-204 зонд (паритет с watchdog), сброс stickyWifi с 1-го сбоя, сохранение штрафов <2 мин при ручном подключении;\n• ✨ Интерфейс (v3.1.26): разовая анимация подсказки репоста уменьшена вдвое — ровно 1.0 мм (5–7 dp), без серого фона и с мгновенным откликом на 1-е нажатие",
+  "release_notes": "• v3.1.26: комплексная переработка конвейера подключения (Wi-Fi и LTE) — мгновенный pre-warm на старте и перед рекламой, единый VerifiedHitListener (живые узлы от auth/discovery/standby сразу попадают в очередь), TLS+SNI preflight и автоматическая эскалация на RU-Bridge при блокировках ТСПУ, приоритет порта 443 в пулах, одиночный HTTPS-204 зонд с паритетом watchdog и уменьшенная вдвое анимация подсказки репоста (1.0 мм)."
+}

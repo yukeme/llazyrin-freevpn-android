@@ -8,8 +8,8 @@
 
 - **Релиз v3.1.27 (Build 109):** [llazyrinVPN_Windows_x64_v3.1.27.zip](https://github.com/yukeme/llazyrin-freevpn-android/releases/download/v3.1.27-windows/llazyrinVPN_Windows_x64_v3.1.27.zip)
 - **Зеркало (сайт):** [ru.llazyrin.online](https://ru.llazyrin.online/)
-- **Размер:** `20.01 МБ`
-- **SHA-256:** `23e3764eef5ebda66a47715524a8757cb280fc2f99de716cacc5f982f1747eae`
+- **Размер:** `20.02 МБ`
+- **SHA-256:** `7bdb1fb3a20cc3dcdd32de0bcefb02d7a4f9efdae5a9e63f34d71c62cc5fe774`
 
 ## Проверка целостности (PowerShell)
 

@@ -5,10 +5,10 @@
   "windows_url": "https://ru.llazyrin.online/releases/llazyrinVPN_Windows_x64_v3.1.27.zip",
   "origin_url": "https://cdn.llazyrin.online/releases/llazyrinVPN_Windows_x64_v3.1.27.zip",
   "github_url": "https://github.com/yukeme/llazyrin-freevpn-android/releases/download/v3.1.27-windows/llazyrinVPN_Windows_x64_v3.1.27.zip",
-  "file_size": 20995237,
-  "sha256": "7bdb1fb3a20cc3dcdd32de0bcefb02d7a4f9efdae5a9e63f34d71c62cc5fe774",
-  "signature": "BgS7DZi3fT0A2+yh1aNKf6rQzfXaU4pl+++2x/bgkivMjtTK03j20ob6RenewPx5kJTfgIU4TGBNJFSGy5GWQbPrUYSXeasIEb/0ivXURat/ctnX1hCNP+eWDXSqvpsWk7/tf+R8nDZ148WPxCbM5PjlJ/RV81Vgw7iayyDl7rPfbqLadvfGE3rCmaChzrc1OHtToAgDDlIhh3XVpaDe1d5sOSm9fEi9uufVSf5bpq8iNnB+99sV3UVV3vJ9BbyJKjxidVx0MZRiETZM+pjyX74quvVGO9zrCi5NxGuk1cIsgXR7VbVcKeidDUg5y5liajeXm0wy4EWAIQwda6JyDw==",
-  "release_notes": "• Исправлен вход в аккаунт (устранён deadlock при сохранении referral_code)\n• Параллельно-волновой эфемерный Xray auth-прокси (обход ТСПУ для входа и проверки политики версий)\n• Принудительная блокировка устаревших версий, управляемая из админки (RSA-подпись политики)\n• Поддержка ERR_MAX_DEVICES_EXCEEDED с экраном замены слота устройства (макс. 3)",
-  "changelog": "• Исправлен вход в аккаунт (устранён deadlock при сохранении referral_code)\n• Параллельно-волновой эфемерный Xray auth-прокси (обход ТСПУ для входа и проверки политики версий)\n• Принудительная блокировка устаревших версий, управляемая из админки (RSA-подпись политики)\n• Поддержка ERR_MAX_DEVICES_EXCEEDED с экраном замены слота устройства (макс. 3)",
+  "file_size": 21010996,
+  "sha256": "4dd136b1dc4dea385fe28632f6c7d5b702db3f36ab6c95583b97e9cee0e0f106",
+  "signature": "dZfN8KotHnKdlrQPe+JVtHSfrSSJdX9g1AA6yCQPW67G+EkdsA+Cfzoi6+apjG9L+dvbE5vaVepDDXNqHgHxLVN5O0m2L/HyFM67ObEAlICmO/p43SuQiKCPK7+TQCtvXgUF31M/ff0y6tqmP1QqsxXu++ahwKVfFTlJyxQ8KMrlz2oN3kYtJT9K9HxCM3h4bP1jo1zxQWYm6L+GcUcPA+SRScGtqeTKFKI8Q6TQF0zigyB1VQTE6cGD9/E2wJfNGc9lZGqHOfmDjNTLfeQrQ5z1S1BpwTLdGMg21iKzJBkyI3KmdbtgrFsoROYNiSl/77Cf9SgP6wBkvPkHJMmFeA==",
+  "release_notes": "• Исправлен вход в аккаунт (устранён deadlock) + волновой эфемерный Xray auth-прокси\n• Принудительная блокировка устаревших версий из админки (RSA-подпись политики)\n• Отправка логов по паритету с Android (пачки по 100 / триггер 50 / каждые 120 с + Xray fallback)\n• Обновлённый милый гоблин-маскот с шапочками по странам VPN и комикс-облачками диалогов\n• Исправлена прокрутка галереи скинов и добавлены живые превью-анимации при наведении\n• Добавлена Authenticode SHA-256 подпись разработчика с меткой времени DigiCert",
+  "changelog": "• Исправлен вход в аккаунт (устранён deadlock) + волновой эфемерный Xray auth-прокси\n• Принудительная блокировка устаревших версий из админки (RSA-подпись политики)\n• Отправка логов по паритету с Android (пачки по 100 / триггер 50 / каждые 120 с + Xray fallback)\n• Обновлённый милый гоблин-маскот с шапочками по странам VPN и комикс-облачками диалогов\n• Исправлена прокрутка галереи скинов и добавлены живые превью-анимации при наведении\n• Добавлена Authenticode SHA-256 подпись разработчика с меткой времени DigiCert",
   "platform": "windows"
 }

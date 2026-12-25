@@ -1,17 +1,14 @@
 {
-  "version": "3.1.27",
   "version_code": 109,
   "version_name": "3.1.27",
   "download_url": "https://ru.llazyrin.online/releases/llazyrinVPN_Windows_x64_v3.1.27.zip",
-  "windows_url": "https://cdn.llazyrin.online/releases/llazyrinVPN_Windows_x64_v3.1.27.zip",
-  "origin_url": "https://llazyrin.online/releases/llazyrinVPN_Windows_x64_v3.1.27.zip",
+  "windows_url": "https://ru.llazyrin.online/releases/llazyrinVPN_Windows_x64_v3.1.27.zip",
+  "origin_url": "https://cdn.llazyrin.online/releases/llazyrinVPN_Windows_x64_v3.1.27.zip",
   "github_url": "https://github.com/yukeme/llazyrin-freevpn-android/releases/download/v3.1.27-windows/llazyrinVPN_Windows_x64_v3.1.27.zip",
-  "file_size": 20981773,
-  "sha256": "23e3764eef5ebda66a47715524a8757cb280fc2f99de716cacc5f982f1747eae",
-  "signature": "dbkzRF4liIoXekVWomEQIZjHnGzdjECjMyHmz6CSVVWGb2bA5fqFenz9XhgnshpXBdM7rviInzYVDm1o0eH9kCIJkRdNWUGdm32lq5mXiV4MaI54SlyTA11lLbRl0pA6uKIjNDaObbQNusWDFhE14bVALaZdbDUjVHUCovzjDNFdaO/CFRAeUXJJ4ybX/wXfzInHPR0zhfrOwM9OZcb9wr8J/Lzrvmwvn6mWwau/paf8qsEkcQoY7Q+tGw4F54tsLtqT/1/+YhAutBn4g/BMZ0MQY6fJDY/x1qCJJI3ksapzvVmj93C4/QXnMeRabEMjapSGqYg166ouVJHG+eG2nA==",
-  "release_date": "2026-12-25",
-  "channel": "stable",
-  "title": "Обновление llazyrinVPN для Windows v3.1.27 (Build 109)",
-  "changelog": "• 🛡️ Исправлена работа Telegram Desktop через VPN (bufferedConn, sniffing, явные правила Telegram DC и кнопка 1-клик SOCKS5)\n• 🐞 Исправлен вылет экрана диагностики при нажатии на ERROR + React ErrorBoundary\n• 🔒 Защита от повторного запуска нескольких копий (Single-Instance Lock) и автоочистка старых конфигов\n• 🧠 Встроена локальная INT8 TFLite нейросеть качества маршрута (порт с Android)\n• 🎨 3D-кнопка с наклоном за курсором и 6 коллекционных скинов (Щит викингов, Новогодний шар со снегом и таянием, Призма, Кибер-ядро, Феникс) + синхронизация с аккаунтом\n• 👺 Живой маскот-гоблин на карточке автовыбора (отключается в настройках) и сворачиваемая боковая панель\n• 🔄 Встроенное автообновление (SHA-256 + RSA-2048) по клику на логотип llazyrinVPN",
-  "release_notes": "llazyrinVPN for Windows v3.1.27: исправлен Telegram через VPN, вылет вкладки ERROR, добавлена защита от дубликатов, локальная нейросеть, 3D-скины кнопки, живой маскот-гоблин, скрываемое боковое меню и встроенные подписанные автообновления."
+  "file_size": 20995237,
+  "sha256": "7bdb1fb3a20cc3dcdd32de0bcefb02d7a4f9efdae5a9e63f34d71c62cc5fe774",
+  "signature": "BgS7DZi3fT0A2+yh1aNKf6rQzfXaU4pl+++2x/bgkivMjtTK03j20ob6RenewPx5kJTfgIU4TGBNJFSGy5GWQbPrUYSXeasIEb/0ivXURat/ctnX1hCNP+eWDXSqvpsWk7/tf+R8nDZ148WPxCbM5PjlJ/RV81Vgw7iayyDl7rPfbqLadvfGE3rCmaChzrc1OHtToAgDDlIhh3XVpaDe1d5sOSm9fEi9uufVSf5bpq8iNnB+99sV3UVV3vJ9BbyJKjxidVx0MZRiETZM+pjyX74quvVGO9zrCi5NxGuk1cIsgXR7VbVcKeidDUg5y5liajeXm0wy4EWAIQwda6JyDw==",
+  "release_notes": "• Исправлен вход в аккаунт (устранён deadlock при сохранении referral_code)\n• Параллельно-волновой эфемерный Xray auth-прокси (обход ТСПУ для входа и проверки политики версий)\n• Принудительная блокировка устаревших версий, управляемая из админки (RSA-подпись политики)\n• Поддержка ERR_MAX_DEVICES_EXCEEDED с экраном замены слота устройства (макс. 3)",
+  "changelog": "• Исправлен вход в аккаунт (устранён deadlock при сохранении referral_code)\n• Параллельно-волновой эфемерный Xray auth-прокси (обход ТСПУ для входа и проверки политики версий)\n• Принудительная блокировка устаревших версий, управляемая из админки (RSA-подпись политики)\n• Поддержка ERR_MAX_DEVICES_EXCEEDED с экраном замены слота устройства (макс. 3)",
+  "platform": "windows"
 }

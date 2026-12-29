@@ -1,0 +1,15 @@
+/* llazyrinVPN for Windows — Public Obsidian Forest Emerald Design Tokens */
+:root {
+  --bg-void: #070B08;
+  --accent: #22C57E;
+  --accent-bright: #4ADE9A;
+  --accent-deep: #158A56;
+  --ink-primary: #EFF6F0;
+  --ink-secondary: #98AC9C;
+  --ink-muted: #5F7364;
+  --warning: #EAB348;
+  --danger: #F0625D;
+  --radius-card: 14px;
+  --radius-control: 10px;
+  --radius-dialog: 18px;
+}

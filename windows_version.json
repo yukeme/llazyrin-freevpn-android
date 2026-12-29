@@ -1,0 +1,14 @@
+{
+  "version_code": 116,
+  "version_name": "3.1.34",
+  "download_url": "https://ru.llazyrin.online/releases/llazyrinVPN_Windows_x64_v3.1.34.zip",
+  "windows_url": "https://ru.llazyrin.online/releases/llazyrinVPN_Windows_x64_v3.1.34.zip",
+  "origin_url": "https://cdn.llazyrin.online/releases/llazyrinVPN_Windows_x64_v3.1.34.zip",
+  "github_url": "https://github.com/yukeme/llazyrin-freevpn-android/releases/download/v3.1.34-windows/llazyrinVPN_Windows_x64_v3.1.34.zip",
+  "file_size": 21215353,
+  "sha256": "2bd2f14f37060db08eaf756bd553156a0891be311108042794f772bc4108b5ec",
+  "signature": "Ao8cLKWb2WOXJB5uy3Yz7CHKmotZ6lVvFjNidIJcBiK+jRYjV9YVJ5A//E9fea5+RNxZZDvZWAk1hYQPe2RkcEjFxuOxqXgfkR8gnV8E/A+sof8WEt8fZUJUIUlrGyH2n3yRk1XKY6aV9oo42FW9jLz+Sg4vby+VA0czUgalHLvqBvC7WHR6nI54bY3URxqVTpjrLWE+NFCcyFTvbbEUKu46Ztj8Mg+GqkVWVPfj4H85VJXYlEcmcYm2aInurD6XTf4fTmPqHPaEtbuxACKfAC4rOkEoKLG1PfocCde2PmW08XVgWsJ52nb7ujy+evBoCEjT7Q2Utb+TBsMvnFclQw==",
+  "release_notes": "• Добавлено отображение ID пользователя в настройках с копированием в 1 клик для быстрого обращения в поддержку\n• Улучшена работа Telegram (чаты и звонки) в гибридном режиме без необходимости постоянно переключать прокси\n• Окно выбора скинов теперь полностью адаптируется под оформление выбранного скина\n• Улучшена общая стабильность и удобство интерфейса",
+  "changelog": "• Добавлено отображение ID пользователя в настройках с копированием в 1 клик для быстрого обращения в поддержку\n• Улучшена работа Telegram (чаты и звонки) в гибридном режиме без необходимости постоянно переключать прокси\n• Окно выбора скинов теперь полностью адаптируется под оформление выбранного скина\n• Улучшена общая стабильность и удобство интерфейса",
+  "platform": "windows"
+}

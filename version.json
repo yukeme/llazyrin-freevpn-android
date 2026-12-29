@@ -1,0 +1,20 @@
+{
+  "version": "3.1.26",
+  "version_code": 108,
+  "version_name": "3.1.26",
+  "min_supported_version_code": 81,
+  "apk_url": "https://cdn.llazyrin.online/releases/llazyrinVPN_v3.1.26_b108.apk",
+  "origin_apk_url": "https://llazyrin.online/releases/llazyrinVPN_v3.1.26_b108.apk",
+  "download_url": "https://cdn.llazyrin.online/releases/llazyrinVPN_v3.1.26_b108.apk",
+  "github_url": "https://github.com/yukeme/llazyrin-freevpn-android/releases/download/v3.1.26/llazyrinVPN_v3.1.26_b108.apk",
+  "file_size": 76734715,
+  "sha256": "84d481c03d9fffda96ad510422b6a2e95b1cb7ec32cb8f69a313c2571f204d45",
+  "signature": "lQMrXAfsk7tGG1bltUKY/EMD0mgCwJn4wXgudIK0vyE7u1Coz7XOWaOYWmwOGJ2lxSOGkI3IIq3HlusQAXACQoikrIAhFXPDqOwlYK2Zsg0n4Rup421rT0eWtIjOFgIVT1Iv145gOp+E5jEEFqko7ORFJVuBE+k6nlqh+GuVyOIWVkn4v2xVLrePY1S5z8m7l4RRdZWUAcmnKUofOU1PfBWwh4KSdztXHU5cz5ms8ueXfVUQXjc+ltL5E2AsYLjHuXdQbU/zVaLKhYlMDkul57n+Ga6vcHNm2ja3v6ykIUJZkwVzYTL84cea8nm3BdaZf9zYsCEmno4QZnMMJl9+qA==",
+  "policy_signature": "Omp/sNOYM+t7/DXip2S+mV/ydn94sax4KmyaPrqtmj0rLosS9BESeXamc5fnf/VL5JDDfIkc7d3UnmwYJCQL94WduHGECnyqLrhaqpajRIQLKaEasFcexZF7gq3K2NieQog5mvKVW6q78sO7v6Qv8HiKztG3sXlr2dT7kyHNV7uWQnRFXphMxv63F0b9AZvN0iIuBFl+EO2ON43R0BNd0rEfM2goXVpcM/Gs9NMvFU8c+ehE1gOwrR2cSWPznix+CYqw7TW1oHxkJKMnK+RjBbcmV65wz03vrLu1JDAuu4RoANpGaIBcsCmQp0rdV7BDWiLd9CREvDJDC4QLTaLKkA==",
+  "force_update": false,
+  "release_date": "2026-12-24",
+  "channel": "patch",
+  "title": "Обновление llazyrinVPN v3.1.26 (Build 108)",
+  "changelog": "• Обновление llazyrinVPN v3.1.26\n• Повышена стабильность подключения на Wi-Fi и мобильных сетях\n• Улучшено удобство интерфейса и общая надёжность",
+  "release_notes": "• Обновление llazyrinVPN v3.1.26\n• Повышена стабильность подключения на Wi-Fi и мобильных сетях\n• Улучшено удобство интерфейса и общая надёжность"
+}

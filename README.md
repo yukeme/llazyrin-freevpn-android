@@ -17,9 +17,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/yukeme/llazyrin-freevpn-android/releases/tag/v3.1.30"><img src="https://img.shields.io/badge/Android-v3.1.30_(7.0+)-3DDC84?style=flat-square" alt="Android"></a>
+  <a href="https://github.com/yukeme/llazyrin-freevpn-android/releases/tag/v3.1.31"><img src="https://img.shields.io/badge/Android-v3.1.31_(7.0+)-3DDC84?style=flat-square" alt="Android"></a>
   <a href="https://github.com/yukeme/llazyrin-freevpn-android/releases/tag/v3.1.34-windows"><img src="https://img.shields.io/badge/Windows_x64-v3.1.34_(10/11)-0078D6?style=flat-square" alt="Windows"></a>
-  <a href="https://www.virustotal.com/gui/file/9afa90408435ea3555ee92715562d1e8566dcac39b2eb763f50210f37e563a3a"><img src="https://img.shields.io/badge/VirusTotal-0%2F67_Clean-10B981?style=flat-square" alt="VirusTotal"></a>
+  <a href="https://www.virustotal.com/gui/file/762c214b95b701e1b3143fc137e4bcbb75f1c85346aacf5122fe13a6001c0297"><img src="https://img.shields.io/badge/VirusTotal-0%2F67_Clean-10B981?style=flat-square" alt="VirusTotal"></a>
   <img src="https://img.shields.io/badge/Privacy-No--Logs-0F766E?style=flat-square" alt="No-Logs">
 </p>
 
@@ -42,14 +42,14 @@
 
 | Платформа | Версия | Размер | Проверка | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android (APK)** | `v3.1.30` (b112) | `73.0 МБ` | [VirusTotal 0/67 Clean ↗](https://www.virustotal.com/gui/file/9afa90408435ea3555ee92715562d1e8566dcac39b2eb763f50210f37e563a3a) | `9afa90408435ea3555ee92715562d1e8566dcac39b2eb763f50210f37e563a3a` |
+| **Android (APK)** | `v3.1.31` (b113) | `73.0 МБ` | [VirusTotal 0/67 Clean ↗](https://www.virustotal.com/gui/file/762c214b95b701e1b3143fc137e4bcbb75f1c85346aacf5122fe13a6001c0297) | `762c214b95b701e1b3143fc137e4bcbb75f1c85346aacf5122fe13a6001c0297` |
 | **Windows x64 (ZIP)** | `v3.1.34` (b116) | `20.2 МБ` | Цифровая подпись Windows | `2bd2f14f37060db08eaf756bd553156a0891be311108042794f772bc4108b5ec` |
 
 ## Где скачать
 
 - **Официальный сайт:** [llazyrin.online](https://llazyrin.online)
 - **Зеркало для РФ:** [ru.llazyrin.online](https://ru.llazyrin.online)
-- **Android APK:** [GitHub Releases v3.1.30](https://github.com/yukeme/llazyrin-freevpn-android/releases/tag/v3.1.30)
+- **Android APK:** [GitHub Releases v3.1.31](https://github.com/yukeme/llazyrin-freevpn-android/releases/tag/v3.1.31)
 - **Windows x64 ZIP:** [GitHub Releases v3.1.34-windows](https://github.com/yukeme/llazyrin-freevpn-android/releases/tag/v3.1.34-windows)
 
 ## Установка

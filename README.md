@@ -19,7 +19,7 @@
 <p align="center">
   <a href="https://github.com/yukeme/llazyrin-freevpn-android/releases/tag/v3.1.29"><img src="https://img.shields.io/badge/Android-v3.1.29_(7.0+)-3DDC84?style=flat-square" alt="Android"></a>
   <a href="https://github.com/yukeme/llazyrin-freevpn-android/releases/tag/v3.1.34-windows"><img src="https://img.shields.io/badge/Windows_x64-v3.1.34_(10/11)-0078D6?style=flat-square" alt="Windows"></a>
-  <a href="https://www.virustotal.com/gui/file/be7dca7f68fa0e69abb3a5d0fb6d67e4b1818ceb21ff8eeeba63375a0601d7de"><img src="https://img.shields.io/badge/VirusTotal-SHA--256_Verified-10B981?style=flat-square" alt="VirusTotal"></a>
+  <a href="https://www.virustotal.com/gui/file/be7dca7f68fa0e69abb3a5d0fb6d67e4b1818ceb21ff8eeeba63375a0601d7de"><img src="https://img.shields.io/badge/VirusTotal-0%2F67_Clean-10B981?style=flat-square" alt="VirusTotal"></a>
   <img src="https://img.shields.io/badge/Privacy-No--Logs-0F766E?style=flat-square" alt="No-Logs">
 </p>
 
@@ -42,7 +42,7 @@
 
 | Платформа | Версия | Размер | Проверка | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android (APK)** | `v3.1.29` (b111) | `73.0 МБ` | [VirusTotal Проверено (SHA-256) ↗](https://www.virustotal.com/gui/file/be7dca7f68fa0e69abb3a5d0fb6d67e4b1818ceb21ff8eeeba63375a0601d7de) | `be7dca7f68fa0e69abb3a5d0fb6d67e4b1818ceb21ff8eeeba63375a0601d7de` |
+| **Android (APK)** | `v3.1.29` (b111) | `73.0 МБ` | [VirusTotal 0/67 Clean ↗](https://www.virustotal.com/gui/file/be7dca7f68fa0e69abb3a5d0fb6d67e4b1818ceb21ff8eeeba63375a0601d7de) | `be7dca7f68fa0e69abb3a5d0fb6d67e4b1818ceb21ff8eeeba63375a0601d7de` |
 | **Windows x64 (ZIP)** | `v3.1.34` (b116) | `20.2 МБ` | Цифровая подпись Windows | `2bd2f14f37060db08eaf756bd553156a0891be311108042794f772bc4108b5ec` |
 
 ## Где скачать
